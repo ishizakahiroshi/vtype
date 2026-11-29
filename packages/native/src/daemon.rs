@@ -453,6 +453,8 @@ impl Core {
                 if self.host.as_ref().is_some_and(|h| h.conn == conn) {
                     tracing::info!("extension disconnected");
                     self.host = None;
+                    // Its recording will not say it ended: a send asked for meanwhile is void.
+                    self.send_after_stop = false;
                     self.end_recording_ui();
                     self.page_closed();
                     self.update_tray();
@@ -1007,6 +1009,8 @@ impl Core {
         match event {
             SessionEvent::Started => {
                 self.recording = true;
+                // A send is for the recording it was asked in, never for a later one.
+                self.send_after_stop = false;
                 self.last_char = None;
                 self.received_final_count = 0;
                 self.silence_stop_at = None;
@@ -1072,6 +1076,7 @@ impl Core {
         }
         // Chrome ends a recognition after each utterance, so one recording yields several finals.
         // English words would run together ("helloworld"); Japanese needs no space.
+        let words = text;
         let spaced = match (self.last_char, text.chars().next()) {
             (Some(a), Some(b)) if a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric() => {
                 format!(" {text}")
@@ -1113,8 +1118,16 @@ impl Core {
                 self.errors.push("inject_failed");
                 if self.platform.copy_to_clipboard(text).is_ok() {
                     self.platform.tell(&t("native_notifyPasteManually"), MESSAGE_HOLD, true);
+                    return Put::Copied;
                 }
-                Put::Copied
+                // Neither typed nor copied: the words must not vanish without a word.
+                self.errors.push("copy_failed");
+                if self.can_keep() {
+                    self.keep(words);
+                    return Put::Kept;
+                }
+                self.platform.tell(&t("native_bubbleKeptCopyFailed"), MESSAGE_HOLD, true);
+                Put::Refused
             }
         }
     }
@@ -1525,6 +1538,8 @@ pub mod tests {
         pub autostart: Mutex<Option<Autostart>>,
         /// Switching starting at sign-in fails.
         pub autostart_fails: Mutex<bool>,
+        /// The clipboard cannot be written (another program holds it open).
+        pub copy_fails: Mutex<bool>,
     }
 
     impl FakePlatform {
@@ -1634,6 +1649,9 @@ pub mod tests {
         }
         fn copy_to_clipboard(&self, text: &str) -> Result<(), PlatformError> {
             self.log(format!("copy {}", text.len()));
+            if *self.copy_fails.lock().unwrap() {
+                return Err(PlatformError::Failed("the clipboard is busy".into()));
+            }
             Ok(())
         }
         fn os_description(&self) -> String {
@@ -2708,6 +2726,66 @@ pub mod tests {
         let calls = h.fake.take();
         assert!(calls.contains(&"copy 3".to_string()));
         assert!(calls.contains(&format!("tell {} 6s notify=true", t("native_notifyPasteManually"))));
+    }
+
+    #[test]
+    fn words_that_can_be_neither_typed_nor_copied_are_kept() {
+        let mut h = Harness::new();
+        h.connect();
+        *h.fake.inject.lock().unwrap() = Some(Err(PlatformError::Failed("x".into())));
+        *h.fake.copy_fails.lock().unwrap() = true;
+        session(&mut h, json!({"kind":"final","text":"abc"}));
+        let calls = h.fake.take();
+        assert!(calls.contains(&"kept abc".to_string()), "{calls:?}");
+        assert!(!calls.contains(&format!("tell {} 6s notify=true", t("native_notifyPasteManually"))), "{calls:?}");
+        assert_eq!(h.core.kept, "abc");
+        // "Insert" failing the same way does not throw the kept words away.
+        kept_button(&mut h, KeptButton::Insert);
+        assert_eq!(h.core.kept, "abc");
+        assert_eq!(h.fake.take().last().map(String::as_str), Some("kept abc"));
+    }
+
+    #[test]
+    fn words_that_can_be_neither_typed_nor_copied_nor_kept_are_told_about() {
+        let mut h = Harness::new();
+        h.connect();
+        *h.fake.cannot_keep.lock().unwrap() = true;
+        *h.fake.inject.lock().unwrap() = Some(Err(PlatformError::Failed("x".into())));
+        *h.fake.copy_fails.lock().unwrap() = true;
+        session(&mut h, json!({"kind":"final","text":"abc"}));
+        let calls = h.fake.take();
+        assert!(calls.contains(&format!("tell {} 6s notify=true", t("native_bubbleKeptCopyFailed"))), "{calls:?}");
+        assert!(!calls.contains(&format!("tell {} 6s notify=true", t("native_notifyPasteManually"))), "{calls:?}");
+        assert!(!calls.iter().any(|c| c.starts_with("kept")), "{calls:?}");
+    }
+
+    #[test]
+    fn a_send_asked_for_before_the_page_went_away_is_not_pressed_after_the_next_recording() {
+        let mut h = Harness::new();
+        recording(&mut h);
+        h.core.handle(Event::Platform(PlatformEvent::MicButton(MicButton::Send)));
+        // The page goes away before its recording ends: no "ended" comes.
+        h.core.handle(Event::Closed { conn: 1 });
+        // A new page, and a recording of its own.
+        recording(&mut h);
+        session(&mut h, json!({"kind":"final","text":"hello"}));
+        session(&mut h, json!({"kind":"ended","reason":"user"}));
+        let calls = h.fake.take();
+        assert!(calls.contains(&"inject hello Auto".to_string()), "{calls:?}");
+        assert!(!calls.iter().any(|c| c.starts_with("keys")), "{calls:?}");
+    }
+
+    #[test]
+    fn a_send_left_over_from_a_lost_ending_is_dropped_when_the_next_recording_starts() {
+        let mut h = Harness::new();
+        recording(&mut h);
+        h.core.handle(Event::Platform(PlatformEvent::MicButton(MicButton::Send)));
+        // The page says the recording is over without its "ended", then records again.
+        h.ext(json!({"type":"state","mode":"normal","recording":false}));
+        session(&mut h, json!({"kind":"started"}));
+        session(&mut h, json!({"kind":"final","text":"hello"}));
+        session(&mut h, json!({"kind":"ended","reason":"user"}));
+        assert!(!h.fake.take().iter().any(|c| c.starts_with("keys")));
     }
 
     #[test]
