@@ -10,9 +10,13 @@ name: native release
 # tar.gz, and kept as the run's `npm-packages` artifact (not attached to the release): packed on
 # Windows, the macOS and Linux binaries would lose their executable bit (packages/native/npm).
 # Running it by hand (workflow_dispatch) is a dry run, also when a tag is picked as its ref: the
-# files end up as workflow artifacts and no release is made. GitHub only offers the manual run once this file is on the default branch,
-# so a push to develop that touches the release files is a dry run as well (path filters do not
-# apply to tag pushes, so the tag trigger is unaffected).
+# files end up as workflow artifacts and no release is made. GitHub only offers the manual run
+# once this file is on the default branch, so a push to develop that touches the release files
+# is a dry run as well (path filters do not apply to tag pushes, so the tag trigger is
+# unaffected).
+#
+# The jobs that build the binaries restore no cache: a cache can be written by other workflows
+# of this repository, and whatever they leave there would end up in the shipped files.
 
 on:
   push:
@@ -88,7 +92,6 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24'
-          cache: 'pnpm'
 
       - name: Build the speech page
         working-directory: .
@@ -147,7 +150,6 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24'
-          cache: 'pnpm'
 
       - name: Build the speech page
         working-directory: .
@@ -205,7 +207,6 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24'
-          cache: 'pnpm'
 
       - name: Build the speech page
         working-directory: .
