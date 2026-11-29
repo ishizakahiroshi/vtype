@@ -1471,6 +1471,10 @@ pub fn run() -> Result<()> {
     let config_path = crate::paths::config_file();
     let (cfg, outcome) = config::load(&config_path);
     tracing::info!(?outcome, "config");
+    let save_to = config::save_path(&config_path, &outcome);
+    if save_to.is_none() {
+        tracing::warn!("config.json could not be read; settings changed now are not saved");
+    }
 
     let (tx, rx) = mpsc::channel::<Event>();
     let accept_tx = tx.clone();
@@ -1496,7 +1500,7 @@ pub fn run() -> Result<()> {
 
     let core_platform = platform.clone();
     thread::spawn(move || {
-        let mut core = Core::new(core_platform.clone(), cfg, Some(config_path));
+        let mut core = Core::new(core_platform.clone(), cfg, save_to);
         if let Some(url) = speech_page {
             core.set_speech_page(url);
         }

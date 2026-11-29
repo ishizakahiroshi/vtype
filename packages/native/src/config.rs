@@ -237,36 +237,57 @@ impl NativeConfig {
 pub enum LoadOutcome {
     Loaded,
     Missing,
+    /// The file is there but could not be read (another program holds it, no permission), or it
+    /// could not be moved aside. It is left as it is: see `save_path`.
     Unreadable,
-    /// The file did not parse and was moved to `config.json.bak`.
+    /// The file was not a config (not UTF-8, or did not parse) and was moved to this path.
     BackedUp(PathBuf),
 }
 
-/// Reads the file; anything wrong with it yields the defaults. A file that exists but does not
-/// parse is moved aside to `<name>.bak` so the next save does not destroy what the user had.
+/// Reads the file; anything wrong with it yields the defaults. A file that exists but is not a
+/// config (not UTF-8, or does not parse) is moved aside (`backup_path`) so the next save does not
+/// destroy what the user had.
 pub fn load(path: &Path) -> (NativeConfig, LoadOutcome) {
-    let text = match fs::read_to_string(path) {
-        Ok(t) => t,
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return (NativeConfig::default(), LoadOutcome::Missing),
         Err(_) => return (NativeConfig::default(), LoadOutcome::Unreadable),
     };
-    match serde_json::from_str::<NativeConfig>(&text) {
-        Ok(cfg) => (cfg, LoadOutcome::Loaded),
-        Err(_) => {
-            let bak = backup_path(path);
-            let _ = fs::remove_file(&bak);
-            match fs::rename(path, &bak) {
-                Ok(()) => (NativeConfig::default(), LoadOutcome::BackedUp(bak)),
-                Err(_) => (NativeConfig::default(), LoadOutcome::Unreadable),
-            }
-        }
+    let parsed = std::str::from_utf8(&bytes).ok().and_then(|text| serde_json::from_str::<NativeConfig>(text).ok());
+    if let Some(cfg) = parsed {
+        return (cfg, LoadOutcome::Loaded);
+    }
+    let bak = backup_path(path);
+    match fs::rename(path, &bak) {
+        Ok(()) => (NativeConfig::default(), LoadOutcome::BackedUp(bak)),
+        Err(_) => (NativeConfig::default(), LoadOutcome::Unreadable),
     }
 }
 
+/// Where the settings may be saved after `load`: nowhere when the file is still there but was not
+/// read, since saving would replace what the user had with the defaults. Changes made then last
+/// until vtype quits.
+pub fn save_path(path: &Path, outcome: &LoadOutcome) -> Option<PathBuf> {
+    match outcome {
+        LoadOutcome::Unreadable => None,
+        LoadOutcome::Loaded | LoadOutcome::Missing | LoadOutcome::BackedUp(_) => Some(path.to_path_buf()),
+    }
+}
+
+/// How many copies of files that were moved aside are kept (`<name>.bak`, `<name>.bak.2` …).
+const BACKUPS: u32 = 10;
+
+/// `<name>.bak`, or the next free `<name>.bak.<n>` so an earlier copy (likely the user's own
+/// settings, from before the first breakage) is never replaced. When all are taken, the newest
+/// slot is reused.
 fn backup_path(path: &Path) -> PathBuf {
-    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
-    name.push(".bak");
-    path.with_file_name(name)
+    let name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    let slot = |n: u32| {
+        let mut s = name.clone();
+        s.push(if n == 1 { ".bak".to_string() } else { format!(".bak.{n}") });
+        path.with_file_name(s)
+    };
+    (1..=BACKUPS).map(slot).find(|p| !p.exists()).unwrap_or_else(|| slot(BACKUPS))
 }
 
 /// Writes through a temporary file so a crash never leaves half a config behind.
@@ -460,5 +481,45 @@ mod tests {
         assert!(!path.exists());
         assert_eq!(fs::read_to_string(&bak).unwrap(), "{ not json");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8_is_moved_aside_as_it_was() {
+        // Saved again in another encoding: the bytes are kept for the user, not read as nothing.
+        let dir = temp_dir("not-utf8");
+        let path = dir.join("config.json");
+        let bytes: &[u8] = b"{\"templates\":[\"\x82\xa0\"]}";
+        fs::write(&path, bytes).unwrap();
+        let (cfg, outcome) = load(&path);
+        assert_eq!(cfg, NativeConfig::default());
+        let bak = dir.join("config.json.bak");
+        assert_eq!(outcome, LoadOutcome::BackedUp(bak.clone()));
+        assert!(!path.exists());
+        assert_eq!(fs::read(&bak).unwrap(), bytes);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn moving_aside_again_keeps_the_earlier_copy() {
+        let dir = temp_dir("broken-twice");
+        let path = dir.join("config.json");
+        fs::write(&path, "{ first").unwrap();
+        assert_eq!(load(&path).1, LoadOutcome::BackedUp(dir.join("config.json.bak")));
+        fs::write(&path, "{ second").unwrap();
+        let (_, outcome) = load(&path);
+        let LoadOutcome::BackedUp(second) = outcome else { panic!("not moved aside: {outcome:?}") };
+        assert_ne!(second, dir.join("config.json.bak"));
+        assert_eq!(fs::read_to_string(dir.join("config.json.bak")).unwrap(), "{ first");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "{ second");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_could_not_be_read_is_never_saved_over() {
+        let path = PathBuf::from("config.json");
+        assert_eq!(save_path(&path, &LoadOutcome::Unreadable), None);
+        assert_eq!(save_path(&path, &LoadOutcome::Loaded), Some(path.clone()));
+        assert_eq!(save_path(&path, &LoadOutcome::Missing), Some(path.clone()));
+        assert_eq!(save_path(&path, &LoadOutcome::BackedUp(PathBuf::from("config.json.bak"))), Some(path.clone()));
     }
 }
