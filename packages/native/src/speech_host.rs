@@ -57,8 +57,11 @@ fn valid_host(host_header: Option<&str>, port: u16) -> bool {
 
 /// A request's line and headers may not be longer than this.
 const HEAD_LIMIT: usize = 8 * 1024;
-/// How long a client has to send its request.
+/// How long a client has to send its request (head and body together, however slowly the bytes
+/// come: it is one deadline, not a fresh timeout for every read).
 const HEAD_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the rest of a refused request is read and thrown away, all of it together.
+const REFUSE_DRAIN: Duration = Duration::from_millis(500);
 /// How often the WebSocket loop looks for replies while it waits for the page.
 const POLL: Duration = Duration::from_millis(100);
 /// The largest settings body accepted (the replacement table is at most 200 short entries).
@@ -155,9 +158,21 @@ struct Head {
     headers: HashMap<String, String>,
     /// Bytes read past the end of the head.
     rest: Vec<u8>,
+    /// When the whole request (a body too) has to be in.
+    deadline: Instant,
 }
 
-fn read_head(stream: &mut TcpStream) -> io::Result<Option<Head>> {
+/// One read that waits only for what is left until `deadline`; `TimedOut` once it has passed.
+fn read_by(stream: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> io::Result<usize> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    stream.set_read_timeout(Some(left))?;
+    stream.read(buf)
+}
+
+fn read_head(stream: &mut TcpStream, deadline: Instant) -> io::Result<Option<Head>> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
     let end = loop {
@@ -167,7 +182,7 @@ fn read_head(stream: &mut TcpStream) -> io::Result<Option<Head>> {
         if buf.len() > HEAD_LIMIT {
             return Ok(None);
         }
-        let n = stream.read(&mut chunk)?;
+        let n = read_by(stream, &mut chunk, deadline)?;
         if n == 0 {
             return Ok(None);
         }
@@ -187,6 +202,7 @@ fn read_head(stream: &mut TcpStream) -> io::Result<Option<Head>> {
         query: target.split_once('?').map(|(_, q)| q.to_string()),
         headers,
         rest: buf[end + 4..].to_vec(),
+        deadline,
     }))
 }
 
@@ -206,11 +222,11 @@ fn respond(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]
 fn refuse(stream: &mut TcpStream, status: &str, text: &[u8]) -> io::Result<()> {
     respond(stream, status, "text/plain; charset=utf-8", text)?;
     let _ = stream.shutdown(std::net::Shutdown::Write);
-    stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+    let until = Instant::now() + REFUSE_DRAIN;
     let mut buf = [0u8; 8192];
     let mut left = 4 * CONFIG_LIMIT;
     while left > 0 {
-        match stream.read(&mut buf) {
+        match read_by(stream, &mut buf, until) {
             Ok(0) | Err(_) => break,
             Ok(n) => left = left.saturating_sub(n),
         }
@@ -256,8 +272,7 @@ fn take_launch_nonce(nonce: &str) -> bool {
 }
 
 fn serve(mut stream: TcpStream, port: u16, token: &str, origin: &str, tx: Sender<Event>) -> io::Result<()> {
-    stream.set_read_timeout(Some(HEAD_TIMEOUT))?;
-    let Some(head) = read_head(&mut stream)? else { return Ok(()) };
+    let Some(head) = read_head(&mut stream, Instant::now() + HEAD_TIMEOUT)? else { return Ok(()) };
     let host_hdr = head.headers.get("host").map(String::as_str);
     if !valid_host(host_hdr, port) {
         return refuse(&mut stream, "403 Forbidden", b"forbidden");
@@ -334,10 +349,13 @@ fn page_post_body(stream: &mut TcpStream, head: &Head, origin: &str) -> io::Resu
     }
     let mut body = head.rest.clone();
     body.truncate(len);
-    if body.len() < len {
-        let mut more = vec![0u8; len - body.len()];
-        stream.read_exact(&mut more)?;
-        body.extend_from_slice(&more);
+    let mut filled = body.len();
+    body.resize(len, 0);
+    while filled < len {
+        match read_by(stream, &mut body[filled..], head.deadline)? {
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            n => filled += n,
+        }
     }
     Ok(Some(body))
 }
@@ -835,6 +853,58 @@ mod tests {
         let err = socket(&h, &format!("/t/{}/ws", "0".repeat(32)), &h.origin()).unwrap_err();
         assert!(matches!(err, tungstenite::Error::Http(ref r) if r.status() == 404), "{err:?}");
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    }
+
+    /// Sends one byte every `gap` until the server lets go of the connection (a write fails); how
+    /// long that took, or `None` when it still held on after `limit`.
+    fn trickle_until_dropped(mut s: TcpStream, gap: Duration, limit: Duration) -> Option<Duration> {
+        let started = Instant::now();
+        while started.elapsed() < limit {
+            if s.write_all(b"a").and_then(|()| s.flush()).is_err() {
+                return Some(started.elapsed());
+            }
+            thread::sleep(gap);
+        }
+        None
+    }
+
+    #[test]
+    fn a_request_head_sent_a_byte_at_a_time_is_cut_off_at_the_deadline() {
+        let (h, _rx) = host();
+        let mut s = TcpStream::connect(addr(&h)).unwrap();
+        s.write_all(b"G").unwrap();
+        // Each byte comes well inside the time one read may wait; the request as a whole does not.
+        let held = trickle_until_dropped(s, Duration::from_secs(1), HEAD_TIMEOUT + Duration::from_secs(4));
+        assert!(held.is_some_and(|d| d < HEAD_TIMEOUT + Duration::from_secs(3)), "{held:?}");
+    }
+
+    #[test]
+    fn a_settings_body_sent_a_byte_at_a_time_is_cut_off_at_the_deadline() {
+        let (h, _rx) = host();
+        let mut s = TcpStream::connect(addr(&h)).unwrap();
+        write!(
+            s,
+            "POST /t/{}/api/config HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {}\r\n\
+             Content-Type: application/json\r\nContent-Length: 1000\r\n\r\n{{",
+            h.token,
+            h.origin()
+        )
+        .unwrap();
+        let held = trickle_until_dropped(s, Duration::from_secs(1), HEAD_TIMEOUT + Duration::from_secs(4));
+        assert!(held.is_some_and(|d| d < HEAD_TIMEOUT + Duration::from_secs(3)), "{held:?}");
+    }
+
+    #[test]
+    fn the_rest_of_a_refused_request_is_not_waited_for_byte_by_byte() {
+        let (h, _rx) = host();
+        let mut s = TcpStream::connect(addr(&h)).unwrap();
+        write!(s, "POST /t/{}/api/config HTTP/1.1\r\nHost: example.com\r\nContent-Length: 100000\r\n\r\n", h.token)
+            .unwrap();
+        let mut answer = Vec::new();
+        s.read_to_end(&mut answer).unwrap();
+        assert!(answer.starts_with(b"HTTP/1.1 403"), "{}", String::from_utf8_lossy(&answer));
+        let held = trickle_until_dropped(s, Duration::from_millis(200), Duration::from_secs(4));
+        assert!(held.is_some_and(|d| d < Duration::from_secs(3)), "{held:?}");
     }
 
     #[test]
