@@ -13,9 +13,9 @@
 //! The port is one of a fixed few, not a random one: Chrome remembers the microphone grant per
 //! origin, and the origin includes the port.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -36,14 +36,63 @@ use crate::speech_assets::asset;
 /// Tried in order; the first free one is used.
 pub const SPEECH_PORTS: [u16; 3] = [47213, 47214, 47215];
 
-/// Maximum simultaneous connections to prevent thread exhaustion / DoS.
+/// Most connections at once that have shown this start's token (the pages, their sockets and the
+/// settings page's requests), to prevent thread exhaustion.
 const MAX_CONCURRENT_CONNECTIONS: usize = 16;
+/// Most connections at once whose request has not shown the token yet. They are counted apart from
+/// the pages' own, and when one more comes the oldest of them is let go: the pages send their
+/// request as soon as they connect, so connections that send none cannot keep them out.
+const MAX_UNCHECKED_CONNECTIONS: usize = 16;
 
 struct ConnGuard(Arc<AtomicUsize>);
 impl Drop for ConnGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// One of the `MAX_CONCURRENT_CONNECTIONS` places, or `None` when all are taken.
+fn take_place(active: &Arc<AtomicUsize>) -> Option<ConnGuard> {
+    if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONCURRENT_CONNECTIONS {
+        active.fetch_sub(1, Ordering::SeqCst);
+        return None;
+    }
+    Some(ConnGuard(active.clone()))
+}
+
+/// Connections whose request has not shown the token yet, oldest first.
+#[derive(Default)]
+struct Unchecked {
+    next: u64,
+    conns: VecDeque<(u64, TcpStream)>,
+}
+
+/// A connection's entry among the unchecked ones; dropping it takes the entry out.
+struct UncheckedEntry {
+    list: Arc<Mutex<Unchecked>>,
+    id: u64,
+}
+
+impl Drop for UncheckedEntry {
+    fn drop(&mut self) {
+        let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
+        list.conns.retain(|(id, _)| *id != self.id);
+    }
+}
+
+/// Counts a new connection among the unchecked ones, letting the oldest go when there are too many.
+fn add_unchecked(list: &Arc<Mutex<Unchecked>>, stream: &TcpStream) -> Option<UncheckedEntry> {
+    let handle = stream.try_clone().ok()?;
+    let mut unchecked = list.lock().unwrap_or_else(|e| e.into_inner());
+    while unchecked.conns.len() >= MAX_UNCHECKED_CONNECTIONS {
+        let Some((_, oldest)) = unchecked.conns.pop_front() else { break };
+        tracing::debug!("speech page connection let go: too many without a request");
+        let _ = oldest.shutdown(Shutdown::Both);
+    }
+    let id = unchecked.next;
+    unchecked.next += 1;
+    unchecked.conns.push_back((id, handle));
+    Some(UncheckedEntry { list: list.clone(), id })
 }
 
 fn valid_host(host_header: Option<&str>, port: u16) -> bool {
@@ -102,22 +151,17 @@ fn start_on(ports: &[u16], tx: Sender<Event>) -> Result<SpeechHost> {
     let token = host.token.clone();
     let origin = host.origin();
     let active_conns = Arc::new(AtomicUsize::new(0));
+    let unchecked = Arc::new(Mutex::new(Unchecked::default()));
     tracing::info!(port, "speech page server listening");
     thread::spawn(move || {
         for stream in listener.incoming() {
             match stream {
                 Ok(stream) => {
-                    if active_conns.load(Ordering::SeqCst) >= MAX_CONCURRENT_CONNECTIONS {
-                        tracing::warn!("speech page connection dropped: max connections reached");
-                        drop(stream);
-                        continue;
-                    }
-                    active_conns.fetch_add(1, Ordering::SeqCst);
-                    let guard = ConnGuard(active_conns.clone());
+                    let Some(entry) = add_unchecked(&unchecked, &stream) else { continue };
                     let (tx, token, origin) = (tx.clone(), token.clone(), origin.clone());
+                    let active = active_conns.clone();
                     thread::spawn(move || {
-                        let _guard = guard;
-                        if let Err(e) = serve(stream, port, &token, &origin, tx) {
+                        if let Err(e) = serve(stream, entry, &active, port, &token, &origin, tx) {
                             tracing::debug!(error = %e, "speech page connection ended");
                         }
                     });
@@ -271,7 +315,15 @@ fn take_launch_nonce(nonce: &str) -> bool {
     }
 }
 
-fn serve(mut stream: TcpStream, port: u16, token: &str, origin: &str, tx: Sender<Event>) -> io::Result<()> {
+fn serve(
+    mut stream: TcpStream,
+    unchecked: UncheckedEntry,
+    active: &Arc<AtomicUsize>,
+    port: u16,
+    token: &str,
+    origin: &str,
+    tx: Sender<Event>,
+) -> io::Result<()> {
     let Some(head) = read_head(&mut stream, Instant::now() + HEAD_TIMEOUT)? else { return Ok(()) };
     let host_hdr = head.headers.get("host").map(String::as_str);
     if !valid_host(host_hdr, port) {
@@ -295,6 +347,12 @@ fn serve(mut stream: TcpStream, port: u16, token: &str, origin: &str, tx: Sender
         head.path.strip_prefix("/t/").and_then(|p| p.strip_prefix(token)).and_then(|p| p.strip_prefix('/'))
     else {
         return not_found(&mut stream);
+    };
+    // It showed the token: from here it counts among the pages' own connections.
+    drop(unchecked);
+    let Some(_place) = take_place(active) else {
+        tracing::warn!("speech page connection refused: max connections reached");
+        return unavailable(&mut stream);
     };
     if name == "api/config" {
         return serve_config(stream, head, origin, tx);
@@ -905,6 +963,37 @@ mod tests {
         assert!(answer.starts_with(b"HTTP/1.1 403"), "{}", String::from_utf8_lossy(&answer));
         let held = trickle_until_dropped(s, Duration::from_millis(200), Duration::from_secs(4));
         assert!(held.is_some_and(|d| d < Duration::from_secs(3)), "{held:?}");
+    }
+
+    /// Opens `n` connections that never send anything, and waits until the server has them all.
+    fn silent_connections(h: &SpeechHost, n: usize) -> Vec<TcpStream> {
+        let idle = (0..n).map(|_| TcpStream::connect(addr(h)).unwrap()).collect();
+        thread::sleep(Duration::from_millis(300));
+        idle
+    }
+
+    #[test]
+    fn connections_that_never_send_a_request_do_not_lock_the_pages_out() {
+        let (h, rx) = host();
+        let idle = silent_connections(&h, MAX_UNCHECKED_CONNECTIONS);
+        let (head, _) = get(&h, &format!("/t/{}/speech", h.token));
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let idle_too = silent_connections(&h, MAX_UNCHECKED_CONNECTIONS);
+        let ws = socket(&h, &format!("/t/{}/ws", h.token), &h.origin());
+        assert!(ws.is_ok(), "{:?}", ws.err());
+        assert!(matches!(next(&rx), Event::Request { req: Request::HostHello { .. }, .. }));
+        drop((idle, idle_too));
+    }
+
+    #[test]
+    fn an_open_page_socket_is_not_pushed_out_by_new_connections() {
+        let (h, rx) = host();
+        let mut ws = socket(&h, &format!("/t/{}/ws", h.token), &h.origin()).unwrap();
+        assert!(matches!(next(&rx), Event::Request { req: Request::HostHello { .. }, .. }));
+        let idle = silent_connections(&h, 2 * MAX_UNCHECKED_CONNECTIONS);
+        ws.send(Message::text(json!({"type":"hello"}).to_string())).unwrap();
+        assert!(matches!(next(&rx), Event::Request { req: Request::FromExtension { .. }, .. }));
+        drop(idle);
     }
 
     #[test]
