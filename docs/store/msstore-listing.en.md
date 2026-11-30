@@ -17,7 +17,7 @@ What it does:
 - A shortcut that works from any app, and a tray icon
 - Input modes (normal / English / katakana) that stay until you change them
 - A replacement table: "when it hears A, write B"
-- Nothing is typed into password fields
+- Nothing is typed into password fields that Windows reports as password fields, nor into the sign-in and credential screens
 - No account, no time limit, no paid plan
 
 Where your voice goes:

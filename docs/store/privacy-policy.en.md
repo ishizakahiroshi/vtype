@@ -137,7 +137,11 @@ runs apart from the extension, and each works without the other.
   marked so that they stay out of the Windows clipboard history (Win+V) and out of syncing across
   devices
 - It types nothing into password fields (on Windows and macOS it asks the system what kind of
-  field it is; on Linux it leaves out the ones the system's accessibility service can identify)
+  field it is; on Linux it leaves out the ones the system's accessibility service can identify; on
+  Windows it also types nothing into the credential, administrator-approval and sign-in screens).
+  When the system does not say what kind of field it is (on Linux without the accessibility
+  service, or in an app that does not report its fields), vtype cannot tell a password field and
+  types. A password asked for inside a terminal (`sudo` and the like) is not recognised as one either
 - On your computer it keeps a settings file (`config.json`: the shortcut, the input mode, the
   replacement table, whether the icon is shown, whether you agreed, and so on) and a log (`vtype.log`: at most 1 MB, two generations; only times,
   kinds of events, errors and, for some events, the name of the app in front (the executable's
