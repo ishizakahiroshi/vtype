@@ -409,7 +409,12 @@ impl Core {
                 }
             }
         }
-        let url = chrome_launch::page_url(&base, self.config.consented, placement);
+        let url = chrome_launch::page_url(
+            &base,
+            self.config.consented,
+            placement,
+            self.platform.hidden_page_has_taskbar_button(),
+        );
         let args = chrome_launch::speech_args(&self.profile_dir, &crate::speech_host::launch_url(&url), placement);
         tracing::info!(?placement, "not connected; starting Chrome");
         if let Err(e) = self.platform.launch_chrome(&args) {

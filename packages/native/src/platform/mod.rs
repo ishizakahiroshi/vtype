@@ -242,6 +242,11 @@ pub trait Platform: Send + Sync {
     fn autostart_here(&self) {}
     /// Starts Chrome with `args` (e.g. `--no-startup-window`, or a URL to open).
     fn launch_chrome(&self, args: &[String]) -> Result<(), PlatformError>;
+    /// Whether the off-screen speech page keeps a taskbar (or Dock) button the user can click.
+    /// Windows takes it away (`launch_chrome`).
+    fn hidden_page_has_taskbar_button(&self) -> bool {
+        true
+    }
     fn open_url(&self, url: &str) -> Result<(), PlatformError>;
     fn copy_to_clipboard(&self, text: &str) -> Result<(), PlatformError>;
     /// e.g. `Windows 10.0.26200`.

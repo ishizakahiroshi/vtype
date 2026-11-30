@@ -173,6 +173,11 @@ impl Platform for WindowsPlatform {
         system::launch_chrome(args)
     }
 
+    fn hidden_page_has_taskbar_button(&self) -> bool {
+        // launch_chrome makes the off-screen window a tool window, off the taskbar.
+        false
+    }
+
     fn open_url(&self, url: &str) -> Result<(), PlatformError> {
         system::open_url(url)
     }
