@@ -251,7 +251,11 @@ pub trait Platform: Send + Sync {
     fn copy_to_clipboard(&self, text: &str) -> Result<(), PlatformError>;
     /// Leaves words on the clipboard for the user to paste, because they could not be typed. Not
     /// the user's own "Copy" (`copy_to_clipboard`): Windows keeps them out of its clipboard history
-    /// (Win+V) and the cloud clipboard, as it does for the words it pastes.
+    /// (Win+V) and the cloud clipboard, as it does for the words it pastes. Elsewhere it is the
+    /// plain copy. On Windows there is no default, so a build without its own cannot compile.
+    #[cfg(windows)]
+    fn copy_unrecorded(&self, text: &str) -> Result<(), PlatformError>;
+    #[cfg(not(windows))]
     fn copy_unrecorded(&self, text: &str) -> Result<(), PlatformError> {
         self.copy_to_clipboard(text)
     }
