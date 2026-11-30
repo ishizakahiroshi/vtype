@@ -186,6 +186,10 @@ impl Platform for WindowsPlatform {
         system::copy_to_clipboard(text)
     }
 
+    fn copy_unrecorded(&self, text: &str) -> Result<(), PlatformError> {
+        system::copy_unrecorded(text)
+    }
+
     fn os_description(&self) -> String {
         system::os_description()
     }

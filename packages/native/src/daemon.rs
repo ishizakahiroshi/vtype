@@ -1121,7 +1121,7 @@ impl Core {
             Err(e) => {
                 tracing::warn!(error = %e, "could not insert; copying instead");
                 self.errors.push("inject_failed");
-                if self.platform.copy_to_clipboard(text).is_ok() {
+                if self.platform.copy_unrecorded(text).is_ok() {
                     self.platform.tell(&t("native_notifyPasteManually"), MESSAGE_HOLD, true);
                     return Put::Copied;
                 }
@@ -1658,6 +1658,13 @@ pub mod tests {
         }
         fn copy_to_clipboard(&self, text: &str) -> Result<(), PlatformError> {
             self.log(format!("copy {}", text.len()));
+            if *self.copy_fails.lock().unwrap() {
+                return Err(PlatformError::Failed("the clipboard is busy".into()));
+            }
+            Ok(())
+        }
+        fn copy_unrecorded(&self, text: &str) -> Result<(), PlatformError> {
+            self.log(format!("copy unrecorded {}", text.len()));
             if *self.copy_fails.lock().unwrap() {
                 return Err(PlatformError::Failed("the clipboard is busy".into()));
             }
@@ -2733,7 +2740,9 @@ pub mod tests {
         *h.fake.inject.lock().unwrap() = Some(Err(PlatformError::Failed("x".into())));
         h.ext(json!({"type":"session","event":{"kind":"final","text":"abc"}}));
         let calls = h.fake.take();
-        assert!(calls.contains(&"copy 3".to_string()));
+        // Not the user's own "Copy": kept out of the clipboard history.
+        assert!(calls.contains(&"copy unrecorded 3".to_string()), "{calls:?}");
+        assert!(!calls.contains(&"copy 3".to_string()), "{calls:?}");
         assert!(calls.contains(&format!("tell {} 6s notify=true", t("native_notifyPasteManually"))));
     }
 

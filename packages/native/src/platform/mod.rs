@@ -249,6 +249,12 @@ pub trait Platform: Send + Sync {
     }
     fn open_url(&self, url: &str) -> Result<(), PlatformError>;
     fn copy_to_clipboard(&self, text: &str) -> Result<(), PlatformError>;
+    /// Leaves words on the clipboard for the user to paste, because they could not be typed. Not
+    /// the user's own "Copy" (`copy_to_clipboard`): Windows keeps them out of its clipboard history
+    /// (Win+V) and the cloud clipboard, as it does for the words it pastes.
+    fn copy_unrecorded(&self, text: &str) -> Result<(), PlatformError> {
+        self.copy_to_clipboard(text)
+    }
     /// e.g. `Windows 10.0.26200`.
     fn os_description(&self) -> String;
     /// BCP 47-ish UI language of the OS, e.g. `ja-JP`.

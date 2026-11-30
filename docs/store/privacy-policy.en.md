@@ -131,9 +131,10 @@ runs apart from the extension, and each works without the other.
   or quit vtype)
 - On Windows the default input method (automatic) pastes, so recognised text goes on the clipboard
   for a moment every time. The text is also put on the clipboard if you choose the "paste" method
-  in the settings, on Linux under Wayland when direct typing is not possible, and when you press
-  "Copy" in that bubble (pasting puts the clipboard's previous text, and on Windows a previous
-  image, back afterwards). On Windows, the text put there for pasting and the text put back are
+  in the settings, on Linux under Wayland when direct typing is not possible, when typing fails
+  (it is left there for you to paste), and when you press "Copy" in that bubble (pasting puts the
+  clipboard's previous text, and on Windows a previous image, back afterwards). On Windows, the
+  text put there for pasting, the text put back and the text left there when typing fails are
   marked so that they stay out of the Windows clipboard history (Win+V) and out of syncing across
   devices
 - It types nothing into password fields (on Windows and macOS it asks the system what kind of
