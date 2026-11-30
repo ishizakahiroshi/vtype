@@ -186,9 +186,15 @@ fn start_on(ports: &[u16], tx: Sender<Event>) -> Result<SpeechHost> {
             match stream {
                 Ok(stream) => {
                     let Some(entry) = add_unchecked(&unchecked, &stream) else { continue };
+                    #[cfg(test)]
+                    let hold = tests::take_hold(port);
                     let (tx, token, origin) = (tx.clone(), token.clone(), origin.clone());
                     let active = active_conns.clone();
                     thread::spawn(move || {
+                        #[cfg(test)]
+                        if let Some(hold) = hold {
+                            let _ = hold.recv();
+                        }
                         if let Err(e) = serve(stream, entry, &active, port, &token, &origin, tx) {
                             tracing::debug!(error = %e, "speech page connection ended");
                         }
@@ -1049,44 +1055,49 @@ mod tests {
         Ok(String::from_utf8_lossy(&all).into_owned())
     }
 
+    /// Threads to hold back, by the port of their host: the next connection a host accepts does
+    /// not start to serve until the test sends on (or drops) the other end.
+    static HOLDS: Mutex<Vec<(u16, Receiver<()>)>> = Mutex::new(Vec::new());
+
+    pub(super) fn take_hold(port: u16) -> Option<Receiver<()>> {
+        let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        let i = holds.iter().position(|(p, _)| *p == port)?;
+        Some(holds.remove(i).1)
+    }
+
+    fn hold_next(h: &SpeechHost) -> Sender<()> {
+        let (release, hold) = mpsc::channel();
+        HOLDS.lock().unwrap().push((h.port(), hold));
+        release
+    }
+
     #[test]
     fn a_program_that_keeps_connecting_does_not_push_the_pages_out() {
         let (h, _rx) = host();
-        let stop = Arc::new(AtomicBool::new(false));
-        // Two threads connect over and over and send nothing, each keeping its newest 64 open.
-        let flood: Vec<_> = (0..2)
-            .map(|_| {
-                let (stop, at) = (stop.clone(), addr(&h));
-                thread::spawn(move || {
-                    let mut open = VecDeque::new();
-                    while !stop.load(Ordering::Relaxed) {
-                        if let Ok(s) = TcpStream::connect(at) {
-                            open.push_back(s);
-                            if open.len() > 64 {
-                                open.pop_front();
-                            }
-                        }
-                    }
-                })
-            })
-            .collect();
-        thread::sleep(Duration::from_millis(100));
-        let path = format!("/t/{}/speech", h.token);
-        let failed: Vec<String> = (0..30)
-            .filter_map(|_| {
-                thread::sleep(Duration::from_millis(20));
-                match try_get(&h, &path) {
-                    Ok(answer) if answer.starts_with("HTTP/1.1 200") => None,
-                    Ok(answer) => Some(answer.lines().next().unwrap_or_default().to_string()),
-                    Err(e) => Some(e.to_string()),
-                }
-            })
-            .collect();
-        stop.store(true, Ordering::Relaxed);
-        for f in flood {
-            f.join().unwrap();
+        // The page connects and sends its request, but its thread has not started to read it yet
+        // (it is held back here, the way a busy machine may hold it).
+        let release = hold_next(&h);
+        let mut page = TcpStream::connect(addr(&h)).unwrap();
+        write!(page, "GET /t/{}/speech HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", h.token).unwrap();
+        // Meanwhile a program connects again and again and sends nothing: far more connections
+        // than the limit, in bursts, each burst's threads already waiting for a request.
+        let mut flood = Vec::new();
+        for _ in 0..6 {
+            for _ in 0..MAX_UNCHECKED_CONNECTIONS / 2 {
+                flood.push(TcpStream::connect(addr(&h)).unwrap());
+            }
+            thread::sleep(Duration::from_millis(100));
         }
-        assert!(failed.is_empty(), "{} of 30 failed: {failed:?}", failed.len());
+        // The server accepts in order: once this one is answered, it has taken in all the others.
+        let probe = try_get(&h, "/").unwrap();
+        assert!(probe.starts_with("HTTP/1.1 404"), "{probe}");
+        release.send(()).unwrap();
+        page.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut answer = Vec::new();
+        let read = page.read_to_end(&mut answer);
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.starts_with("HTTP/1.1 200"), "the page's connection was let go: {read:?} {answer:?}");
+        drop(flood);
     }
 
     #[test]
