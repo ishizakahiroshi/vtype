@@ -150,7 +150,12 @@ mod owner {
         let sddl: Vec<u16> = format!("D:P(A;;GA;;;{user})").encode_utf16().chain(std::iter::once(0)).collect();
         let mut sd: *mut c_void = ptr::null_mut();
         if unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, ptr::null_mut())
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                ptr::null_mut(),
+            )
         } == 0
         {
             return Err(io::Error::last_os_error());
