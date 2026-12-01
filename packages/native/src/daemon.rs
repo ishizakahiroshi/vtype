@@ -191,6 +191,8 @@ pub struct Core {
     /// Words said while no text field had the focus, kept above the mic until the user copies,
     /// inserts or throws them away (plan C11). Empty when there are none.
     kept: String,
+    /// The next setting changed is not saved because config.json could not be read: say so.
+    tell_unsaved: bool,
 }
 
 impl Core {
@@ -230,7 +232,14 @@ impl Core {
             silence_stop_at: None,
             stop_sent: false,
             kept: String::new(),
+            tell_unsaved: false,
         }
+    }
+
+    /// config.json is there but could not be read, so it is not written over (`config::save_path`):
+    /// the user is told so, once, when a setting changes.
+    pub fn config_was_unread(&mut self) {
+        self.tell_unsaved = true;
     }
 
     /// Lets the daemon write the microphone grant into its Chrome profile (chrome_launch.rs).
@@ -1131,7 +1140,7 @@ impl Core {
                     self.keep(words);
                     return Put::Kept;
                 }
-                self.platform.tell(&t("native_bubbleKeptCopyFailed"), MESSAGE_HOLD, true);
+                self.platform.tell(&t("native_notifyWordsLost"), MESSAGE_HOLD, true);
                 Put::Refused
             }
         }
@@ -1143,6 +1152,8 @@ impl Core {
                 tracing::warn!(error = %e, "could not save config.json");
                 self.errors.push("config_save_failed");
             }
+        } else if std::mem::take(&mut self.tell_unsaved) {
+            self.platform.tell(&t("native_notifyConfigUnreadable"), MESSAGE_HOLD, true);
         }
     }
 
@@ -1477,7 +1488,8 @@ pub fn run() -> Result<()> {
     let (cfg, outcome) = config::load(&config_path);
     tracing::info!(?outcome, "config");
     let save_to = config::save_path(&config_path, &outcome);
-    if save_to.is_none() {
+    let unread = save_to.is_none();
+    if unread {
         tracing::warn!("config.json could not be read; settings changed now are not saved");
     }
 
@@ -1506,6 +1518,9 @@ pub fn run() -> Result<()> {
     let core_platform = platform.clone();
     thread::spawn(move || {
         let mut core = Core::new(core_platform.clone(), cfg, save_to);
+        if unread {
+            core.config_was_unread();
+        }
         if let Some(url) = speech_page {
             core.set_speech_page(url);
         }
@@ -2772,9 +2787,30 @@ pub mod tests {
         *h.fake.copy_fails.lock().unwrap() = true;
         session(&mut h, json!({"kind":"final","text":"abc"}));
         let calls = h.fake.take();
-        assert!(calls.contains(&format!("tell {} 6s notify=true", t("native_bubbleKeptCopyFailed"))), "{calls:?}");
+        // Not "could not copy" alone: the words were neither typed nor copied, and are gone.
+        assert!(calls.contains(&format!("tell {} 6s notify=true", t("native_notifyWordsLost"))), "{calls:?}");
+        assert_ne!(t("native_notifyWordsLost"), "native_notifyWordsLost");
         assert!(!calls.contains(&format!("tell {} 6s notify=true", t("native_notifyPasteManually"))), "{calls:?}");
         assert!(!calls.iter().any(|c| c.starts_with("kept")), "{calls:?}");
+    }
+
+    #[test]
+    fn settings_that_cannot_be_saved_because_the_file_was_unread_are_told_about_once() {
+        let mut h = Harness::new();
+        h.core.config_was_unread();
+        h.cli(Request::SetConfig { config: NativeConfig { hotkey: Some("Ctrl+Alt+V".into()), ..Default::default() } });
+        let told = format!("tell {} 6s notify=true", t("native_notifyConfigUnreadable"));
+        assert_ne!(t("native_notifyConfigUnreadable"), "native_notifyConfigUnreadable");
+        assert_eq!(h.fake.take().iter().filter(|c| **c == told).count(), 1);
+        h.cli(Request::SetConfig { config: NativeConfig::default() });
+        assert!(!h.fake.take().contains(&told));
+    }
+
+    #[test]
+    fn nothing_is_told_about_saving_when_the_file_was_read() {
+        let mut h = Harness::new();
+        h.cli(Request::SetConfig { config: NativeConfig::default() });
+        assert!(!h.fake.take().iter().any(|c| c.contains(&t("native_notifyConfigUnreadable"))));
     }
 
     #[test]

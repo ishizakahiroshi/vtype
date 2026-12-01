@@ -54,7 +54,12 @@ describe("About vtype on the options page", () => {
     expect(href("about_license")).toBe(fixture.links.license);
     // The extension has no desktop parts: only the dictionary's licenses, which it carries.
     const notices = [...row[translate("about_notices", "en")]!.querySelectorAll("a")];
-    expect(notices.map((a) => a.getAttribute("href"))).toEqual(["dict/LICENSE-kuromoji.txt", "dict/NOTICE.md"]);
+    expect(notices.map((a) => a.getAttribute("href"))).toEqual([
+      "dict/LICENSE-kuromoji.txt",
+      "dict/NOTICE.md",
+      "dict/LICENSE-async.txt",
+      "dict/LICENSE-doublearray.txt",
+    ]);
     // It opens in a new tab and says nothing about the desktop app.
     for (const a of about.querySelectorAll("a")) expect(a.target).toBe("_blank");
     expect(about.textContent).not.toContain(translate("optionsDesktopTitle", "en"));

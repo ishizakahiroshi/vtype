@@ -720,3 +720,80 @@ describe("[C9] a profile where chrome.storage.sync is refused", () => {
     expect(micCount(g)).toBe(0);
   });
 });
+
+// chrome.storage.local belongs to one device; sync follows the profile to every device. This
+// stub is one device: `sync.set` from the test is what arrives from the other device.
+describe("[C9] the same profile on two devices", () => {
+  /** This device after it switched ORIGIN off: both areas hold it. */
+  async function switchedOffHere(): Promise<StubStorage> {
+    const store = stubStorage({ [EXCLUDED_KEY]: [ORIGIN] });
+    await store.view.local?.set({ [EXCLUDED_KEY]: [ORIGIN] });
+    return store;
+  }
+
+  it("a site switched back on from the other device stays on here when the page is opened again", async () => {
+    const store = await switchedOffHere();
+    await store.view.sync?.set({ [EXCLUDED_KEY]: [] });
+    mount(`<input id="a" type="text">`, { a: FIELD_A });
+    const g = await open(store.view);
+
+    expect(g.excluded).toBe(false);
+    expect(micCount(g)).toBe(1);
+  });
+
+  it("switching another site off here does not put back what the other device removed", async () => {
+    const store = await switchedOffHere();
+    await store.view.sync?.set({ [EXCLUDED_KEY]: [] });
+    const fields = mount(`<input id="a" type="text">`, { a: FIELD_A });
+    fields.a.focus();
+    const other = "https://allowed.example.org";
+    const g = await open(store.view, other);
+
+    siteOffButton(g).click();
+    await settle();
+
+    expect(store.items()[EXCLUDED_KEY]).toEqual([other]);
+    expect(store.items("local")[EXCLUDED_KEY]).toEqual([other]);
+  });
+
+  it("a change from the other device brings this device's local copy up to date", async () => {
+    const store = await switchedOffHere();
+    mount(`<input id="a" type="text">`, { a: FIELD_A });
+    await open(store.view, "https://allowed.example.org");
+
+    await store.view.sync?.set({ [EXCLUDED_KEY]: [] });
+    await settle();
+
+    expect(store.items("local")[EXCLUDED_KEY]).toEqual([]);
+  });
+
+  it("a write that only local took is reported as failed while sync holds the list", async () => {
+    // sync answers reads but refuses this write (full, or written too often): the list read
+    // back is sync's, so a local-only copy would be undone on the next page load.
+    const store = stubStorage({ [EXCLUDED_KEY]: [] });
+    const sync = store.view.sync;
+    if (sync === undefined) throw new Error("the stub has no sync area");
+    const view: StorageView = {
+      ...store.view,
+      sync: {
+        get: (keys) => sync.get(keys),
+        set: async () => {
+          throw new Error("quota");
+        },
+      },
+    };
+    document.body.innerHTML = [
+      `<form id="site-form"><input id="site-input" type="text"><button id="site-add" type="submit"></button></form>`,
+      `<p id="site-empty"></p><ul id="site-list"></ul><p id="status"></p>`,
+    ].join("");
+    initOptionsPage({ storage: view, language: "en" });
+    await settle();
+
+    (document.getElementById("site-input") as HTMLInputElement).value = "example.com";
+    document.getElementById("site-form")?.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+    await settle();
+
+    expect(document.getElementById("status")?.textContent).toBe("Could not save the list.");
+    expect(document.querySelectorAll("#site-list .site")).toHaveLength(0);
+  });
+});

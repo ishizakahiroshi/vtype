@@ -26,14 +26,139 @@ pub fn listen_at(endpoint: &str) -> io::Result<Listener> {
         // still there is a leftover from a crash and may be replaced.
         ListenerOptions::new().name(name).try_overwrite(true).create_sync()
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // Only this user may open the pipe (the default lets everyone read it). The first
+        // instance is created with FILE_FLAG_FIRST_PIPE_INSTANCE by interprocess, so a pipe of
+        // this name made by anyone else first makes this fail instead of sharing the name.
+        use interprocess::os::windows::local_socket::ListenerOptionsExt;
+        ListenerOptions::new().name(name).security_descriptor(owner::only_this_user()?).create_sync()
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         ListenerOptions::new().name(name).create_sync()
     }
 }
 
 pub fn connect_at(endpoint: &str) -> io::Result<Stream> {
-    Stream::connect(endpoint.to_fs_name::<GenericFilePath>()?)
+    #[cfg(windows)]
+    {
+        connect_checked(endpoint, owner::process_is_ours)
+    }
+    #[cfg(not(windows))]
+    {
+        // The socket sits in a directory only this user can enter (XDG_RUNTIME_DIR or the data dir).
+        Stream::connect(endpoint.to_fs_name::<GenericFilePath>()?)
+    }
+}
+
+/// Windows pipe names are machine-wide, so another user's process can make one with the
+/// daemon's name first. Connects, and talks only to a pipe whose server is a process of this
+/// user: nothing is written before that is known (a server cannot act as its client before it has
+/// read from the pipe).
+#[cfg(windows)]
+fn connect_checked(endpoint: &str, is_ours: impl Fn(u32) -> bool) -> io::Result<Stream> {
+    let stream = Stream::connect(endpoint.to_fs_name::<GenericFilePath>()?)?;
+    let server = stream.peer_creds()?.pid();
+    if server.is_some_and(is_ours) {
+        Ok(stream)
+    } else {
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "the pipe belongs to another user"))
+    }
+}
+
+/// Who owns a process, and a security descriptor that lets only this user in.
+#[cfg(windows)]
+mod owner {
+    use std::ffi::c_void;
+    use std::io;
+    use std::ptr;
+
+    use interprocess::os::windows::security_descriptor::{
+        AsSecurityDescriptorExt, BorrowedSecurityDescriptor, SecurityDescriptor,
+    };
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{EqualSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    struct Owned(HANDLE);
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// The process's TOKEN_USER, in a buffer aligned for it (the SID points into the buffer).
+    fn token_user(process: HANDLE) -> io::Result<Vec<u64>> {
+        let mut token: HANDLE = ptr::null_mut();
+        if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token = Owned(token);
+        let mut len = 0u32;
+        unsafe { GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &mut len) };
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        if unsafe { GetTokenInformation(token.0, TokenUser, buf.as_mut_ptr().cast(), len, &mut len) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(buf)
+    }
+
+    fn sid(token_user: &[u64]) -> *mut c_void {
+        unsafe { (*token_user.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+    }
+
+    fn this_user() -> io::Result<Vec<u64>> {
+        // GetCurrentProcess is a pseudo handle: nothing to close.
+        token_user(unsafe { GetCurrentProcess() })
+    }
+
+    /// True when process `pid` runs as this user. False when that cannot be found out.
+    pub fn process_is_ours(pid: u32) -> bool {
+        let Ok(mine) = this_user() else { return false };
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            return false;
+        }
+        let process = Owned(process);
+        let Ok(theirs) = token_user(process.0) else { return false };
+        unsafe { EqualSid(sid(&mine), sid(&theirs)) != 0 }
+    }
+
+    /// Full access for this user, and for nobody else.
+    pub fn only_this_user() -> io::Result<SecurityDescriptor> {
+        let mine = this_user()?;
+        let mut text: *mut u16 = ptr::null_mut();
+        if unsafe { ConvertSidToStringSidW(sid(&mine), &mut text) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let user = {
+            let len = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
+            let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
+            unsafe { LocalFree(text.cast()) };
+            s
+        };
+        let sddl: Vec<u16> = format!("D:P(A;;GA;;;{user})").encode_utf16().chain(std::iter::once(0)).collect();
+        let mut sd: *mut c_void = ptr::null_mut();
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, ptr::null_mut())
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let owned = unsafe { BorrowedSecurityDescriptor::from_ptr(sd) }.to_owned_sd();
+        unsafe { LocalFree(sd) };
+        owned
+    }
 }
 
 /// Writes `value` as one line.
@@ -201,6 +326,40 @@ mod tests {
         let endpoint = test_endpoint("nobody");
         assert!(request_at(&endpoint, &Request::Status).is_err());
         assert!(!daemon_answers(&endpoint));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_process_of_this_user_counts_as_ours() {
+        assert!(owner::process_is_ours(std::process::id()));
+        // The System process (pid 4) and the idle process (pid 0) are never this user's.
+        assert!(!owner::process_is_ours(4));
+        assert!(!owner::process_is_ours(0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_pipe_of_someone_else_is_left_before_anything_is_written() {
+        // The server's process is what is asked about; when it is not this user's, the stream is
+        // dropped without a write (connect_checked returns before handing it to anyone).
+        let endpoint = test_endpoint("not-ours");
+        let _listener = listen_at(&endpoint).unwrap();
+        let asked = std::cell::Cell::new(None);
+        let err = connect_checked(&endpoint, |pid| {
+            asked.set(Some(pid));
+            false
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(asked.get(), Some(std::process::id()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_name_cannot_be_taken_while_the_daemon_listens() {
+        let endpoint = test_endpoint("first");
+        let _listener = listen_at(&endpoint).unwrap();
+        assert!(listen_at(&endpoint).is_err());
     }
 
     #[test]

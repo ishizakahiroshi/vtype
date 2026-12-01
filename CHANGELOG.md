@@ -107,7 +107,12 @@ from it. Releasing turns `## [Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD` and op
 
 ### Fixed
 
--
+- A press on a mic (beside the field or in the panel) starts a recording only when the browser
+  reports that mic as fully visible and in place for half a second, and, for a mouse or pen,
+  when the pointer moved onto the mic or rested on it for half a second; otherwise the panel
+  says why and nothing starts. With the `hover` setting, a mic that only just appeared starts
+  once it has been in view long enough. Stopping a recording is not affected. The faint look of
+  the mic at rest now comes from its colours instead of transparency.
 
 ## [0.1.0] - 2026-09-22
 

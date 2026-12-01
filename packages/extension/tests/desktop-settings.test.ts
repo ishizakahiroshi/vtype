@@ -727,7 +727,12 @@ describe("About vtype on the desktop settings page", () => {
     expect(row[translate("about_voice", "en")]?.textContent).toContain(translate("speech_consent_lead", "en"));
     const notices = [...row[translate("about_notices", "en")]!.querySelectorAll("a")].map((a) => a.href);
     expect(notices[0]).toBe("https://github.com/ishizakahiroshi/vtype/releases/download/native-v9.8.7/THIRD_PARTY_NOTICES.txt");
-    expect(notices).toHaveLength(3);
+    // ... then kuromoji's license and notice, and those of its two bundled MIT dependencies.
+    expect(notices).toHaveLength(5);
+    expect(notices.slice(3).map((href) => href.slice(href.lastIndexOf("/") + 1))).toEqual([
+      "LICENSE-async.txt",
+      "LICENSE-doublearray.txt",
+    ]);
     // Reading the version is not a settings call.
     expect(app.calls).toEqual([{ url: API, method: "GET", body: undefined }]);
   });
