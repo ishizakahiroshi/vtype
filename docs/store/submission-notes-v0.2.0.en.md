@@ -30,8 +30,9 @@ Entering text into text fields on web pages by voice.
 The text for `offscreen`, `storage` and the content script's `http://*/*` and `https://*/*` is the
 same as in v0.1.0. No permission is added; only the `storage` text gains:
 
-- `storage` now also keeps the input mode (`inputMode`) and the replacement table
-  (`replacements`, in `chrome.storage.local`)
+- `storage` now also keeps the input mode (`inputMode`), the replacement table
+  (`replacements`, in `chrome.storage.local`) and whether unneeded spaces between Japanese words
+  are removed (`removeJapaneseSpaces`, on by default)
 
 ## Data handling
 

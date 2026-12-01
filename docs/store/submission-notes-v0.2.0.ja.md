@@ -27,8 +27,8 @@ Web ページのテキスト入力欄へ、音声で文字を入力すること�
 `offscreen` / `storage` / content script の `http://*/*` と `https://*/*` の説明は v0.1.0 と同じ文を使う。
 権限は増えない。`storage` の説明にだけ次を足す:
 
-- `storage` の保存項目に、入力モード（`inputMode`）と置き換え表（`replacements`・`chrome.storage.local`）を
-  足します
+- `storage` の保存項目に、入力モード（`inputMode`）、置き換え表（`replacements`・`chrome.storage.local`）、
+  日本語の語と語の間の不要な空白を除去するかどうか（`removeJapaneseSpaces`。既定は除去する）を足します
 
 ## データ取り扱い
 
