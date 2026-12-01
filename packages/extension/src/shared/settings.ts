@@ -375,6 +375,42 @@ export function watchReplacements(
   return watchKey(storage, REPLACEMENTS_KEY, (value) => onChange(normalizeReplacementRules(value)), ["local"]);
 }
 
+// ---- Japanese spaces (Issue #5) ---------------------------------------------------------
+//
+// Whether the spaces some recognition paths put between Japanese words are removed (vtype-core
+// `removeJapaneseSpaces`). On unless it is stored as exactly `false`, so a profile that never
+// saw the setting gets it on, like a new one. Follows the profile (sync), like the mode.
+
+export const JAPANESE_SPACES_KEY = "removeJapaneseSpaces";
+export const DEFAULT_REMOVE_JAPANESE_SPACES = true;
+
+export async function readRemoveJapaneseSpaces(storage: StorageView | null): Promise<boolean> {
+  const area = storage?.sync;
+  if (area === undefined) return DEFAULT_REMOVE_JAPANESE_SPACES;
+  try {
+    const stored = await area.get([JAPANESE_SPACES_KEY]);
+    return stored?.[JAPANESE_SPACES_KEY] !== false;
+  } catch {
+    return DEFAULT_REMOVE_JAPANESE_SPACES;
+  }
+}
+
+/** Turn it on or off. False when it could not be stored. */
+export async function writeRemoveJapaneseSpaces(storage: StorageView | null, on: boolean): Promise<boolean> {
+  const area = storage?.sync;
+  if (area === undefined) return false;
+  try {
+    await area.set({ [JAPANESE_SPACES_KEY]: on });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function watchRemoveJapaneseSpaces(storage: StorageView | null, onChange: (on: boolean) => void): () => void {
+  return watchKey(storage, JAPANESE_SPACES_KEY, (value) => onChange(value !== false));
+}
+
 // ---- C9: sites vtype stays off on -------------------------------------------------------
 //
 // The default is "every site". This list is what the user has taken away, so it is the one

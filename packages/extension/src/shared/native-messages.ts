@@ -40,6 +40,8 @@ export interface NativeConfig {
   readonly templates?: readonly string[];
   /** Press the send key right after a template went in. */
   readonly templateSendImmediate?: boolean;
+  /** Remove the spaces between Japanese words (Issue #5); older desktop apps leave it out (on). */
+  readonly removeJapaneseSpaces?: boolean;
 }
 
 export type NativeToExtension =
@@ -138,7 +140,8 @@ export function isNativeConfig(v: unknown): v is NativeConfig {
     (r.sendKey === undefined || r.sendKey === "enter" || r.sendKey === "ctrl-enter") &&
     (r.silenceStopSec === undefined || typeof r.silenceStopSec === "number") &&
     (r.templates === undefined || (Array.isArray(r.templates) && r.templates.every((s) => typeof s === "string"))) &&
-    (r.templateSendImmediate === undefined || typeof r.templateSendImmediate === "boolean")
+    (r.templateSendImmediate === undefined || typeof r.templateSendImmediate === "boolean") &&
+    (r.removeJapaneseSpaces === undefined || typeof r.removeJapaneseSpaces === "boolean")
   );
 }
 

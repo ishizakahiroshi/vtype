@@ -148,6 +148,8 @@ export type {
   AsyncTransformOptions,
 } from './input-modes.js';
 
+export { isJapaneseLang, isJapaneseChar, removeJapaneseSpaces } from './japanese-spacing.js';
+
 // ---------------------------------------------------------------------------
 // Engine selection and mutual exclusion
 // ---------------------------------------------------------------------------

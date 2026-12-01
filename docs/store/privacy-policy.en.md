@@ -1,6 +1,6 @@
 # vtype privacy policy
 
-Last updated: 2026-11-30
+Last updated: 2026-12-01
 
 **What you say is sent, for speech recognition, by the browser's speech recognition to Google's
 speech recognition service, which turns it into text (this is how speech recognition works in
@@ -56,6 +56,7 @@ browsers you are signed in to.
 - `excludedSites`: the sites vtype stays off on, at most 100
 - `diagnostics`: whether the diagnostic log is kept (off by default)
 - `inputMode`: the input mode (normal / English / katakana)
+- `removeJapaneseSpaces`: whether unneeded spaces between Japanese words are removed (on by default)
 
 The replacement table (`replacements`: pairs of "when A is recognised, write B" that you entered
 yourself) is kept in `chrome.storage.local`.

@@ -530,6 +530,14 @@
     "message": "日本語で認識し、結果を全角カタカナにして入れます。",
     "description": "Options page: explanation of the katakana input mode"
   },
+  "optionsJaSpacesLabel": {
+    "message": "日本語の不要な空白を除去する",
+    "description": "Options page and desktop app settings page: checkbox that removes the half-width spaces some recognizers put between Japanese words"
+  },
+  "optionsJaSpacesHint": {
+    "message": "日本語で認識したとき、語と語の間の半角空白を詰めます（「音声 入力」→「音声入力」）。英単語どうしの空白、全角空白、改行はそのまま残します。次の録音から反映されます。",
+    "description": "Options page and desktop app settings page: explanation under optionsJaSpacesLabel. Keep the Japanese example as it is"
+  },
   "optionsReplTitle": {
     "message": "置き換え表",
     "description": "Options page: title of the replacement table"

@@ -65,8 +65,13 @@ function makePage(href = `${PAGE}?consent=1`, mic = "granted", doc: Document | n
     connect: (url) => new FakeSocket(url),
     queryMicrophone: async () => mic,
     getUserMedia: async () => ({ getTracks: () => [{ stop: () => undefined }] }) as unknown as MediaStream,
-    createRecognizer: (lang) =>
-      createSpeechRecognizer({ lang, SpeechRecognition: FakeSpeechRecognition as never, isChromium: true }),
+    createRecognizer: (lang, removeJapaneseSpaces) =>
+      createSpeechRecognizer({
+        lang,
+        removeJapaneseSpaces,
+        SpeechRecognition: FakeSpeechRecognition as never,
+        isChromium: true,
+      }),
     baseLang: () => "ja-JP",
     closeWindow: () => {
       closed += 1;
@@ -195,6 +200,36 @@ describe("the speech page and the desktop app", () => {
     sr.fireResult("ブイタイプで入力", true);
     await flush(vi);
     expect(s.events().at(-1)).toEqual({ kind: "final", text: "vtypeで入力" });
+  });
+
+  it("[Issue #5] removes the spaces between Japanese words unless the desktop app's config switches it off", async () => {
+    page = makePage();
+    const s = await connected();
+    const config = {
+      hotkey: null,
+      icon: { visible: true, x: null, y: null, hideOnFullscreen: true },
+      inject: "auto",
+      besideField: { enabled: false, trigger: "focus" },
+      extraExtensionIds: [],
+      replacements: [{ from: "ブイ タイプ", to: "vtype" }],
+    };
+    // An older desktop app says nothing about it: on.
+    s.receive({ type: "native-config", config });
+    let sr = await started(s);
+    sr.fireResult("ブイ タイプ で 音声 入力", false);
+    sr.fireResult("ブイ タイプ で 音声 入力 する", true);
+    s.receive({ type: "stop" });
+    await flush(vi);
+    expect(s.events().filter((e) => e.kind === "interim" || e.kind === "final")).toEqual([
+      { kind: "interim", text: "vtypeで音声入力" },
+      { kind: "final", text: "vtypeで音声入力する" },
+    ]);
+
+    s.receive({ type: "native-config", config: { ...config, removeJapaneseSpaces: false } });
+    sr = await started(s);
+    sr.fireResult("ブイ タイプ で 音声 入力", true);
+    await flush(vi);
+    expect(s.events().at(-1)).toEqual({ kind: "final", text: "vtype で 音声 入力" });
   });
 
   it("set-mode is used by the next start", async () => {

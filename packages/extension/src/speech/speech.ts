@@ -41,7 +41,7 @@ import {
   type ReplacementRule,
   type SpeechRecognizer,
 } from "vtype-core";
-import { createOffscreen, type Offscreen } from "../offscreen/offscreen";
+import { createOffscreen, type Offscreen, type OffscreenOptions } from "../offscreen/offscreen";
 import { createReadingProvider } from "../offscreen/reading";
 import { translator } from "../shared/i18n";
 import {
@@ -92,7 +92,7 @@ export interface SpeechPageOptions {
   queryMicrophone?: () => Promise<string>;
   /** Passed through to createOffscreen (tests give a fake recognizer). */
   recognizer?: SpeechRecognizer;
-  createRecognizer?: (lang: () => string) => SpeechRecognizer;
+  createRecognizer?: OffscreenOptions["createRecognizer"];
   baseLang?: () => string;
   reading?: ReadingProvider;
   /** Closes this window. Default: `window.close()` (it works for the `--app` window). */
@@ -146,6 +146,8 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
   let mode: InputMode = DEFAULT_INPUT_MODE;
   /** The desktop app's replacement table, from its latest `native-config`. */
   let rules: ReplacementRule[] = [];
+  /** Remove the spaces between Japanese words: the desktop app's setting, on when it does not say (Issue #5). */
+  let removeJapaneseSpaces = true;
   let sessionId: string | null = null;
   let socket: SocketLike | null = null;
   let connected = false;
@@ -236,7 +238,15 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
     }
     sessionCount += 1;
     sessionId = globalThis.crypto?.randomUUID?.() ?? `desktop-${Date.now()}-${sessionCount}`;
-    toOffscreen({ target: "offscreen", type: "start", sessionId, owner: NATIVE_OWNER, mode: requested ?? mode, rules });
+    toOffscreen({
+      target: "offscreen",
+      type: "start",
+      sessionId,
+      owner: NATIVE_OWNER,
+      mode: requested ?? mode,
+      rules,
+      removeJapaneseSpaces,
+    });
   }
 
   function stopSession(): void {
@@ -276,6 +286,7 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
         break;
       case "native-config":
         rules = normalizeReplacementRules(message.config.replacements ?? []);
+        removeJapaneseSpaces = message.config.removeJapaneseSpaces ?? true;
         break;
       case "open-options":
         break; // the settings page is the desktop app's own

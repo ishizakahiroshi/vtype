@@ -138,6 +138,25 @@ describe("the desktop settings page", () => {
     expect(document.title).toBe(translate("optionsTitle", "en"));
   });
 
+  it("[Issue #5] ticks Japanese spaces for a config without the setting, and saves it switched off at once", async () => {
+    const app = fakeApp();
+    await initSettingsPage({ href: PAGE, fetch: app.fetch, language: "ja" }).loaded;
+    const box = $<HTMLInputElement>("ja-spaces");
+    expect(box.checked).toBe(true);
+    expect($("ja-spaces-label").textContent).toBe(translate("optionsJaSpacesLabel", "ja"));
+    box.checked = false;
+    box.dispatchEvent(new Event("change"));
+    await flush();
+    expect(posts(app)[0]).toMatchObject({ url: API, method: "POST", body: { ...CONFIG, removeJapaneseSpaces: false } });
+    expect($("status").textContent).toBe(translate("optionsSaved", "ja"));
+  });
+
+  it("[Issue #5] shows Japanese spaces switched off as the desktop app has it", async () => {
+    const app = fakeApp({ ...CONFIG, removeJapaneseSpaces: false });
+    await initSettingsPage({ href: PAGE, fetch: app.fetch, language: "en" }).loaded;
+    expect($<HTMLInputElement>("ja-spaces").checked).toBe(false);
+  });
+
   it("saves the input mode when a mode is chosen", async () => {
     const app = fakeApp();
     await initSettingsPage({ href: PAGE, fetch: app.fetch, language: "en" }).loaded;

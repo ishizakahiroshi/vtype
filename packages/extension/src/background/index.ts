@@ -21,11 +21,14 @@ import { appendDiag, describeSessionEvent } from "../shared/diagnostics";
 import type { InputMode, ReplacementRule } from "vtype-core";
 import {
   DEFAULT_INPUT_MODE,
+  DEFAULT_REMOVE_JAPANESE_SPACES,
   readDiagnostics,
   readInputMode,
+  readRemoveJapaneseSpaces,
   readReplacements,
   watchDiagnostics,
   watchInputMode,
+  watchRemoveJapaneseSpaces,
   watchReplacements,
   type StorageView,
 } from "../shared/settings";
@@ -184,21 +187,26 @@ export function createBackground(chrome: BackgroundChrome, options: BackgroundOp
     void appendDiag(storage, line);
   }
 
-  // Input mode and replacement table (native plan C2): the offscreen document can only use
-  // chrome.runtime, so the background reads them and hands them over with every start. They are
-  // followed like the diagnostic flag; a start waits for the first read, so a worker that Chrome
-  // just restarted does not start in the wrong mode.
+  // Input mode, replacement table and Japanese spaces (native plan C2, Issue #5): the offscreen
+  // document can only use chrome.runtime, so the background reads them and hands them over with
+  // every start. They are followed like the diagnostic flag; a start waits for the first read, so
+  // a worker that Chrome just restarted does not start in the wrong mode.
   // A change that arrives while the first read is still out is newer than what that read returns.
   let inputMode: InputMode = DEFAULT_INPUT_MODE;
   let rules: ReplacementRule[] = [];
+  let japaneseSpaces = DEFAULT_REMOVE_JAPANESE_SPACES;
   let modeChanged = false;
   let rulesChanged = false;
+  let spacesChanged = false;
   const inputSettingsRead = Promise.all([
     readInputMode(storage).then((mode) => {
       if (!modeChanged) inputMode = mode;
     }),
     readReplacements(storage).then((next) => {
       if (!rulesChanged) rules = next;
+    }),
+    readRemoveJapaneseSpaces(storage).then((on) => {
+      if (!spacesChanged) japaneseSpaces = on;
     }),
   ]);
   watchInputMode(storage, (mode) => {
@@ -208,6 +216,10 @@ export function createBackground(chrome: BackgroundChrome, options: BackgroundOp
   watchReplacements(storage, (next) => {
     rulesChanged = true;
     rules = next;
+  });
+  watchRemoveJapaneseSpaces(storage, (on) => {
+    spacesChanged = true;
+    japaneseSpaces = on;
   });
 
   function toOffscreen(message: BackgroundToOffscreen): Promise<unknown> {
@@ -236,7 +248,15 @@ export function createBackground(chrome: BackgroundChrome, options: BackgroundOp
     try {
       await ensureOffscreen();
       await inputSettingsRead;
-      await toOffscreen({ target: "offscreen", type: "start", sessionId, owner, mode: inputMode, rules });
+      await toOffscreen({
+        target: "offscreen",
+        type: "start",
+        sessionId,
+        owner,
+        mode: inputMode,
+        rules,
+        removeJapaneseSpaces: japaneseSpaces,
+      });
     } catch {
       activeSessions = Math.max(0, activeSessions - 1);
       if (activeSessions === 0) scheduleIdleClose();

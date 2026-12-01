@@ -21,6 +21,7 @@ import { clearDiagLog, formatDiagLog, readDiagLog, watchDiagLog, type DiagEntry 
 import {
   DEFAULT_INPUT_MODE,
   DEFAULT_MIC_DISPLAY,
+  DEFAULT_REMOVE_JAPANESE_SPACES,
   DEFAULT_TRIGGER,
   clearOffsets,
   extensionStorage,
@@ -31,6 +32,7 @@ import {
   readExcludedSites,
   readInputMode,
   readMicDisplay,
+  readRemoveJapaneseSpaces,
   readReplacements,
   readTrigger,
   watchExcludedSites,
@@ -41,6 +43,7 @@ import {
   writeExcludedSites,
   writeInputMode,
   writeMicDisplay,
+  writeRemoveJapaneseSpaces,
   writeReplacements,
   writeTrigger,
   type ExcludedSites,
@@ -181,6 +184,30 @@ export function initOptionsPage(options: OptionsPageOptions = {}): void {
   watchInputMode(storage, (mode) => {
     for (const radio of radioGroup(modeIds)) radio.checked = radio.value === mode;
   });
+
+  // Japanese spaces (Issue #5): on unless the user switched it off. Takes effect from the next
+  // recording, like the mode.
+  setText(doc, "ja-spaces-label", t("optionsJaSpacesLabel"));
+  setText(doc, "ja-spaces-hint", t("optionsJaSpacesHint"));
+  const jaSpaces = doc.getElementById("ja-spaces");
+  if (jaSpaces instanceof HTMLInputElement) {
+    jaSpaces.checked = DEFAULT_REMOVE_JAPANESE_SPACES;
+    void readRemoveJapaneseSpaces(storage).then((on) => {
+      jaSpaces.checked = on;
+    });
+    jaSpaces.addEventListener("change", () => {
+      const wanted = jaSpaces.checked;
+      void writeRemoveJapaneseSpaces(storage, wanted).then((ok) => {
+        if (ok) {
+          setText(doc, "status", t("optionsSaved"), "ok");
+          return;
+        }
+        // Nothing was stored, so the page must not claim a setting the extension has not got.
+        setText(doc, "status", t("optionsFailed"), "err");
+        jaSpaces.checked = !wanted;
+      });
+    });
+  }
 
   const replText = doc.getElementById("repl-text");
   const replBad = doc.getElementById("repl-bad");

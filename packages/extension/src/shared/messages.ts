@@ -77,6 +77,8 @@ export type BackgroundToOffscreen =
       /** Input mode and replacement table for this session (the background reads them from storage). */
       readonly mode: InputMode;
       readonly rules: readonly ReplacementRule[];
+      /** Remove the spaces between Japanese words (Issue #5). Absent means on. */
+      readonly removeJapaneseSpaces?: boolean;
     }
   | { readonly target: "offscreen"; readonly type: "stop"; readonly sessionId: string }
   | {
@@ -176,7 +178,13 @@ export function isBackgroundToOffscreen(m: unknown): m is BackgroundToOffscreen 
   const r = record(m);
   if (r === null || r.target !== "offscreen") return false;
   if (r.type === "start") {
-    return typeof r.sessionId === "string" && isOwner(r.owner) && isInputMode(r.mode) && Array.isArray(r.rules);
+    return (
+      typeof r.sessionId === "string" &&
+      isOwner(r.owner) &&
+      isInputMode(r.mode) &&
+      Array.isArray(r.rules) &&
+      (r.removeJapaneseSpaces === undefined || typeof r.removeJapaneseSpaces === "boolean")
+    );
   }
   if (r.type === "stop") return typeof r.sessionId === "string";
   return r.type === "abort";

@@ -530,6 +530,14 @@
     "message": "Recognizes Japanese and types the result in full-width katakana.",
     "description": "Options page: explanation of the katakana input mode"
   },
+  "optionsJaSpacesLabel": {
+    "message": "Remove unneeded spaces in Japanese",
+    "description": "Options page and desktop app settings page: checkbox that removes the half-width spaces some recognizers put between Japanese words"
+  },
+  "optionsJaSpacesHint": {
+    "message": "When Japanese is recognized, the spaces between words are removed (\"音声 入力\" becomes \"音声入力\"). Spaces between English words, full-width spaces and line breaks stay. Takes effect from the next recording.",
+    "description": "Options page and desktop app settings page: explanation under optionsJaSpacesLabel. Keep the Japanese example as it is"
+  },
   "optionsReplTitle": {
     "message": "Replacements",
     "description": "Options page: title of the replacement table"

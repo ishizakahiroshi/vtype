@@ -81,6 +81,9 @@ pub struct NativeConfig {
     pub templates: Vec<String>,
     /// Press the send key right after a template went in.
     pub template_send_immediate: bool,
+    /// Remove the half-width spaces some recognition paths put between Japanese words (Issue #5;
+    /// the speech page passes it to vtype-core). On, also for files written before it existed.
+    pub remove_japanese_spaces: bool,
 }
 
 /// At most this many templates, as the many-ai-cli dashboard keeps.
@@ -148,6 +151,7 @@ impl Default for NativeConfig {
             silence_stop_sec: SILENCE_STOP_DEFAULT,
             templates: Vec::new(),
             template_send_immediate: false,
+            remove_japanese_spaces: true,
         }
     }
 }
@@ -330,6 +334,17 @@ mod tests {
         assert_eq!(cfg.silence_stop_sec, 3);
         assert!(cfg.templates.is_empty());
         assert!(!cfg.template_send_immediate);
+        assert!(cfg.remove_japanese_spaces);
+    }
+
+    #[test]
+    fn japanese_spaces_are_removed_unless_switched_off_and_old_files_read_as_on() {
+        let old: NativeConfig = serde_json::from_str(r#"{"inject":"auto"}"#).unwrap();
+        assert!(old.remove_japanese_spaces);
+        let off: NativeConfig = serde_json::from_str(r#"{"removeJapaneseSpaces":false}"#).unwrap();
+        assert!(!off.remove_japanese_spaces);
+        assert_eq!(serde_json::to_value(NativeConfig::default()).unwrap()["removeJapaneseSpaces"], true);
+        assert_eq!(serde_json::to_value(&off).unwrap()["removeJapaneseSpaces"], false);
     }
 
     #[test]
@@ -391,6 +406,7 @@ mod tests {
         cfg.beside_field.in_chrome = false;
         cfg.extra_extension_ids = vec!["a".repeat(32)];
         cfg.silence_stop_sec = 0;
+        cfg.remove_japanese_spaces = false;
         save(&path, &cfg).unwrap();
         assert_eq!(load(&path), (cfg, LoadOutcome::Loaded));
         let _ = fs::remove_dir_all(&dir);

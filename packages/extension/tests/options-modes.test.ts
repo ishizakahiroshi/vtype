@@ -3,7 +3,8 @@
 import { describe, expect, it } from "vitest";
 import { MAX_REPLACEMENT_RULES } from "vtype-core";
 import { formatReplacementText, initOptionsPage, parseReplacementText } from "../src/options/options";
-import { INPUT_MODE_KEY, REPLACEMENTS_KEY } from "../src/shared/settings";
+import { INPUT_MODE_KEY, JAPANESE_SPACES_KEY, REPLACEMENTS_KEY } from "../src/shared/settings";
+import { translate } from "../src/shared/i18n";
 import { settle, stubStorage } from "./stub-storage";
 
 function mount(): void {
@@ -12,6 +13,7 @@ function mount(): void {
     `<input type="radio" id="mode-normal" name="inputMode" value="normal"><span id="mode-normal-label"></span>`,
     `<input type="radio" id="mode-en" name="inputMode" value="en"><span id="mode-en-label"></span>`,
     `<input type="radio" id="mode-kana" name="inputMode" value="kana"><span id="mode-kana-label"></span>`,
+    `<input type="checkbox" id="ja-spaces"><span id="ja-spaces-label"></span><p id="ja-spaces-hint"></p>`,
     `<h2 id="repl-title"></h2><textarea id="repl-text"></textarea>`,
     `<button id="repl-save" type="button"></button><span id="repl-count"></span><p id="repl-bad" hidden></p>`,
     `<p id="status"></p>`,
@@ -94,6 +96,42 @@ describe("the options page", () => {
     await settle();
     expect(text().value).toBe("ぶいたいぷ => vtype");
     expect(document.getElementById("repl-count")?.textContent).toBe("1 saved");
+  });
+
+  it("[Issue #5] ticks Japanese spaces when nothing is stored, and stores it switched off", async () => {
+    const store = stubStorage();
+    mount();
+    initOptionsPage({ storage: store.view, language: "ja" });
+    await settle();
+    const box = radio("ja-spaces");
+    expect(box.checked).toBe(true);
+    expect(document.getElementById("ja-spaces-label")?.textContent).toBe(translate("optionsJaSpacesLabel", "ja"));
+    expect(document.getElementById("ja-spaces-label")?.textContent).toBe("日本語の不要な空白を除去する");
+
+    box.checked = false;
+    box.dispatchEvent(new Event("change"));
+    await settle();
+    expect(store.sync[JAPANESE_SPACES_KEY]).toBe(false);
+    expect(status()).toBe(translate("optionsSaved", "ja"));
+
+    mount();
+    initOptionsPage({ storage: store.view, language: "en" });
+    await settle();
+    expect(radio("ja-spaces").checked).toBe(false);
+  });
+
+  it("[Issue #5] puts the box back when Japanese spaces cannot be stored", async () => {
+    const store = stubStorage({}, true);
+    mount();
+    initOptionsPage({ storage: store.view, language: "en" });
+    await settle();
+    const box = radio("ja-spaces");
+    expect(box.checked).toBe(true);
+    box.checked = false;
+    box.dispatchEvent(new Event("change"));
+    await settle();
+    expect(box.checked).toBe(true);
+    expect(status()).not.toBe("Saved.");
   });
 
   it("says so when the table cannot be saved", async () => {

@@ -2,10 +2,11 @@
 //
 // Served by the desktop app on 127.0.0.1 next to the speech page and opened from its tray in its
 // own Chrome. It reads and changes the desktop app's config.json through `api/config` (same
-// directory, same per-start token): the input mode, the replacement table, and the desktop app's
-// own settings (shortcut, the icon, how text goes in), and the templates the floating mic's
-// top-left button puts in. The words are mostly the extension's options page's (`optionsMode*`,
-// `optionsRepl*`, `optionsNative*`), so a language added once covers both; the templates are the
+// directory, same per-start token): the input mode, whether the spaces between Japanese words are
+// removed, the replacement table, and the desktop app's own settings (shortcut, the icon, how text
+// goes in), and the templates the floating mic's top-left button puts in. The words are mostly the
+// extension's options page's (`optionsMode*`, `optionsJaSpaces*`, `optionsRepl*`, `optionsNative*`),
+// so a language added once covers both; the templates are the
 // desktop app's alone (`settings_templates*`).
 //
 // Every change reads the config as the desktop app has it now, makes its one change to that, sends
@@ -183,6 +184,8 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
   setText("mode-en-hint", t("optionsModeEnHint"));
   setText("mode-kana-label", t("optionsModeKanaLabel"));
   setText("mode-kana-hint", t("optionsModeKanaHint"));
+  setText("ja-spaces-label", t("optionsJaSpacesLabel"));
+  setText("ja-spaces-hint", t("optionsJaSpacesHint"));
   setText("repl-title", t("optionsReplTitle"));
   setText("repl-lead", t("optionsReplLead"));
   setText("repl-save", t("optionsReplSave"));
@@ -339,9 +342,12 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     if (scaleRange !== null) scaleRange.value = scale;
   }
 
+  const jaSpaces = el("ja-spaces", HTMLInputElement);
+
   function fill(c: NativeConfig): void {
     const mode: InputMode = c.inputMode ?? "normal";
     for (const radio of modeRadios()) radio.checked = radio.value === mode;
+    if (jaSpaces !== null) jaSpaces.checked = c.removeJapaneseSpaces ?? true;
     const rules = c.replacements ?? [];
     if (replText !== null && doc.activeElement !== replText) replText.value = formatReplacementText(rules);
     setText("repl-count", t("optionsReplCount", { count: rules.length }));
@@ -481,6 +487,13 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
       void save((base) => ({ ...base, inputMode: mode }), t("optionsSaved"));
     });
   }
+
+  // Japanese spaces (Issue #5): saved as soon as it is switched, like the mode.
+  jaSpaces?.addEventListener("change", () => {
+    if (config === null) return;
+    const on = jaSpaces.checked;
+    void save((base) => ({ ...base, removeJapaneseSpaces: on }), t("optionsSaved"));
+  });
 
   doc.getElementById("repl-save")?.addEventListener("click", () => {
     if (replText === null || config === null) return;
