@@ -94,43 +94,78 @@ enum PreviousClipboard {
     Empty,
 }
 
+/// What pasting does with the clipboard. Every write is kept out of the Windows clipboard history
+/// (Win+V) and the cloud clipboard: the dictated words, and the old text put back afterwards
+/// (which may have been kept out by the program that copied it, a password manager for one).
+trait PasteClipboard {
+    fn previous(&mut self) -> PreviousClipboard;
+    fn put_unrecorded(&mut self, text: &str) -> Result<(), PlatformError>;
+    fn put_back_unrecorded(&mut self, previous: PreviousClipboard);
+}
+
+impl PasteClipboard for arboard::Clipboard {
+    fn previous(&mut self) -> PreviousClipboard {
+        match self.get_text() {
+            Ok(t) => PreviousClipboard::Text(t),
+            Err(_) => match self.get_image() {
+                Ok(img) => PreviousClipboard::Image(arboard::ImageData {
+                    width: img.width,
+                    height: img.height,
+                    bytes: std::borrow::Cow::Owned(img.bytes.into_owned()),
+                }),
+                Err(_) => PreviousClipboard::Empty,
+            },
+        }
+    }
+
+    fn put_unrecorded(&mut self, text: &str) -> Result<(), PlatformError> {
+        use arboard::SetExtWindows;
+        self.set().exclude_from_history().exclude_from_cloud().text(text.to_string()).map_err(PlatformError::failed)
+    }
+
+    fn put_back_unrecorded(&mut self, previous: PreviousClipboard) {
+        match previous {
+            PreviousClipboard::Text(old) => {
+                let _ = self.put_unrecorded(&old);
+            }
+            // arboard 3.6 has no marks for an image: it goes back as it was copied.
+            PreviousClipboard::Image(img) => {
+                let _ = self.set_image(img);
+            }
+            PreviousClipboard::Empty => {
+                let _ = self.clear();
+            }
+        }
+    }
+}
+
 /// Puts the text on the clipboard, presses Ctrl+V, and brings back what was there (text or image;
 /// cleared if it held neither, so typed voice text does not linger on the clipboard).
 pub fn paste_text(text: &str) -> Result<(), PlatformError> {
     let mut clipboard = arboard::Clipboard::new().map_err(PlatformError::failed)?;
-    let previous = match clipboard.get_text() {
-        Ok(t) => PreviousClipboard::Text(t),
-        Err(_) => match clipboard.get_image() {
-            Ok(img) => PreviousClipboard::Image(arboard::ImageData {
-                width: img.width,
-                height: img.height,
-                bytes: std::borrow::Cow::Owned(img.bytes.into_owned()),
-            }),
-            Err(_) => PreviousClipboard::Empty,
-        },
-    };
-    clipboard.set_text(text.to_string()).map_err(PlatformError::failed)?;
-    let v = 'V' as VIRTUAL_KEY;
-    let inputs = [
-        key_input(VK_CONTROL, 0, 0),
-        key_input(v, 0, 0),
-        key_input(v, 0, KEYEVENTF_KEYUP),
-        key_input(VK_CONTROL, 0, KEYEVENTF_KEYUP),
-    ];
-    let sent = send(&inputs);
+    paste_with(&mut clipboard, text, || {
+        let v = 'V' as VIRTUAL_KEY;
+        let inputs = [
+            key_input(VK_CONTROL, 0, 0),
+            key_input(v, 0, 0),
+            key_input(v, 0, KEYEVENTF_KEYUP),
+            key_input(VK_CONTROL, 0, KEYEVENTF_KEYUP),
+        ];
+        send(&inputs) == inputs.len()
+    })
+}
+
+fn paste_with(
+    clipboard: &mut impl PasteClipboard,
+    text: &str,
+    press_paste: impl FnOnce() -> bool,
+) -> Result<(), PlatformError> {
+    let previous = clipboard.previous();
+    clipboard.put_unrecorded(text)?;
+    let pressed = press_paste();
     thread::sleep(PASTE_RESTORE_DELAY);
-    match previous {
-        PreviousClipboard::Text(old) => {
-            let _ = clipboard.set_text(old);
-        }
-        PreviousClipboard::Image(img) => {
-            let _ = clipboard.set_image(img);
-        }
-        PreviousClipboard::Empty => {
-            let _ = clipboard.clear();
-        }
-    }
-    if sent == inputs.len() {
+    clipboard.put_back_unrecorded(previous);
+    if pressed {
         Ok(())
     } else {
         Err(PlatformError::Failed("Ctrl+V was blocked".into()))
@@ -262,6 +297,46 @@ mod tests {
             |_| Err(PlatformError::Failed("Ctrl+V was blocked".into())),
         );
         assert!(outcome.is_err());
+    }
+
+    /// A clipboard that records what is done to it (the user's own clipboard is never touched).
+    struct FakeClipboard {
+        held: Option<PreviousClipboard>,
+        log: Vec<String>,
+    }
+
+    impl PasteClipboard for FakeClipboard {
+        fn previous(&mut self) -> PreviousClipboard {
+            self.held.take().unwrap_or(PreviousClipboard::Empty)
+        }
+        fn put_unrecorded(&mut self, text: &str) -> Result<(), PlatformError> {
+            self.log.push(format!("unrecorded {text}"));
+            Ok(())
+        }
+        fn put_back_unrecorded(&mut self, previous: PreviousClipboard) {
+            self.log.push(match previous {
+                PreviousClipboard::Text(t) => format!("back unrecorded {t}"),
+                PreviousClipboard::Image(_) => "back image".into(),
+                PreviousClipboard::Empty => "back empty".into(),
+            });
+        }
+    }
+
+    #[test]
+    fn pasting_keeps_the_words_and_the_restored_text_out_of_the_clipboard_history() {
+        let mut clipboard = FakeClipboard { held: Some(PreviousClipboard::Text("copied before".into())), log: vec![] };
+        let mut pressed = false;
+        let outcome = paste_with(&mut clipboard, "dictated words", || {
+            pressed = true;
+            true
+        });
+        assert!(outcome.is_ok());
+        assert!(pressed);
+        assert_eq!(clipboard.log, ["unrecorded dictated words", "back unrecorded copied before"]);
+        // Nothing was there: cleared afterwards, even when Ctrl+V was blocked.
+        let mut clipboard = FakeClipboard { held: None, log: vec![] };
+        assert!(paste_with(&mut clipboard, "abc", || false).is_err());
+        assert_eq!(clipboard.log, ["unrecorded abc", "back empty"]);
     }
 
     #[test]

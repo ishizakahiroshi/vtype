@@ -9,10 +9,14 @@ name: native release
 # The five npm packages are packed here too, after the release job and from the same zip and
 # tar.gz, and kept as the run's `npm-packages` artifact (not attached to the release): packed on
 # Windows, the macOS and Linux binaries would lose their executable bit (packages/native/npm).
-# Running it by hand (workflow_dispatch) is a dry run: the files end up as workflow artifacts and
-# no release is made. GitHub only offers the manual run once this file is on the default branch,
-# so a push to develop that touches the release files is a dry run as well (path filters do not
-# apply to tag pushes, so the tag trigger is unaffected).
+# Running it by hand (workflow_dispatch) is a dry run, also when a tag is picked as its ref: the
+# files end up as workflow artifacts and no release is made. GitHub only offers the manual run
+# once this file is on the default branch, so a push to develop that touches the release files
+# is a dry run as well (path filters do not apply to tag pushes, so the tag trigger is
+# unaffected).
+#
+# The jobs that build the binaries restore no cache: a cache can be written by other workflows
+# of this repository, and whatever they leave there would end up in the shipped files.
 
 on:
   push:
@@ -45,7 +49,9 @@ jobs:
       version: ${{ steps.read.outputs.version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       # The number comes from packages/native/Cargo.toml; a tag has to say the same.
       - name: Read and check the version
@@ -67,21 +73,25 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
+      # The runner's rustup installs the compiler packages/native/rust-toolchain.toml names on
+      # first use, so no third-party toolchain action runs in the jobs that build the binaries.
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        working-directory: packages/native
+        run: rustc --version
 
       # build.rs embeds the speech page that the extension's build writes to
       # packages/extension/dist-desktop/ (standalone plan C3), so the workspace is built first.
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24'
-          cache: 'pnpm'
 
       - name: Build the speech page
         working-directory: .
@@ -105,7 +115,7 @@ jobs:
         run: ./scripts/release/build-msix.ps1 -OutDir out
 
       - name: Upload
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: native-windows
           path: |
@@ -121,21 +131,25 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
+      # The runner's rustup installs the compiler packages/native/rust-toolchain.toml names on
+      # first use, so no third-party toolchain action runs in the jobs that build the binaries.
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        working-directory: packages/native
+        run: rustc --version
 
       # build.rs embeds the speech page that the extension's build writes to
       # packages/extension/dist-desktop/ (standalone plan C3), so the workspace is built first.
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24'
-          cache: 'pnpm'
 
       - name: Build the speech page
         working-directory: .
@@ -160,7 +174,7 @@ jobs:
           tar -czf "out/vtype-${VERSION}-macos-universal.tar.gz" -C out/tar vtype LICENSE
 
       - name: Upload
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: native-macos
           path: out/*.tar.gz
@@ -174,21 +188,25 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
+      # The runner's rustup installs the compiler packages/native/rust-toolchain.toml names on
+      # first use, so no third-party toolchain action runs in the jobs that build the binaries.
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        working-directory: packages/native
+        run: rustc --version
 
       # build.rs embeds the speech page that the extension's build writes to
       # packages/extension/dist-desktop/ (standalone plan C3), so the workspace is built first.
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24'
-          cache: 'pnpm'
 
       - name: Build the speech page
         working-directory: .
@@ -201,9 +219,9 @@ jobs:
           sudo apt-get install -y libgtk-3-dev libxdo-dev libayatana-appindicator3-dev libxkbcommon-dev
 
       - name: Tools
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
-          tool: cargo-deb,cargo-about
+          tool: cargo-deb@3.8.0,cargo-about@0.9.3
 
       - name: Build
         working-directory: packages/native
@@ -236,7 +254,7 @@ jobs:
         run: cargo about generate --locked about.hbs --output-file ../../out/THIRD_PARTY_NOTICES.txt
 
       - name: Upload
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: native-linux
           path: |
@@ -255,10 +273,12 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Download
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true
@@ -273,9 +293,10 @@ jobs:
             ../packages/native/packaging/homebrew/vtype.rb > vtype.rb
           ! grep -q '@@' vtype.rb
 
+      # Only a pushed tag makes a release; a manual run stays a dry run even with a tag as its ref.
       - name: Upload (dry run)
-        if: github.ref_type != 'tag'
-        uses: actions/upload-artifact@v4
+        if: github.event_name != 'push' || github.ref_type != 'tag'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: native-release-dry-run
           path: dist/*
@@ -283,7 +304,7 @@ jobs:
 
       # A draft: nothing is public until someone presses Publish on the release page.
       - name: Draft release
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -301,10 +322,12 @@ jobs:
       NPM_DIR: packages/native/npm
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24'
 
@@ -322,17 +345,17 @@ jobs:
 
       # The same artifacts the release job summed into SHA256SUMS.txt and attached.
       - name: Download (Windows)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: native-windows
           path: src
       - name: Download (macOS)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: native-macos
           path: src
       - name: Download (Linux)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: native-linux
           path: src
@@ -381,7 +404,7 @@ jobs:
           tar -tvzf "out/npm/ishizakahiroshi-vtype-${VERSION}.tgz" package/bin/vtype.js
 
       - name: Upload
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: npm-packages
           path: out/npm/*

@@ -113,6 +113,8 @@ function channels() {
 
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
 const flush = () => new Promise((r) => setTimeout(r, 0));
+/** What the page saved, in order (each save reads the config as it is now first). */
+const posts = (app: { calls: Call[] }) => app.calls.filter((c) => c.method === "POST");
 
 beforeEach(mount);
 
@@ -143,7 +145,7 @@ describe("the desktop settings page", () => {
     kana.checked = true;
     kana.dispatchEvent(new Event("change"));
     await flush();
-    expect(app.calls[1]).toMatchObject({ url: API, method: "POST", body: { ...CONFIG, inputMode: "kana" } });
+    expect(posts(app)[0]).toMatchObject({ url: API, method: "POST", body: { ...CONFIG, inputMode: "kana" } });
     expect($("status").textContent).toBe(translate("optionsSaved", "en"));
   });
 
@@ -153,7 +155,7 @@ describe("the desktop settings page", () => {
     $<HTMLTextAreaElement>("repl-text").value = "a => b\nno arrow\n  c=>d  ";
     $("repl-save").click();
     await flush();
-    expect(app.calls[1]!.body).toMatchObject({ replacements: [{ from: "a", to: "b" }, { from: "c", to: "d" }] });
+    expect(posts(app)[0]!.body).toMatchObject({ replacements: [{ from: "a", to: "b" }, { from: "c", to: "d" }] });
     expect($("repl-bad").hidden).toBe(false);
     expect($("repl-bad").textContent).toContain("2");
     expect($("repl-count").textContent).toBe(translate("optionsReplCount", "en", { count: 2 }));
@@ -240,7 +242,7 @@ describe("the desktop settings page", () => {
     $<HTMLInputElement>("nc-beside").checked = true;
     $("nc-form").dispatchEvent(new Event("submit", { cancelable: true }));
     await flush();
-    expect(app.calls[1]!.body).toEqual({
+    expect(posts(app)[0]!.body).toEqual({
       ...CONFIG,
       hotkey: "Ctrl+Alt+V",
       // A config without scale (an older desktop app) is 100 %.
@@ -262,7 +264,7 @@ describe("the desktop settings page", () => {
     $<HTMLInputElement>("nc-beside-chrome").checked = false;
     $("nc-form").dispatchEvent(new Event("submit", { cancelable: true }));
     await flush();
-    expect((app.calls[1]!.body as typeof CONFIG).besideField).toEqual({ enabled: true, trigger: "focus", inChrome: false });
+    expect((posts(app)[0]!.body as typeof CONFIG).besideField).toEqual({ enabled: true, trigger: "focus", inChrome: false });
     expect($<HTMLInputElement>("nc-beside-chrome").checked).toBe(false);
   });
 
@@ -350,6 +352,82 @@ describe("the desktop settings page", () => {
     expect(app.calls.at(-1)!.body).toMatchObject({ hotkey: "Ctrl+Alt+V", icon: { x: 5, scale: 150 } });
   });
 
+  it("does not put back templates or the mode the desktop app changed while the page was open", async () => {
+    const app = fakeApp({ ...CONFIG, templates: ["one", "two"] });
+    await initSettingsPage({ href: PAGE, fetch: app.fetch, language: "en" }).loaded;
+    // The floating mic's templates menu added one and the tray chose another mode; this page
+    // was not told and did not come back to the front.
+    await app.fetch(API, { method: "POST", body: JSON.stringify({ ...CONFIG, templates: ["one", "two", "three"], inputMode: "en" }) });
+    $<HTMLTextAreaElement>("repl-text").value = "a => b";
+    $("repl-save").click();
+    await flush();
+    expect(app.calls.at(-1)).toMatchObject({ method: "POST", body: { templates: ["one", "two", "three"], inputMode: "en", replacements: [{ from: "a", to: "b" }] } });
+
+    // Choosing a mode keeps the templates as they are now, too.
+    await app.fetch(API, { method: "POST", body: JSON.stringify({ ...CONFIG, templates: ["one", "three"], inputMode: "en" }) });
+    const kana = $<HTMLInputElement>("mode-kana");
+    kana.checked = true;
+    kana.dispatchEvent(new Event("change"));
+    await flush();
+    expect(app.calls.at(-1)).toMatchObject({ method: "POST", body: { templates: ["one", "three"], inputMode: "kana" } });
+  });
+
+  it("applies a template change to the list as it is now, by the template's text", async () => {
+    const app = fakeApp({ ...CONFIG, templates: ["one", "two"] });
+    await initSettingsPage({ href: PAGE, fetch: app.fetch, language: "en" }).loaded;
+    const buttons = (i: number) => [...document.querySelectorAll("#tpl-list li")][i]!.querySelectorAll("button");
+    const click = (i: number, label: string) =>
+      [...buttons(i)].find((b) => b.textContent === translate(label, "en"))!.click();
+    const last = () => (app.calls.at(-1)!.body as { templates: string[] }).templates;
+    // Meanwhile the templates menu deleted "one" and added "three".
+    await app.fetch(API, { method: "POST", body: JSON.stringify({ ...CONFIG, templates: ["two", "three"] }) });
+    // The page still shows "two" second: deleting it deletes "two", not what is second now.
+    click(1, "settings_templatesDelete");
+    await flush();
+    expect(last()).toEqual(["three"]);
+
+    await app.fetch(API, { method: "POST", body: JSON.stringify({ ...CONFIG, templates: ["zero", "three", "four"] }) });
+    // The page shows ["three"] first; it is second now. Editing it edits "three".
+    click(0,"settings_templatesEdit");
+    document.querySelector<HTMLTextAreaElement>("#tpl-list .tpl-edit")!.value = "THREE";
+    click(0, "settings_templatesDone");
+    await flush();
+    expect(last()).toEqual(["zero", "THREE", "four"]);
+
+    // Moving "four" up swaps it with the one before it in the list as it is now.
+    await app.fetch(API, { method: "POST", body: JSON.stringify({ ...CONFIG, templates: ["zero", "THREE", "extra", "four"] }) });
+    const items = [...document.querySelectorAll("#tpl-list .tpl-text")].map((e) => e.textContent);
+    click(items.indexOf("four"), "settings_templatesUp");
+    await flush();
+    expect(last()).toEqual(["zero", "THREE", "four", "extra"]);
+
+    // Adding goes after what is there now.
+    await app.fetch(API, { method: "POST", body: JSON.stringify({ ...CONFIG, templates: ["new elsewhere"] }) });
+    $<HTMLTextAreaElement>("tpl-new").value = "added";
+    $("tpl-add").click();
+    await flush();
+    expect(last()).toEqual(["new elsewhere", "added"]);
+  });
+
+  it("takes in the templates and the mode when the page comes back to the front", async () => {
+    const app = fakeApp({ ...CONFIG, templates: ["one"], templateSendImmediate: false });
+    await initSettingsPage({ href: PAGE, fetch: app.fetch, language: "en" }).loaded;
+    $<HTMLTextAreaElement>("repl-text").value = "typed => not saved";
+    await app.fetch(API, {
+      method: "POST",
+      body: JSON.stringify({ ...CONFIG, templates: ["one", "two"], inputMode: "kana", templateSendImmediate: true }),
+    });
+    window.dispatchEvent(new Event("focus"));
+    await flush();
+    await flush();
+    const items = [...document.querySelectorAll("#tpl-list .tpl-text")].map((e) => e.textContent);
+    expect(items).toEqual(["one", "two"]);
+    expect($<HTMLInputElement>("mode-kana").checked).toBe(true);
+    expect($<HTMLInputElement>("tpl-send").checked).toBe(true);
+    // What the user typed and did not save stays.
+    expect($<HTMLTextAreaElement>("repl-text").value).toBe("typed => not saved");
+  });
+
   it("says so when the desktop app cannot be reached", async () => {
     const app = fakeApp();
     app.fail();
@@ -394,7 +472,7 @@ describe("starting at sign-in on the desktop settings page", () => {
     expect(box().checked).toBe(true);
     submit();
     await flush();
-    expect(app.calls[1]).toMatchObject({ url: API, method: "POST" });
+    expect(posts(app)[0]).toMatchObject({ url: API, method: "POST" });
     expect(app.switched).toEqual([]);
 
     box().checked = false;
@@ -434,7 +512,7 @@ describe("starting at sign-in on the desktop settings page", () => {
     expect($<HTMLInputElement>("mode-normal").checked).toBe(true);
     submit();
     await flush();
-    expect(app.calls[1]).toMatchObject({ url: API, method: "POST" });
+    expect(posts(app)[0]).toMatchObject({ url: API, method: "POST" });
     expect(app.switched).toEqual([]);
     expect($("status").textContent).toBe(translate("optionsSaved", "en"));
   });
@@ -446,7 +524,7 @@ describe("starting at sign-in on the desktop settings page", () => {
     box().checked = false;
     submit();
     await flush();
-    expect(app.calls[1]).toMatchObject({ url: API, method: "POST" });
+    expect(posts(app)[0]).toMatchObject({ url: API, method: "POST" });
     expect(app.switched).toEqual([{ enabled: false }]);
     expect($("status").textContent).toBe(translate("settings_autostartFailed", "en"));
     expect($("status").className).toBe("err");
@@ -649,7 +727,12 @@ describe("About vtype on the desktop settings page", () => {
     expect(row[translate("about_voice", "en")]?.textContent).toContain(translate("speech_consent_lead", "en"));
     const notices = [...row[translate("about_notices", "en")]!.querySelectorAll("a")].map((a) => a.href);
     expect(notices[0]).toBe("https://github.com/ishizakahiroshi/vtype/releases/download/native-v9.8.7/THIRD_PARTY_NOTICES.txt");
-    expect(notices).toHaveLength(3);
+    // ... then kuromoji's license and notice, and those of its two bundled MIT dependencies.
+    expect(notices).toHaveLength(5);
+    expect(notices.slice(3).map((href) => href.slice(href.lastIndexOf("/") + 1))).toEqual([
+      "LICENSE-async.txt",
+      "LICENSE-doublearray.txt",
+    ]);
     // Reading the version is not a settings call.
     expect(app.calls).toEqual([{ url: API, method: "GET", body: undefined }]);
   });

@@ -83,11 +83,13 @@ export function renderAbout(section: HTMLElement, t: Translate, options: AboutOp
   row(t("about_license"), named("license", t("about_licenseMit")));
   const notices: HTMLAnchorElement[] = [];
   if (options.desktop === true && options.version !== "") notices.push(named("notices", t("about_noticesDesktop")));
-  // The katakana mode's dictionary travels with its licences (build.mjs copies them into dict/,
-  // next to both pages).
+  // The katakana mode's dictionary travels with its licences, and with those of kuromoji's MIT
+  // dependencies bundled alongside it (build.mjs copies them into dict/, next to both pages).
   notices.push(
     link(t("about_noticesKuromoji"), "dict/LICENSE-kuromoji.txt"),
     link(t("about_noticesDictionary"), "dict/NOTICE.md"),
+    link(t("about_noticesAsync"), "dict/LICENSE-async.txt"),
+    link(t("about_noticesDoublearray"), "dict/LICENSE-doublearray.txt"),
   );
   row(t("about_notices"), ...notices.flatMap((a, i) => (i === 0 ? [a] : [" / ", a])));
 

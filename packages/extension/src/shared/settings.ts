@@ -381,8 +381,10 @@ export function watchReplacements(
 // setting whose loss is visible as vtype doing something the user told it not to do. That is
 // why it is the only one that also writes to `chrome.storage.local`: sync is refused outright
 // under some enterprise policies, and "the mic came back on the site I switched it off on" is
-// not an acceptable outcome of that. Both areas are written and their contents are read as one
-// list, so removing an entry removes it everywhere.
+// not an acceptable outcome of that. Both areas are written, but they are not read as one list:
+// local belongs to one device and sync to the profile, so an entry removed on another device is
+// still in this device's local. Sync is the list wherever it can be read; local is the list only
+// where sync cannot be read or has never held one, and follows sync's changes when they arrive.
 
 /**
  * One entry of the list, in one of two shapes:
@@ -509,36 +511,47 @@ function areasOf(storage: StorageView | null): StorageAreaView[] {
   return [storage?.sync, storage?.local].filter((area): area is StorageAreaView => area !== undefined);
 }
 
-/** Every stored entry, from both areas, as one list. Empty when nothing can be read. */
-export async function readExcludedSites(storage: StorageView | null): Promise<ExcludedSites> {
-  const found: unknown[] = [];
-  for (const area of areasOf(storage)) {
-    try {
-      const stored = await area.get([EXCLUDED_KEY]);
-      const value = stored?.[EXCLUDED_KEY];
-      if (Array.isArray(value)) found.push(...value);
-    } catch {
-      // This area is unreadable (policy, no extension context): the other one may not be.
-    }
+/** The list one area holds, or null when the area is missing, unreadable or has none. */
+async function storedListIn(area: StorageAreaView | undefined): Promise<unknown[] | null> {
+  if (area === undefined) return null;
+  try {
+    const stored = await area.get([EXCLUDED_KEY]);
+    const value = stored?.[EXCLUDED_KEY];
+    return Array.isArray(value) ? value : null;
+  } catch {
+    // Unreadable (policy, no extension context).
+    return null;
   }
-  return sanitizeExcludedSites(found);
+}
+
+/** The list: sync's where sync holds one, else this device's local. Empty when neither does. */
+export async function readExcludedSites(storage: StorageView | null): Promise<ExcludedSites> {
+  const synced = await storedListIn(storage?.sync);
+  if (synced !== null) return sanitizeExcludedSites(synced);
+  return sanitizeExcludedSites(await storedListIn(storage?.local));
 }
 
 /**
- * Store the whole list, in every area there is. True when at least one write went through;
- * false means nothing was stored and the caller must not claim the site was switched off.
+ * Store the whole list, in every area there is. True when the write went to the area
+ * readExcludedSites goes by; false means the list read back would not be this one, and the
+ * caller must not claim the site was switched off.
  */
 export async function writeExcludedSites(storage: StorageView | null, sites: ExcludedSites): Promise<boolean> {
-  let stored = false;
+  let synced = false;
+  let local = false;
   for (const area of areasOf(storage)) {
     try {
       await area.set({ [EXCLUDED_KEY]: [...sites] });
-      stored = true;
+      if (area === storage?.sync) synced = true;
+      else local = true;
     } catch {
       // Sync can be refused by policy or full; local is then what keeps the list.
     }
   }
-  return stored;
+  if (synced) return true;
+  // Local alone counts only where sync holds no list: otherwise sync's older list is what the
+  // next page load reads, and the site would come back on.
+  return local && (await storedListIn(storage?.sync)) === null;
 }
 
 /**
@@ -549,6 +562,45 @@ export function watchExcludedSites(
   storage: StorageView | null,
   onChange: (sites: ExcludedSites) => void,
 ): () => void {
-  // A cleared list means "vtype runs everywhere again", not "keep the old list".
-  return watchKey(storage, EXCLUDED_KEY, (value) => onChange(sanitizeExcludedSites(value)), EXCLUDED_AREAS);
+  const events = storage?.onChanged;
+  if (events === undefined) return () => undefined;
+  // Local's changes are followed only where sync holds no list, the same rule as
+  // readExcludedSites: elsewhere they are copies of sync's, or a write sync refused that the next
+  // read would not go by either. Once sync has spoken here, that is known without asking.
+  let syncSeen = false;
+  const listener: StorageChangeListener = (changes, area) => {
+    if (!EXCLUDED_AREAS.includes(area)) return;
+    const change = changes[EXCLUDED_KEY];
+    if (change === undefined) return;
+    // A cleared list means "vtype runs everywhere again", not "keep the old list".
+    const sites = sanitizeExcludedSites(change.newValue);
+    if (area === SETTINGS_AREA) {
+      syncSeen = true;
+      // The change may come from another device, whose removals this device's local still
+      // holds: bring local up to sync, so it is not what puts them back later.
+      try {
+        void Promise.resolve(storage?.local?.set({ [EXCLUDED_KEY]: [...sites] })).catch(() => undefined);
+      } catch {
+        // Local is unavailable here: sync is the list anyway.
+      }
+      onChange(sites);
+      return;
+    }
+    if (syncSeen) return;
+    void storedListIn(storage?.sync).then((synced) => {
+      if (synced === null && !syncSeen) onChange(sites);
+    });
+  };
+  try {
+    events.addListener(listener);
+  } catch {
+    return () => undefined;
+  }
+  return () => {
+    try {
+      events.removeListener(listener);
+    } catch {
+      // Nothing to undo: the extension context is gone, and so is the listener.
+    }
+  };
 }

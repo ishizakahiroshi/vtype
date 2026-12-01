@@ -55,7 +55,22 @@ export interface ControllerOptions {
   /** chrome.runtime; null outside an extension (then the mic only shows a message). */
   runtime: ContentRuntime | null;
   language?: string;
+  /**
+   * Asked before a recording starts (never before it stops): false when the control that was
+   * pressed could not really be seen, or had only just moved under the pointer — the page may
+   * have hidden it to get a press the user did not mean for vtype. Left out, every start goes.
+   */
+  mayStart?: () => boolean;
+  /**
+   * When `mayStart` says no: milliseconds until it would say yes if nothing changes, or null
+   * when waiting will not help. A start nobody pressed for (the `hover` setting) tries again
+   * after that wait instead of giving up. Left out, it does not try again.
+   */
+  startWait?: () => number | null;
 }
+
+/** How many times a start nobody pressed for tries again after waiting for the mic to settle. */
+const AUTO_START_RETRIES = 3;
 
 export type ControllerPhase = "idle" | "recording" | "stopping";
 
@@ -162,6 +177,8 @@ export function createController(options: ControllerOptions): Controller {
   let autoStartAllowed = true;
   let startTimer: ReturnType<typeof setTimeout> | null = null;
   let stopTimer: ReturnType<typeof setTimeout> | null = null;
+  /** A start nobody pressed for, waiting for the mic to have been seen long enough. */
+  let autoStartTimer: ReturnType<typeof setTimeout> | null = null;
 
   function render(): void {
     // C7d: the panel shows text only when it could not be written into the field.
@@ -228,7 +245,18 @@ export function createController(options: ControllerOptions): Controller {
     message(text);
   }
 
-  function start(): void {
+  function clearAutoStartRetry(): void {
+    if (autoStartTimer !== null) clearTimeout(autoStartTimer);
+    autoStartTimer = null;
+  }
+
+  /**
+   * `retriesLeft`: nobody pressed anything (autoStart). A refusal that only needs the mic to
+   * have been seen a little longer tries again after that wait, without a message; any other
+   * refusal says why, as a press does.
+   */
+  function start(retriesLeft: number | null = null): void {
+    clearAutoStartRetry();
     const target = anchor.target;
     if (target === null || resolveTarget(target) !== target) {
       message(t("panelNoField"));
@@ -236,6 +264,20 @@ export function createController(options: ControllerOptions): Controller {
     }
     if (runtime === null) {
       message(t("panelUnavailable"));
+      return;
+    }
+    if (options.mayStart !== undefined && !options.mayStart()) {
+      const left = retriesLeft ?? 0;
+      const wait = left > 0 ? (options.startWait?.() ?? null) : null;
+      if (wait === null) {
+        message(t("panelNotVisible"));
+      } else {
+        autoStartTimer = setTimeout(() => {
+          autoStartTimer = null;
+          // Only while the panel the hover opened is still open.
+          if (anchor.isOpen) autoStartWith(left - 1);
+        }, Math.max(wait, 1));
+      }
       return;
     }
     const id = newSessionId();
@@ -466,10 +508,15 @@ export function createController(options: ControllerOptions): Controller {
   }
 
   function autoStart(): void {
+    autoStartWith(AUTO_START_RETRIES);
+  }
+
+  function autoStartWith(retriesLeft: number): void {
+    clearAutoStartRetry();
     if (phase !== "idle" || !autoStartAllowed || runtime === null) return;
     const target = anchor.target;
     if (target === null || resolveTarget(target) !== target) return;
-    start();
+    start(retriesLeft);
   }
 
   function sendHandler(): void {
@@ -507,6 +554,7 @@ export function createController(options: ControllerOptions): Controller {
     dispose(): void {
       if (sessionId !== null) send({ target: "background", type: "stop", sessionId });
       clearTimers();
+      clearAutoStartRetry();
       runtime?.onMessage.removeListener(onMessage);
       if (ui !== null && ui.onMic === toggle) ui.onMic = null;
       if (ui !== null && ui.onSend === sendHandler) ui.onSend = null;

@@ -1,6 +1,6 @@
 # vtype privacy policy
 
-Last updated: 2026-09-24
+Last updated: 2026-11-30
 
 **What you say is sent, for speech recognition, by the browser's speech recognition to Google's
 speech recognition service, which turns it into text (this is how speech recognition works in
@@ -129,11 +129,20 @@ runs apart from the extension, and each works without the other.
   said while the cursor is not in a text field are not typed: they wait in a bubble above the mic.
   They are held in memory only, never written to a file (until you press "Copy", "Insert" or ✕,
   or quit vtype)
-- If you choose the "paste" method in the settings, on Linux under Wayland when direct typing is
-  not possible, and when you press "Copy" in that bubble, the text is put on the clipboard (the
-  paste method puts the clipboard's previous contents back afterwards)
+- On Windows the default input method (automatic) pastes, so recognised text goes on the clipboard
+  for a moment every time. The text is also put on the clipboard if you choose the "paste" method
+  in the settings, on Linux under Wayland when direct typing is not possible, when typing fails
+  (it is left there for you to paste), and when you press "Copy" in that bubble (pasting puts the
+  clipboard's previous text, and on Windows a previous image, back afterwards). On Windows, the
+  text put there for pasting, the text put back and the text left there when typing fails are
+  marked so that they stay out of the Windows clipboard history (Win+V) and out of syncing across
+  devices
 - It types nothing into password fields (on Windows and macOS it asks the system what kind of
-  field it is; on Linux it leaves out the ones the system's accessibility service can identify)
+  field it is; on Linux it leaves out the ones the system's accessibility service can identify; on
+  Windows it also types nothing into the credential, administrator-approval and sign-in screens).
+  When the system does not say what kind of field it is (on Linux without the accessibility
+  service, or in an app that does not report its fields), vtype cannot tell a password field and
+  types. A password asked for inside a terminal (`sudo` and the like) is not recognised as one either
 - On your computer it keeps a settings file (`config.json`: the shortcut, the input mode, the
   replacement table, whether the icon is shown, whether you agreed, and so on) and a log (`vtype.log`: at most 1 MB, two generations; only times,
   kinds of events, errors and, for some events, the name of the app in front (the executable's

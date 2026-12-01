@@ -165,6 +165,9 @@ foreach ($name in @('base', 'cc', 'check', 'tid', 'tid_map', 'tid_pos', 'unk', '
 }
 $expectedFiles += 'dict/LICENSE-kuromoji.txt'
 $expectedFiles += 'dict/NOTICE.md'
+# kuromoji's MIT dependencies bundled into offscreen.js: their notice travels with them.
+$expectedFiles += 'dict/LICENSE-async.txt'
+$expectedFiles += 'dict/LICENSE-doublearray.txt'
 
 $actualFiles = Get-ChildItem -LiteralPath $distDir -Recurse -File |
   ForEach-Object { $_.FullName.Substring($distDir.Length).TrimStart('\', '/').Replace('\', '/') } |

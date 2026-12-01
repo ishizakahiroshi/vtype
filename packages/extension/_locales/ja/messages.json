@@ -43,6 +43,10 @@
   "panelDidNotStart": {
     "message": "音声入力を開始できませんでした。もう一度押してください。"
   },
+  "panelNotVisible": {
+    "message": "音声入力を始めませんでした。マイクが隠れていたか、動いた直後だったか、このページが色のフィルターなどの効果をかけて表示しています（ダークモードの拡張機能がかけることがあります）。マイクの上にポインターを少し置いてから、もう一度押してください。それでも始まらないときは、このページでその効果を切ってください。",
+    "description": "マイクがそのまま見えていて動いていない、とブラウザが確かめられなかったため、押しても始めなかったとき（隠された・押す位置へ動かされた・ページ全体にフィルターがかかっている）"
+  },
   "panelNotAllowed": {
     "message": "vtype にマイクが許可されていません。"
   },
@@ -417,6 +421,14 @@
   "native_notifyPasswordField": {
     "message": "パスワード欄が前面にあるため、入力しませんでした。",
     "description": "Desktop app: notification when recognized text was not typed because a password field is in front"
+  },
+  "native_notifyWordsLost": {
+    "message": "話した言葉を入力もコピーもできませんでした。もう一度話してください。",
+    "description": "Desktop app: notification when recognized text could not be typed, copied or kept, so it is gone"
+  },
+  "native_notifyConfigUnreadable": {
+    "message": "設定ファイルを読めなかったため、いま変えた設定は保存されず、vtype を終了すると元に戻ります。",
+    "description": "Desktop app: notification, once, when a setting changes but config.json could not be read at start-up and is not written over"
   },
   "native_notifyAccessibility": {
     "message": "文字を入力するには、システム設定 → プライバシーとセキュリティ → アクセシビリティ で vtype を許可してください。",
@@ -821,5 +833,13 @@
   "about_noticesDictionary": {
     "message": "kuromoji と辞書 mecab-ipadic の告知",
     "description": "About vtype: link to kuromoji's NOTICE, which carries the terms of the mecab-ipadic dictionary"
+  },
+  "about_noticesAsync": {
+    "message": "async のライセンス（MIT License）",
+    "description": "About vtype: link to the license of async, a library bundled with kuromoji"
+  },
+  "about_noticesDoublearray": {
+    "message": "doublearray のライセンス（MIT License）",
+    "description": "About vtype: link to the license of doublearray, a library bundled with kuromoji"
   }
 }

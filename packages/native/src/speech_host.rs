@@ -13,10 +13,10 @@
 //! The port is one of a fixed few, not a random one: Chrome remembers the microphone grant per
 //! origin, and the origin includes the port.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -36,14 +36,91 @@ use crate::speech_assets::asset;
 /// Tried in order; the first free one is used.
 pub const SPEECH_PORTS: [u16; 3] = [47213, 47214, 47215];
 
-/// Maximum simultaneous connections to prevent thread exhaustion / DoS.
+/// Most connections at once that have shown this start's token (the pages, their sockets and the
+/// settings page's requests), to prevent thread exhaustion.
 const MAX_CONCURRENT_CONNECTIONS: usize = 16;
+/// Most connections at once whose request has not shown the token yet. They are counted apart from
+/// the pages' own, and when one more comes one of them is let go (see `add_unchecked`): the pages
+/// send their request as soon as they connect, so connections that send none, or that keep
+/// connecting, cannot keep them out. Each of them ends at `HEAD_TIMEOUT` anyway.
+const MAX_UNCHECKED_CONNECTIONS: usize = 64;
 
 struct ConnGuard(Arc<AtomicUsize>);
 impl Drop for ConnGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// One of the `MAX_CONCURRENT_CONNECTIONS` places, or `None` when all are taken.
+fn take_place(active: &Arc<AtomicUsize>) -> Option<ConnGuard> {
+    if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONCURRENT_CONNECTIONS {
+        active.fetch_sub(1, Ordering::SeqCst);
+        return None;
+    }
+    Some(ConnGuard(active.clone()))
+}
+
+/// Connections whose request has not shown the token yet, oldest first.
+#[derive(Default)]
+struct Unchecked {
+    next: u64,
+    conns: VecDeque<UncheckedConn>,
+}
+
+struct UncheckedConn {
+    id: u64,
+    stream: TcpStream,
+    /// Set once its thread has started to wait for the request.
+    waiting: Arc<AtomicBool>,
+}
+
+/// A connection's entry among the unchecked ones; dropping it takes the entry out.
+struct UncheckedEntry {
+    list: Arc<Mutex<Unchecked>>,
+    id: u64,
+    waiting: Arc<AtomicBool>,
+}
+
+impl UncheckedEntry {
+    /// Its thread is about to read the request. A page's request is already there by then, so the
+    /// page leaves the list at once; a connection that sends nothing stays here, waiting.
+    fn waiting(&self) {
+        self.waiting.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for UncheckedEntry {
+    fn drop(&mut self) {
+        let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
+        list.conns.retain(|c| c.id != self.id);
+    }
+}
+
+/// Counts a new connection among the unchecked ones. When there are too many, the oldest of those
+/// already waiting for their request is let go. A new connection whose thread has not read yet
+/// (a page's, a moment after it connected) is not chosen while there are any: otherwise a program
+/// that keeps connecting could push the page out before its request is read. Only when none is
+/// waiting yet is one chosen at random.
+fn add_unchecked(list: &Arc<Mutex<Unchecked>>, stream: &TcpStream) -> Option<UncheckedEntry> {
+    let handle = stream.try_clone().ok()?;
+    let mut unchecked = list.lock().unwrap_or_else(|e| e.into_inner());
+    while unchecked.conns.len() >= MAX_UNCHECKED_CONNECTIONS {
+        let len = unchecked.conns.len();
+        let i = unchecked.conns.iter().position(|c| c.waiting.load(Ordering::SeqCst)).unwrap_or_else(|| {
+            let mut bytes = [0u8; 8];
+            let _ = getrandom::fill(&mut bytes);
+            (u64::from_le_bytes(bytes) % len as u64) as usize
+        });
+        let Some(gone) = unchecked.conns.remove(i) else { break };
+        tracing::debug!("speech page connection let go: too many without a request");
+        let _ = gone.stream.shutdown(Shutdown::Both);
+    }
+    let id = unchecked.next;
+    unchecked.next += 1;
+    let waiting = Arc::new(AtomicBool::new(false));
+    unchecked.conns.push_back(UncheckedConn { id, stream: handle, waiting: waiting.clone() });
+    Some(UncheckedEntry { list: list.clone(), id, waiting })
 }
 
 fn valid_host(host_header: Option<&str>, port: u16) -> bool {
@@ -57,8 +134,11 @@ fn valid_host(host_header: Option<&str>, port: u16) -> bool {
 
 /// A request's line and headers may not be longer than this.
 const HEAD_LIMIT: usize = 8 * 1024;
-/// How long a client has to send its request.
+/// How long a client has to send its request (head and body together, however slowly the bytes
+/// come: it is one deadline, not a fresh timeout for every read).
 const HEAD_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the rest of a refused request is read and thrown away, all of it together.
+const REFUSE_DRAIN: Duration = Duration::from_millis(500);
 /// How often the WebSocket loop looks for replies while it waits for the page.
 const POLL: Duration = Duration::from_millis(100);
 /// The largest settings body accepted (the replacement table is at most 200 short entries).
@@ -99,22 +179,23 @@ fn start_on(ports: &[u16], tx: Sender<Event>) -> Result<SpeechHost> {
     let token = host.token.clone();
     let origin = host.origin();
     let active_conns = Arc::new(AtomicUsize::new(0));
+    let unchecked = Arc::new(Mutex::new(Unchecked::default()));
     tracing::info!(port, "speech page server listening");
     thread::spawn(move || {
         for stream in listener.incoming() {
             match stream {
                 Ok(stream) => {
-                    if active_conns.load(Ordering::SeqCst) >= MAX_CONCURRENT_CONNECTIONS {
-                        tracing::warn!("speech page connection dropped: max connections reached");
-                        drop(stream);
-                        continue;
-                    }
-                    active_conns.fetch_add(1, Ordering::SeqCst);
-                    let guard = ConnGuard(active_conns.clone());
+                    let Some(entry) = add_unchecked(&unchecked, &stream) else { continue };
+                    #[cfg(test)]
+                    let hold = tests::take_hold(port);
                     let (tx, token, origin) = (tx.clone(), token.clone(), origin.clone());
+                    let active = active_conns.clone();
                     thread::spawn(move || {
-                        let _guard = guard;
-                        if let Err(e) = serve(stream, port, &token, &origin, tx) {
+                        #[cfg(test)]
+                        if let Some(hold) = hold {
+                            let _ = hold.recv();
+                        }
+                        if let Err(e) = serve(stream, entry, &active, port, &token, &origin, tx) {
                             tracing::debug!(error = %e, "speech page connection ended");
                         }
                     });
@@ -155,9 +236,21 @@ struct Head {
     headers: HashMap<String, String>,
     /// Bytes read past the end of the head.
     rest: Vec<u8>,
+    /// When the whole request (a body too) has to be in.
+    deadline: Instant,
 }
 
-fn read_head(stream: &mut TcpStream) -> io::Result<Option<Head>> {
+/// One read that waits only for what is left until `deadline`; `TimedOut` once it has passed.
+fn read_by(stream: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> io::Result<usize> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    stream.set_read_timeout(Some(left))?;
+    stream.read(buf)
+}
+
+fn read_head(stream: &mut TcpStream, deadline: Instant) -> io::Result<Option<Head>> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
     let end = loop {
@@ -167,7 +260,7 @@ fn read_head(stream: &mut TcpStream) -> io::Result<Option<Head>> {
         if buf.len() > HEAD_LIMIT {
             return Ok(None);
         }
-        let n = stream.read(&mut chunk)?;
+        let n = read_by(stream, &mut chunk, deadline)?;
         if n == 0 {
             return Ok(None);
         }
@@ -187,6 +280,7 @@ fn read_head(stream: &mut TcpStream) -> io::Result<Option<Head>> {
         query: target.split_once('?').map(|(_, q)| q.to_string()),
         headers,
         rest: buf[end + 4..].to_vec(),
+        deadline,
     }))
 }
 
@@ -206,11 +300,11 @@ fn respond(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]
 fn refuse(stream: &mut TcpStream, status: &str, text: &[u8]) -> io::Result<()> {
     respond(stream, status, "text/plain; charset=utf-8", text)?;
     let _ = stream.shutdown(std::net::Shutdown::Write);
-    stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+    let until = Instant::now() + REFUSE_DRAIN;
     let mut buf = [0u8; 8192];
     let mut left = 4 * CONFIG_LIMIT;
     while left > 0 {
-        match stream.read(&mut buf) {
+        match read_by(stream, &mut buf, until) {
             Ok(0) | Err(_) => break,
             Ok(n) => left = left.saturating_sub(n),
         }
@@ -255,9 +349,17 @@ fn take_launch_nonce(nonce: &str) -> bool {
     }
 }
 
-fn serve(mut stream: TcpStream, port: u16, token: &str, origin: &str, tx: Sender<Event>) -> io::Result<()> {
-    stream.set_read_timeout(Some(HEAD_TIMEOUT))?;
-    let Some(head) = read_head(&mut stream)? else { return Ok(()) };
+fn serve(
+    mut stream: TcpStream,
+    unchecked: UncheckedEntry,
+    active: &Arc<AtomicUsize>,
+    port: u16,
+    token: &str,
+    origin: &str,
+    tx: Sender<Event>,
+) -> io::Result<()> {
+    unchecked.waiting();
+    let Some(head) = read_head(&mut stream, Instant::now() + HEAD_TIMEOUT)? else { return Ok(()) };
     let host_hdr = head.headers.get("host").map(String::as_str);
     if !valid_host(host_hdr, port) {
         return refuse(&mut stream, "403 Forbidden", b"forbidden");
@@ -280,6 +382,12 @@ fn serve(mut stream: TcpStream, port: u16, token: &str, origin: &str, tx: Sender
         head.path.strip_prefix("/t/").and_then(|p| p.strip_prefix(token)).and_then(|p| p.strip_prefix('/'))
     else {
         return not_found(&mut stream);
+    };
+    // It showed the token: from here it counts among the pages' own connections.
+    drop(unchecked);
+    let Some(_place) = take_place(active) else {
+        tracing::warn!("speech page connection refused: max connections reached");
+        return unavailable(&mut stream);
     };
     if name == "api/config" {
         return serve_config(stream, head, origin, tx);
@@ -334,10 +442,13 @@ fn page_post_body(stream: &mut TcpStream, head: &Head, origin: &str) -> io::Resu
     }
     let mut body = head.rest.clone();
     body.truncate(len);
-    if body.len() < len {
-        let mut more = vec![0u8; len - body.len()];
-        stream.read_exact(&mut more)?;
-        body.extend_from_slice(&more);
+    let mut filled = body.len();
+    body.resize(len, 0);
+    while filled < len {
+        match read_by(stream, &mut body[filled..], head.deadline)? {
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            n => filled += n,
+        }
     }
     Ok(Some(body))
 }
@@ -835,6 +946,169 @@ mod tests {
         let err = socket(&h, &format!("/t/{}/ws", "0".repeat(32)), &h.origin()).unwrap_err();
         assert!(matches!(err, tungstenite::Error::Http(ref r) if r.status() == 404), "{err:?}");
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    }
+
+    /// Sends one byte every `gap` until the server lets go of the connection (a write fails); how
+    /// long that took, or `None` when it still held on after `limit`.
+    fn trickle_until_dropped(mut s: TcpStream, gap: Duration, limit: Duration) -> Option<Duration> {
+        let started = Instant::now();
+        while started.elapsed() < limit {
+            if s.write_all(b"a").and_then(|()| s.flush()).is_err() {
+                return Some(started.elapsed());
+            }
+            thread::sleep(gap);
+        }
+        None
+    }
+
+    #[test]
+    fn a_request_head_sent_a_byte_at_a_time_is_cut_off_at_the_deadline() {
+        let (h, _rx) = host();
+        let mut s = TcpStream::connect(addr(&h)).unwrap();
+        s.write_all(b"G").unwrap();
+        // Each byte comes well inside the time one read may wait; the request as a whole does not.
+        let held = trickle_until_dropped(s, Duration::from_secs(1), HEAD_TIMEOUT + Duration::from_secs(4));
+        assert!(held.is_some_and(|d| d < HEAD_TIMEOUT + Duration::from_secs(3)), "{held:?}");
+    }
+
+    #[test]
+    fn a_settings_body_sent_a_byte_at_a_time_is_cut_off_at_the_deadline() {
+        let (h, _rx) = host();
+        let mut s = TcpStream::connect(addr(&h)).unwrap();
+        write!(
+            s,
+            "POST /t/{}/api/config HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {}\r\n\
+             Content-Type: application/json\r\nContent-Length: 1000\r\n\r\n{{",
+            h.token,
+            h.origin()
+        )
+        .unwrap();
+        let held = trickle_until_dropped(s, Duration::from_secs(1), HEAD_TIMEOUT + Duration::from_secs(4));
+        assert!(held.is_some_and(|d| d < HEAD_TIMEOUT + Duration::from_secs(3)), "{held:?}");
+    }
+
+    #[test]
+    fn the_rest_of_a_refused_request_is_not_waited_for_byte_by_byte() {
+        let (h, _rx) = host();
+        let mut s = TcpStream::connect(addr(&h)).unwrap();
+        write!(s, "POST /t/{}/api/config HTTP/1.1\r\nHost: example.com\r\nContent-Length: 100000\r\n\r\n", h.token)
+            .unwrap();
+        let mut answer = Vec::new();
+        s.read_to_end(&mut answer).unwrap();
+        assert!(answer.starts_with(b"HTTP/1.1 403"), "{}", String::from_utf8_lossy(&answer));
+        let held = trickle_until_dropped(s, Duration::from_millis(200), Duration::from_secs(4));
+        assert!(held.is_some_and(|d| d < Duration::from_secs(3)), "{held:?}");
+    }
+
+    /// Opens `n` connections that never send anything, and waits until the server has them all.
+    fn silent_connections(h: &SpeechHost, n: usize) -> Vec<TcpStream> {
+        let idle = (0..n).map(|_| TcpStream::connect(addr(h)).unwrap()).collect();
+        thread::sleep(Duration::from_millis(300));
+        idle
+    }
+
+    #[test]
+    fn connections_that_never_send_a_request_do_not_lock_the_pages_out() {
+        let (h, rx) = host();
+        let idle = silent_connections(&h, MAX_UNCHECKED_CONNECTIONS);
+        let (head, _) = get(&h, &format!("/t/{}/speech", h.token));
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let idle_too = silent_connections(&h, MAX_UNCHECKED_CONNECTIONS);
+        let ws = socket(&h, &format!("/t/{}/ws", h.token), &h.origin());
+        assert!(ws.is_ok(), "{:?}", ws.err());
+        assert!(matches!(next(&rx), Event::Request { req: Request::HostHello { .. }, .. }));
+        drop((idle, idle_too));
+    }
+
+    /// A connected pair: the server's end and the client's.
+    fn pair(listener: &TcpListener) -> (TcpStream, TcpStream) {
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (listener.accept().unwrap().0, client)
+    }
+
+    #[test]
+    fn a_new_connection_not_read_yet_is_let_go_after_those_waiting() {
+        let (listener, _) = bind(&[0]).unwrap();
+        let list = Arc::new(Mutex::new(Unchecked::default()));
+        let mut kept = Vec::new();
+        let (page, _page_client) = pair(&listener);
+        let page = add_unchecked(&list, &page).unwrap();
+        // Far more connections than the limit come after it, each waiting before the page's
+        // thread has read anything.
+        for _ in 0..3 * MAX_UNCHECKED_CONNECTIONS {
+            let (server, client) = pair(&listener);
+            let entry = add_unchecked(&list, &server).unwrap();
+            entry.waiting();
+            kept.push((entry, client));
+        }
+        let ids: Vec<u64> = list.lock().unwrap().conns.iter().map(|c| c.id).collect();
+        assert_eq!(ids.len(), MAX_UNCHECKED_CONNECTIONS);
+        assert!(ids.contains(&page.id), "the page's connection was let go");
+    }
+
+    /// `get` that reports a failure instead of panicking.
+    fn try_get(h: &SpeechHost, path: &str) -> io::Result<String> {
+        let mut s = TcpStream::connect(addr(h))?;
+        write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?;
+        let mut all = Vec::new();
+        s.read_to_end(&mut all)?;
+        Ok(String::from_utf8_lossy(&all).into_owned())
+    }
+
+    /// Threads to hold back, by the port of their host: the next connection a host accepts does
+    /// not start to serve until the test sends on (or drops) the other end.
+    static HOLDS: Mutex<Vec<(u16, Receiver<()>)>> = Mutex::new(Vec::new());
+
+    pub(super) fn take_hold(port: u16) -> Option<Receiver<()>> {
+        let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        let i = holds.iter().position(|(p, _)| *p == port)?;
+        Some(holds.remove(i).1)
+    }
+
+    fn hold_next(h: &SpeechHost) -> Sender<()> {
+        let (release, hold) = mpsc::channel();
+        HOLDS.lock().unwrap().push((h.port(), hold));
+        release
+    }
+
+    #[test]
+    fn a_program_that_keeps_connecting_does_not_push_the_pages_out() {
+        let (h, _rx) = host();
+        // The page connects and sends its request, but its thread has not started to read it yet
+        // (it is held back here, the way a busy machine may hold it).
+        let release = hold_next(&h);
+        let mut page = TcpStream::connect(addr(&h)).unwrap();
+        write!(page, "GET /t/{}/speech HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", h.token).unwrap();
+        // Meanwhile a program connects again and again and sends nothing: far more connections
+        // than the limit, in bursts, each burst's threads already waiting for a request.
+        let mut flood = Vec::new();
+        for _ in 0..6 {
+            for _ in 0..MAX_UNCHECKED_CONNECTIONS / 2 {
+                flood.push(TcpStream::connect(addr(&h)).unwrap());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        // The server accepts in order: once this one is answered, it has taken in all the others.
+        let probe = try_get(&h, "/").unwrap();
+        assert!(probe.starts_with("HTTP/1.1 404"), "{probe}");
+        release.send(()).unwrap();
+        page.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut answer = Vec::new();
+        let read = page.read_to_end(&mut answer);
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.starts_with("HTTP/1.1 200"), "the page's connection was let go: {read:?} {answer:?}");
+        drop(flood);
+    }
+
+    #[test]
+    fn an_open_page_socket_is_not_pushed_out_by_new_connections() {
+        let (h, rx) = host();
+        let mut ws = socket(&h, &format!("/t/{}/ws", h.token), &h.origin()).unwrap();
+        assert!(matches!(next(&rx), Event::Request { req: Request::HostHello { .. }, .. }));
+        let idle = silent_connections(&h, 2 * MAX_UNCHECKED_CONNECTIONS);
+        ws.send(Message::text(json!({"type":"hello"}).to_string())).unwrap();
+        assert!(matches!(next(&rx), Event::Request { req: Request::FromExtension { .. }, .. }));
+        drop(idle);
     }
 
     #[test]

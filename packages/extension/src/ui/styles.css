@@ -95,22 +95,27 @@
   height: 24px;
   margin: 0;
   padding: 0;
-  border: 1px solid var(--vt-line);
+  /*
+   * Faint at rest through its colours, never through `opacity`: a press may only start a
+   * recording when the browser reports the mic as fully visible (content/visibility.ts), and
+   * anything below opacity 1 counts as not visible.
+   */
+  border: 1px solid color-mix(in srgb, var(--vt-line) 55%, transparent);
   border-radius: 8px;
-  background: var(--vt-bg);
-  color: var(--vt-muted);
-  opacity: 0.55;
+  background: color-mix(in srgb, var(--vt-bg) 55%, transparent);
+  color: color-mix(in srgb, var(--vt-muted) 55%, transparent);
   /* It is a button first (press = dictate); dragging it aside is the second thing it does. */
   cursor: pointer;
   font: inherit;
   line-height: 1;
   appearance: none;
   -webkit-appearance: none;
-  transition: opacity 0.15s, color 0.15s, background 0.15s;
+  transition: color 0.15s, background 0.15s, border-color 0.15s;
 }
 .box:hover .mic,
 .box.open .mic {
-  opacity: 1;
+  border-color: var(--vt-line);
+  background: var(--vt-bg);
   color: var(--vt-accent);
 }
 .mic svg {
@@ -122,7 +127,8 @@
 /* C7f: while the user is moving the mic out of a site's own button's way. */
 .mic.dragging {
   cursor: grabbing;
-  opacity: 1;
+  border-color: var(--vt-line);
+  background: var(--vt-bg);
 }
 
 /* ---- panel ------------------------------------------------------------------------------ */
@@ -344,10 +350,11 @@
 @keyframes vt-voice-pulse {
   0%,
   100% {
-    opacity: 1;
+    color: var(--vt-red);
   }
   50% {
-    opacity: 0.55;
+    /* Through the colour, not `opacity`: see .mic. */
+    color: color-mix(in srgb, var(--vt-red) 55%, transparent);
   }
 }
 
@@ -361,6 +368,8 @@
 }
 .mic.processing {
   border-color: var(--vt-blue);
+  background: var(--vt-bg);
+  color: var(--vt-muted);
   opacity: 1;
 }
 @keyframes vt-processing-pulse {

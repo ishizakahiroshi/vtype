@@ -43,6 +43,10 @@
   "panelDidNotStart": {
     "message": "Voice input did not start. Try again."
   },
+  "panelNotVisible": {
+    "message": "Voice input did not start: the mic was covered, had just moved, or this page draws it through an effect such as a colour filter (dark-mode extensions can do this). Rest the pointer on the mic and press it again; if that does not help, turn the effect off for this page.",
+    "description": "A press on the mic was refused because the browser did not report the mic as plainly visible and in place (hidden, moved under the pointer, or drawn through a page-wide filter)"
+  },
   "panelNotAllowed": {
     "message": "The microphone is not allowed for vtype."
   },
@@ -417,6 +421,14 @@
   "native_notifyPasswordField": {
     "message": "A password field is in front, so vtype did not type anything.",
     "description": "Desktop app: notification when recognized text was not typed because a password field is in front"
+  },
+  "native_notifyWordsLost": {
+    "message": "vtype could neither type nor copy what you said. Please say it again.",
+    "description": "Desktop app: notification when recognized text could not be typed, copied or kept, so it is gone"
+  },
+  "native_notifyConfigUnreadable": {
+    "message": "vtype could not read its settings file, so the settings you change now are not saved and go back when vtype quits.",
+    "description": "Desktop app: notification, once, when a setting changes but config.json could not be read at start-up and is not written over"
   },
   "native_notifyAccessibility": {
     "message": "To type, allow vtype in System Settings → Privacy & Security → Accessibility.",
@@ -821,5 +833,13 @@
   "about_noticesDictionary": {
     "message": "Notice of kuromoji and the mecab-ipadic dictionary",
     "description": "About vtype: link to kuromoji's NOTICE, which carries the terms of the mecab-ipadic dictionary"
+  },
+  "about_noticesAsync": {
+    "message": "async license (MIT License)",
+    "description": "About vtype: link to the license of async, a library bundled with kuromoji"
+  },
+  "about_noticesDoublearray": {
+    "message": "doublearray license (MIT License)",
+    "description": "About vtype: link to the license of doublearray, a library bundled with kuromoji"
   }
 }

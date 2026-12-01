@@ -242,8 +242,23 @@ pub trait Platform: Send + Sync {
     fn autostart_here(&self) {}
     /// Starts Chrome with `args` (e.g. `--no-startup-window`, or a URL to open).
     fn launch_chrome(&self, args: &[String]) -> Result<(), PlatformError>;
+    /// Whether the off-screen speech page keeps a taskbar (or Dock) button the user can click.
+    /// Windows takes it away (`launch_chrome`).
+    fn hidden_page_has_taskbar_button(&self) -> bool {
+        true
+    }
     fn open_url(&self, url: &str) -> Result<(), PlatformError>;
     fn copy_to_clipboard(&self, text: &str) -> Result<(), PlatformError>;
+    /// Leaves words on the clipboard for the user to paste, because they could not be typed. Not
+    /// the user's own "Copy" (`copy_to_clipboard`): Windows keeps them out of its clipboard history
+    /// (Win+V) and the cloud clipboard, as it does for the words it pastes. Elsewhere it is the
+    /// plain copy. On Windows there is no default, so a build without its own cannot compile.
+    #[cfg(windows)]
+    fn copy_unrecorded(&self, text: &str) -> Result<(), PlatformError>;
+    #[cfg(not(windows))]
+    fn copy_unrecorded(&self, text: &str) -> Result<(), PlatformError> {
+        self.copy_to_clipboard(text)
+    }
     /// e.g. `Windows 10.0.26200`.
     fn os_description(&self) -> String;
     /// BCP 47-ish UI language of the OS, e.g. `ja-JP`.

@@ -8,9 +8,11 @@
 // `optionsRepl*`, `optionsNative*`), so a language added once covers both; the templates are the
 // desktop app's alone (`settings_templates*`).
 //
-// Every change sends the whole config and shows what the desktop app answers with, which is the
-// config as applied (the desktop app keeps what the page does not edit, such as the icon's
-// position and the consent).
+// Every change reads the config as the desktop app has it now, makes its one change to that, sends
+// the whole config and shows what the desktop app answers with, which is the config as applied
+// (the desktop app keeps what the page does not edit, such as the icon's position and the
+// consent). The desktop app changes the config itself while the page is open (the templates
+// menu, the tray's mode), so a change made to what the page read earlier would put those back.
 //
 // Starting at sign-in is the OS's, not config.json's, so it has `api/autostart` of its own: read
 // when the page opens (the field stays hidden when it cannot be), and switched by the same save
@@ -232,9 +234,14 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     return [...(config?.templates ?? [])];
   }
 
-  function saveTemplates(next: string[], done: string): void {
+  /**
+   * Saves one change to the templates. The floating mic's templates menu changes them too
+   * without telling this page, so the change is made to the list as it is when saving, and
+   * finds its template by text, not by where this page shows it.
+   */
+  function saveTemplates(change: (list: string[]) => string[], done: string): void {
     if (config === null) return;
-    void save({ ...config, templates: normalizeTemplates(next) }, done);
+    void save((base) => ({ ...base, templates: normalizeTemplates(change([...(base.templates ?? [])])) }), done);
   }
 
   function button(label: string, onClick: () => void, quiet = true): HTMLButtonElement {
@@ -264,10 +271,15 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
           button(
             t("settings_templatesDone"),
             () => {
-              const next = templates();
-              next[i] = area.value;
+              const edited = area.value;
               editing = null;
-              saveTemplates(next, t("optionsSaved"));
+              saveTemplates((list) => {
+                const at = list.indexOf(text);
+                // Gone meanwhile: the edited text is kept as a new template rather than lost.
+                if (at === -1) return [...list, edited];
+                list[at] = edited;
+                return list;
+              }, t("optionsSaved"));
             },
             false,
           ),
@@ -281,11 +293,15 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
         body.className = "tpl-text";
         body.textContent = text;
         li.append(body);
-        const move = (to: number) => () => {
-          const next = templates();
-          const [item] = next.splice(i, 1);
-          next.splice(to, 0, item!);
-          saveTemplates(next, t("optionsSaved"));
+        const move = (by: number) => () => {
+          saveTemplates((list) => {
+            const at = list.indexOf(text);
+            if (at === -1) return list;
+            const to = Math.min(list.length - 1, Math.max(0, at + by));
+            list.splice(at, 1);
+            list.splice(to, 0, text);
+            return list;
+          }, t("optionsSaved"));
         };
         actions.append(
           button(t("settings_templatesEdit"), () => {
@@ -293,13 +309,11 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
             renderTemplates(templates());
           }),
         );
-        if (i > 0) actions.append(button(t("settings_templatesUp"), move(i - 1)));
-        if (i < list.length - 1) actions.append(button(t("settings_templatesDown"), move(i + 1)));
+        if (i > 0) actions.append(button(t("settings_templatesUp"), move(-1)));
+        if (i < list.length - 1) actions.append(button(t("settings_templatesDown"), move(1)));
         actions.append(
           button(t("settings_templatesDelete"), () => {
-            const next = templates();
-            next.splice(i, 1);
-            saveTemplates(next, t("settings_templatesDeleted"));
+            saveTemplates((list) => list.filter((item) => item !== text), t("settings_templatesDeleted"));
           }),
         );
       }
@@ -382,8 +396,27 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     };
   }
 
-  async function save(next: NativeConfig, done: string): Promise<boolean> {
+  /** The config as the desktop app has it now; null when it cannot be read. */
+  async function current(): Promise<NativeConfig | null> {
     try {
+      const res = await fetchJson(url);
+      const got = res.ok ? await res.json() : null;
+      return isNativeConfig(got) ? got : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Saves `change` made to the config as the desktop app has it now. The desktop app changes
+   * the config itself while this page is open (the templates menu, the tray's mode, the mic's
+   * size and place), so a change made to what this page read earlier would put those back.
+   */
+  async function save(change: (base: NativeConfig) => NativeConfig, done: string): Promise<boolean> {
+    try {
+      const base = (await current()) ?? config;
+      if (base === null) throw new Error("not read");
+      const next = change(base);
       const res = await fetchJson(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -443,8 +476,9 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
 
   for (const radio of modeRadios()) {
     radio.addEventListener("change", () => {
-      if (!radio.checked || !isInputMode(radio.value) || config === null) return;
-      void save({ ...config, inputMode: radio.value }, t("optionsSaved"));
+      const mode = radio.value;
+      if (!radio.checked || !isInputMode(mode) || config === null) return;
+      void save((base) => ({ ...base, inputMode: mode }), t("optionsSaved"));
     });
   }
 
@@ -457,7 +491,7 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
       bad.hidden = parsed.badLines.length === 0;
     }
     replText.value = formatReplacementText(parsed.rules);
-    void save({ ...config, replacements: parsed.rules }, parsed.truncated ? t("optionsReplTruncated") : t("optionsSaved"));
+    void save((base) => ({ ...base, replacements: parsed.rules }), parsed.truncated ? t("optionsReplTruncated") : t("optionsSaved"));
   });
 
   doc.getElementById("tpl-add")?.addEventListener("click", () => {
@@ -474,12 +508,13 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
       return;
     }
     tplNew.value = "";
-    saveTemplates([...list, text], t("optionsSaved"));
+    saveTemplates((now) => [...now, text], t("optionsSaved"));
   });
 
   el("tpl-send", HTMLInputElement)?.addEventListener("change", (e) => {
     if (config === null) return;
-    void save({ ...config, templateSendImmediate: (e.target as HTMLInputElement).checked }, t("optionsSaved"));
+    const sendNow = (e.target as HTMLInputElement).checked;
+    void save((base) => ({ ...base, templateSendImmediate: sendNow }), t("optionsSaved"));
   });
 
   /** The mic's size goes to the desktop app at once, so the mic can be watched while choosing. */
@@ -490,7 +525,7 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
       fillScale(config);
       return;
     }
-    void save({ ...config, icon: { ...config.icon, scale } }, t("optionsSaved"));
+    void save((base) => ({ ...base, icon: { ...base.icon, scale } }), t("optionsSaved"));
   }
 
   scaleRange?.addEventListener("input", () => {
@@ -500,21 +535,29 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
   scaleNumber?.addEventListener("change", () => saveScale(scaleNumber.value));
   doc.getElementById("nc-icon-scale-reset")?.addEventListener("click", () => saveScale(String(ICON_SCALE_DEFAULT)));
 
-  // Ctrl+wheel over the mic resizes it (and a drag moves it) while this page is open: take that
-  // in when the page is back in front, so the next save does not put the old size back. Only the
-  // icon: the rest of the page may hold edits not saved yet.
+  // Ctrl+wheel over the mic resizes it (and a drag moves it), the templates menu adds and deletes
+  // templates, and the tray switches the mode while this page is open: show that when the page
+  // is back in front. Only what is saved as soon as it is chosen: the rest of the page may hold
+  // edits not saved yet. The templates stay as shown while one is being edited.
   doc.defaultView?.addEventListener("focus", () => {
     if (config === null) return;
     void (async () => {
-      try {
-        const res = await fetchJson(url);
-        const got = res.ok ? await res.json() : null;
-        if (!isNativeConfig(got) || config === null) return;
-        config = { ...config, icon: got.icon };
-        fillScale(config);
-      } catch {
-        // Not reachable now; the next save says so.
-      }
+      const got = await current();
+      if (got === null || config === null) return;
+      const keepTemplates = editing !== null;
+      config = {
+        ...config,
+        icon: got.icon,
+        inputMode: got.inputMode,
+        templateSendImmediate: got.templateSendImmediate,
+        templates: keepTemplates ? config.templates : got.templates,
+      };
+      fillScale(config);
+      const mode: InputMode = config.inputMode ?? "normal";
+      for (const radio of modeRadios()) radio.checked = radio.value === mode;
+      const sendNow = el("tpl-send", HTMLInputElement);
+      if (sendNow !== null) sendNow.checked = config.templateSendImmediate ?? false;
+      if (!keepTemplates) renderTemplates(config.templates ?? []);
     })();
   });
 
@@ -522,7 +565,7 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     e.preventDefault();
     if (config === null) return;
     // Starting at sign-in after the config; when the config was not saved, it is put back too.
-    void save(readNative(config), t("optionsSaved")).then((saved) => (saved ? saveAutostart() : fillAutostart()));
+    void save(readNative, t("optionsSaved")).then((saved) => (saved ? saveAutostart() : fillAutostart()));
   });
 
   const autostartLoaded = (async () => {

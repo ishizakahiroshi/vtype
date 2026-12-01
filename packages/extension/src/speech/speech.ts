@@ -7,7 +7,7 @@
 // extension's Native Messaging bridge (shared/native-messages.ts), so the Rust side keeps its
 // vocabulary.
 //
-//   page URL   http://127.0.0.1:<port>/t/<token>/speech[?consent=1][&setup=1|&stay=1]
+//   page URL   http://127.0.0.1:<port>/t/<token>/speech[?consent=1][&setup=1|&stay=1|&taskbar=0]
 //   WebSocket  ws://127.0.0.1:<port>/t/<token>/ws      (the page's own directory + "ws")
 //   dictionary /t/<token>/dict/                        (relative, so reading.ts works as is)
 //
@@ -27,7 +27,9 @@
 //
 // The off-screen window still has a taskbar button (with vtype's icon). Nothing on the page can be
 // seen, so a click on that button asks the desktop app to open its settings instead. Only a focus
-// that follows a blur counts: Chrome may hand the window the focus when it starts it.
+// that follows a blur counts: Chrome may hand the window the focus when it starts it. On Windows
+// the desktop app takes the button away (`taskbar=0`); the window can still get the focus there,
+// when the window in front closes, and that is not the user asking for anything.
 //
 // A lost WebSocket is retried from 1 s, doubling up to 30 s. A recording that loses the desktop
 // app is stopped: nobody is left to type what it hears.
@@ -134,6 +136,8 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
   let consented = params.get("consent") === "1";
   const setup = params.get("setup") === "1";
   const stay = params.get("stay") === "1";
+  /** The desktop app took the window's taskbar button away (Windows): there is nothing to click. */
+  const noTaskbarButton = params.get("taskbar") === "0";
   const closeWindow = options.closeWindow ?? (() => globalThis.close?.());
   /** The microphone's state was read once; until then the page state is not reported. */
   let micKnown = false;
@@ -396,7 +400,7 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
   setText("ready-lead", stay ? t("speech_ready_stay") : t("speech_ready"));
   doc?.getElementById("consent-button")?.addEventListener("click", () => void consent());
   doc?.getElementById("microphone-button")?.addEventListener("click", () => void requestMicrophone());
-  if (!setup && !stay) {
+  if (!setup && !stay && !noTaskbarButton) {
     const win = options.win === undefined ? (globalThis.window ?? null) : options.win;
     let blurred = false;
     win?.addEventListener("blur", () => {

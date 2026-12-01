@@ -398,4 +398,13 @@ describe("the window", () => {
       expect(s.ofType("open-settings")).toEqual([]);
     }
   });
+
+  it("an off-screen window without a taskbar button does not open the settings when it gets the focus", async () => {
+    // Windows takes the button away, and hands this window the focus when the one in front closes.
+    const win = pageWithWindow(`${PAGE}?consent=1&taskbar=0`);
+    const s = await connected();
+    win.dispatchEvent(new Event("blur"));
+    win.dispatchEvent(new Event("focus"));
+    expect(s.ofType("open-settings")).toEqual([]);
+  });
 });

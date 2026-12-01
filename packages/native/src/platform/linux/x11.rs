@@ -178,7 +178,10 @@ pub fn paste_text(text: &str) -> Result<(), PlatformError> {
         Some(old) => {
             let _ = clipboard.set_text(old);
         }
-        None => tracing::info!("the clipboard held no text before; it keeps the pasted text"),
+        // As on Windows: the typed voice text does not linger on the clipboard.
+        None => {
+            let _ = clipboard.clear();
+        }
     }
     Ok(())
 }
