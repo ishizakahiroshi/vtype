@@ -5,7 +5,7 @@ docsweep_policy: never_archive
 tags: [audit, app, security, quality, vtype]
 owner: ishizakahiroshi
 related:
-  - docs/local/plan_audit-vtype-2026-09-24.md
+  - docs/local/archive/plan_audit-vtype-2026-09-24.md
   - docs/local/bugfix_audit-vtype-findings-2026-09-24_2026-09-24.md
 last_reviewed: 2026-09-24
 ---
