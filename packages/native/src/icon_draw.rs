@@ -382,6 +382,64 @@ pub fn to_premultiplied_bgra(pm: &Pixmap) -> Vec<u8> {
     out
 }
 
+/// Minimum pixel alpha included in an X11 shape mask when no compositor is running.
+/// Low enough to keep the faint idle mic (`IDLE_OPACITY = 0.4`, alpha ≈ 102) while cutting away
+/// fully transparent corners (`alpha = 0`) and faint anti-alias fringes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const SHAPE_MIN_ALPHA: u8 = 32;
+
+/// Horizontal spans `(x, y, width, height)` in logical points covering pixels whose alpha is at
+/// least `min_alpha`. Used on X11 when no compositor runs (`shape_combine_region`), so transparent
+/// corners of the floating mic and speech bubble are cut out instead of rendering as black.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn opaque_spans(pm: &Pixmap, scale: u32, min_alpha: u8) -> Vec<(i32, i32, i32, i32)> {
+    let scale = scale.max(1);
+    let pw = pm.width();
+    let ph = pm.height();
+    let lw = pw.div_ceil(scale);
+    let lh = ph.div_ceil(scale);
+    let data = pm.data();
+    let is_opaque = |lx: u32, ly: u32| -> bool {
+        let y0 = ly * scale;
+        let y1 = (y0 + scale).min(ph);
+        let x0 = lx * scale;
+        let x1 = (x0 + scale).min(pw);
+        for py in y0..y1 {
+            let row = (py * pw) as usize;
+            for px in x0..x1 {
+                if data[(row + px as usize) * 4 + 3] >= min_alpha {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    let mut out: Vec<(i32, i32, i32, i32)> = Vec::new();
+    for ly in 0..lh {
+        let mut x = 0u32;
+        while x < lw {
+            while x < lw && !is_opaque(x, ly) {
+                x += 1;
+            }
+            let start = x;
+            while x < lw && is_opaque(x, ly) {
+                x += 1;
+            }
+            if x > start {
+                let (rx, ry, rw) = (start as i32, ly as i32, (x - start) as i32);
+                if let Some(last) = out.last_mut() {
+                    if last.0 == rx && last.2 == rw && last.1 + last.3 == ry {
+                        last.3 += 1;
+                        continue;
+                    }
+                }
+                out.push((rx, ry, rw, 1));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -589,5 +647,28 @@ mod tests {
         assert_eq!(bgra.len(), rgba.len());
         assert_eq!((bgra[0], bgra[2]), (rgba[2], rgba[0]));
         assert_eq!(to_straight_rgba(&pm).len(), rgba.len());
+    }
+
+    fn contains_point(spans: &[(i32, i32, i32, i32)], x: i32, y: i32) -> bool {
+        spans.iter().any(|&(sx, sy, sw, sh)| x >= sx && x < sx + sw && y >= sy && y < sy + sh)
+    }
+
+    #[test]
+    fn shape_spans_keep_the_idle_mic_and_cut_the_transparent_corners() {
+        let idle = draw_floating(80, IconState::Idle, None, InputMode::Normal, &[]);
+        let spans = opaque_spans(&idle, 1, SHAPE_MIN_ALPHA);
+        assert!(!spans.is_empty());
+        assert!(contains_point(&spans, 40, 40), "center of the idle mic must stay visible");
+        assert!(!contains_point(&spans, 0, 0), "top-left corner must be cut out");
+        assert!(!contains_point(&spans, 79, 79), "bottom-right corner must be cut out");
+    }
+
+    #[test]
+    fn shape_spans_scale_hidpi_pixmaps_to_logical_points() {
+        let panel = draw_rounded_panel(200, 100, 20.0, (255, 255, 255, 250));
+        let spans = opaque_spans(&panel, 2, SHAPE_MIN_ALPHA);
+        assert!(contains_point(&spans, 50, 25));
+        assert!(!contains_point(&spans, 0, 0), "rounded corner must be cut out");
+        assert!(spans.iter().all(|&(x, y, w, h)| x + w <= 100 && y + h <= 50));
     }
 }

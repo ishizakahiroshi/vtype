@@ -20,7 +20,9 @@ use tiny_skia::Pixmap;
 use tray_icon::menu::{ContextMenu, Menu};
 
 use crate::i18n::t;
-use crate::icon_draw::{draw_floating, draw_kept, draw_rounded_panel, to_premultiplied_bgra};
+use crate::icon_draw::{
+    draw_floating, draw_kept, draw_rounded_panel, opaque_spans, to_premultiplied_bgra, SHAPE_MIN_ALPHA,
+};
 use crate::kept_bubble::{self, Layout, CAPTION_WIDTH, TEXT_LINES};
 use crate::menu::TemplateList;
 use crate::overlay_logic::{
@@ -51,6 +53,37 @@ fn new_popup(width: i32, height: i32) -> gtk::Window {
     window.set_default_size(width, height);
     window.resize(width, height);
     window
+}
+
+/// Keeps an X11 shape mask synced with the drawn pixmap when no compositor is running, so
+/// transparent corners are cut out instead of showing as black. Caches the last applied spans
+/// so `connect_draw` does not re-apply the same shape (which would re-trigger draw events).
+#[derive(Default)]
+struct ShapeMask {
+    applied: RefCell<Option<Vec<(i32, i32, i32, i32)>>>,
+}
+
+impl ShapeMask {
+    fn sync(&self, window: &gtk::Window, pm: &Pixmap, scale: u32) {
+        let composited = WidgetExt::screen(window).is_some_and(|s| s.is_composited());
+        if composited {
+            if self.applied.borrow_mut().take().is_some() {
+                window.shape_combine_region(None);
+            }
+            return;
+        }
+        let spans = opaque_spans(pm, scale, SHAPE_MIN_ALPHA);
+        let mut applied = self.applied.borrow_mut();
+        if applied.as_ref() == Some(&spans) {
+            return;
+        }
+        let region = cairo::Region::create();
+        for &(x, y, w, h) in &spans {
+            let _ = region.union_rectangle(&cairo::RectangleInt::new(x, y, w, h));
+        }
+        window.shape_combine_region(Some(&region));
+        *applied = Some(spans);
+    }
 }
 
 /// Clears the window to transparent and paints the pixmap (drawn at `scale` pixels per point).
@@ -115,6 +148,7 @@ struct IconShared {
     /// Still where it goes by default (never dragged): a new size keeps it in the corner.
     at_default: Cell<bool>,
     wheel: Cell<WheelSteps>,
+    shape: ShapeMask,
 }
 
 thread_local! {
@@ -140,10 +174,13 @@ fn with_icon(f: impl FnOnce(&IconShared)) {
 
 impl IconShared {
     fn draw(&self, cr: &cairo::Context) {
-        let scale = self.window.scale_factor().max(1) as f64;
+        let scale_u32 = self.window.scale_factor().max(1) as u32;
+        let scale = f64::from(scale_u32);
         let px = (f64::from(self.size.get()) * scale).round() as u32;
         let rings = self.ripple.borrow().rings();
-        paint(cr, &draw_floating(px, self.look.get(), self.pointer.get(), self.mode.get(), &rings), scale);
+        let pm = draw_floating(px, self.look.get(), self.pointer.get(), self.mode.get(), &rings);
+        paint(cr, &pm, scale);
+        self.shape.sync(&self.window, &pm, scale_u32);
     }
 
     fn place(&self) {
@@ -399,6 +436,7 @@ impl Overlay {
             percent: Cell::new(SCALE_DEFAULT),
             at_default: Cell::new(true),
             wheel: Cell::new(WheelSteps::default()),
+            shape: ShapeMask::default(),
         });
         ICON.with(|slot| *slot.borrow_mut() = Some(icon.clone()));
 
@@ -425,9 +463,11 @@ impl Overlay {
         let kept = Rc::new(Cell::new(None));
         {
             let (size, kept) = (size.clone(), kept.clone());
+            let shape = ShapeMask::default();
             // The panel first; the labels draw themselves after (Proceed).
             bubble_window.connect_draw(move |w, cr| {
-                let scale = w.scale_factor().max(1) as f64;
+                let scale_u32 = w.scale_factor().max(1) as u32;
+                let scale = f64::from(scale_u32);
                 let panel = match kept.get() {
                     Some(layout) => draw_kept(&layout, scale as f32),
                     None => {
@@ -441,6 +481,7 @@ impl Overlay {
                     }
                 };
                 paint(cr, &panel, scale);
+                shape.sync(w, &panel, scale_u32);
                 glib::Propagation::Proceed
             });
         }
