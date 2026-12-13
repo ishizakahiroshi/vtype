@@ -183,7 +183,8 @@ jobs:
   linux:
     name: linux
     needs: version
-    runs-on: ubuntu-latest
+    # Pin to Ubuntu 24.04 LTS so the .deb and tar.gz stay compatible with glibc 2.39+ (24.04 LTS and newer).
+    runs-on: ubuntu-24.04
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
