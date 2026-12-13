@@ -398,8 +398,8 @@ pub fn active_window() -> Option<Window> {
     let (conn, screen) = x11rb::connect(None).ok()?;
     let root = conn.setup().roots[screen].root;
     let active = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW").ok()?.reply().ok()?.atom;
-    let prop = conn.get_property(false, root, active, AtomEnum::WINDOW, 0, 1).ok()?.reply().ok()?;
-    prop.value32()?.next().filter(|&w| w != 0)
+    let win = conn.get_property(false, root, active, AtomEnum::WINDOW, 0, 1).ok()?.reply().ok()?.value32()?.next();
+    win.filter(|&w| w != 0)
 }
 
 const OFF_SCREEN_WAIT: Duration = Duration::from_secs(20);
@@ -451,14 +451,14 @@ pub fn hide_speech_chrome_window(restore_focus: Option<Window>) {
             }
         }
         if !found.is_empty() {
-            for win in found {
+            for &win in &found {
                 let skip =
                     ClientMessageEvent::new(32, win, wm_state, [NET_WM_STATE_ADD, skip_taskbar, skip_pager, 1, 0]);
                 let _ = conn.send_event(false, root, mask, skip);
                 let iconify = ClientMessageEvent::new(32, win, change_state, [ICONIC_STATE, 0, 0, 0, 0]);
                 let _ = conn.send_event(false, root, mask, iconify);
             }
-            if let Some(prev) = restore_focus {
+            if let Some(prev) = restore_focus.filter(|w| !found.contains(w)) {
                 let refocus = ClientMessageEvent::new(32, prev, active, [1, CURRENT_TIME, 0, 0, 0]);
                 let _ = conn.send_event(false, root, mask, refocus);
             }
