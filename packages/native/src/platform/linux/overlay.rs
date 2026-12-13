@@ -55,12 +55,14 @@ fn new_popup(width: i32, height: i32) -> gtk::Window {
     window
 }
 
+type Spans = Vec<(i32, i32, i32, i32)>;
+
 /// Keeps an X11 shape mask synced with the drawn pixmap when no compositor is running, so
 /// transparent corners are cut out instead of showing as black. Caches the last applied spans
 /// so `connect_draw` does not re-apply the same shape (which would re-trigger draw events).
 #[derive(Default)]
 struct ShapeMask {
-    applied: RefCell<Option<Vec<(i32, i32, i32, i32)>>>,
+    applied: RefCell<Option<Spans>>,
 }
 
 impl ShapeMask {
