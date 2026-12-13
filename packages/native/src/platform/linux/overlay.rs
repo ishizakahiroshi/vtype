@@ -14,6 +14,7 @@ use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
 
+use gtk::glib::translate::ToGlibPtr;
 use gtk::prelude::*;
 use gtk::{cairo, gdk, glib};
 use tiny_skia::Pixmap;
@@ -57,33 +58,45 @@ fn new_popup(width: i32, height: i32) -> gtk::Window {
 
 type Spans = Vec<(i32, i32, i32, i32)>;
 
-/// Keeps an X11 shape mask synced with the drawn pixmap when no compositor is running, so
-/// transparent corners are cut out instead of showing as black. Caches the last applied spans
-/// so `connect_draw` does not re-apply the same shape (which would re-trigger draw events).
+extern "C" {
+    fn gdk_x11_window_get_xid(window: *mut std::ffi::c_void) -> std::os::raw::c_ulong;
+}
+
+fn x11_window_id(window: &gtk::Window) -> Option<u32> {
+    let gdk_window = window.window()?;
+    let ptr: *mut gdk::ffi::GdkWindow = gdk_window.to_glib_none().0;
+    let xid = unsafe { gdk_x11_window_get_xid(ptr.cast()) };
+    u32::try_from(xid).ok().filter(|&id| id != 0)
+}
+
+/// Keeps an X11 SHAPE bounding mask synced with the drawn pixmap when no compositor is running,
+/// so transparent corners are cut out instead of showing as black. Uses X11 SHAPE directly
+/// (GTK3's `shape_combine_region` is ignored on X11) and caches the last spans to avoid
+/// redundant requests on every redraw.
 #[derive(Default)]
 struct ShapeMask {
     applied: RefCell<Option<Spans>>,
 }
 
 impl ShapeMask {
-    fn sync(&self, window: &gtk::Window, pm: &Pixmap, scale: u32) {
+    fn sync(&self, window: &gtk::Window, pm: &Pixmap) {
+        let Some(xid) = x11_window_id(window) else {
+            return;
+        };
         let composited = WidgetExt::screen(window).is_some_and(|s| s.is_composited());
         if composited {
             if self.applied.borrow_mut().take().is_some() {
-                window.shape_combine_region(None);
+                super::x11::clear_window_shape(xid);
             }
             return;
         }
-        let spans = opaque_spans(pm, scale, SHAPE_MIN_ALPHA);
+        // X11 SHAPE coordinates are in physical pixels (same as `pm`).
+        let spans = opaque_spans(pm, 1, SHAPE_MIN_ALPHA);
         let mut applied = self.applied.borrow_mut();
         if applied.as_ref() == Some(&spans) {
             return;
         }
-        let region = cairo::Region::create();
-        for &(x, y, w, h) in &spans {
-            let _ = region.union_rectangle(&cairo::RectangleInt::new(x, y, w, h));
-        }
-        window.shape_combine_region(Some(&region));
+        super::x11::set_window_shape(xid, &spans);
         *applied = Some(spans);
     }
 }
@@ -182,7 +195,7 @@ impl IconShared {
         let rings = self.ripple.borrow().rings();
         let pm = draw_floating(px, self.look.get(), self.pointer.get(), self.mode.get(), &rings);
         paint(cr, &pm, scale);
-        self.shape.sync(&self.window, &pm, scale_u32);
+        self.shape.sync(&self.window, &pm);
     }
 
     fn place(&self) {
@@ -483,7 +496,7 @@ impl Overlay {
                     }
                 };
                 paint(cr, &panel, scale);
-                shape.sync(w, &panel, scale_u32);
+                shape.sync(w, &panel);
                 glib::Propagation::Proceed
             });
         }

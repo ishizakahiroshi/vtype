@@ -9,8 +9,9 @@ use std::thread;
 use std::time::Duration;
 
 use x11rb::connection::Connection;
+use x11rb::protocol::shape::{self, SK, SO};
 use x11rb::protocol::xproto::{
-    AtomEnum, ConnectionExt as _, Keycode, Keysym, Window, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+    AtomEnum, ClipOrdering, ConnectionExt as _, Keycode, Keysym, Rectangle, Window, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
@@ -327,4 +328,51 @@ pub fn active_window_is_fullscreen() -> bool {
             None => false,
         }
     })
+}
+
+thread_local! {
+    static SHAPE_CONN: RefCell<Option<RustConnection>> = const { RefCell::new(None) };
+}
+
+fn with_shape_conn<F: FnOnce(&RustConnection) -> Result<(), x11rb::errors::ConnectionError>>(f: F) {
+    SHAPE_CONN.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = x11rb::connect(None).ok().map(|(conn, _)| conn);
+        }
+        if let Some(conn) = slot.as_ref() {
+            if f(conn).is_err() {
+                *slot = None;
+            }
+        }
+    });
+}
+
+/// Applies an X11 SHAPE bounding mask directly to `xid` (in physical pixels) when no compositor
+/// is running. GTK3's `shape_combine_region` does not set X11 SHAPE on modern GTK, leaving
+/// transparent corners black without a compositor.
+pub fn set_window_shape(xid: Window, spans: &[(i32, i32, i32, i32)]) {
+    let rects: Vec<Rectangle> = spans
+        .iter()
+        .filter_map(|&(x, y, w, h)| {
+            Some(Rectangle {
+                x: i16::try_from(x).ok()?,
+                y: i16::try_from(y).ok()?,
+                width: u16::try_from(w).ok()?,
+                height: u16::try_from(h).ok()?,
+            })
+        })
+        .collect();
+    with_shape_conn(|conn| {
+        shape::rectangles(conn, SO::SET, SK::BOUNDING, ClipOrdering::UNSORTED, xid, 0, 0, &rects)?;
+        conn.flush()
+    });
+}
+
+/// Removes an X11 SHAPE bounding mask from `xid` when a compositor is active.
+pub fn clear_window_shape(xid: Window) {
+    with_shape_conn(|conn| {
+        shape::mask(conn, SO::SET, SK::BOUNDING, xid, 0, 0, x11rb::NONE)?;
+        conn.flush()
+    });
 }
