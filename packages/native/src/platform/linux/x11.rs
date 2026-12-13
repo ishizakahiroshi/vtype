@@ -134,27 +134,27 @@ impl Keyboard {
         }
     }
 
-    /// Whether the active window's `WM_CLASS` is a terminal emulator (expects Ctrl+Shift+V).
     fn active_window_is_terminal(&self) -> bool {
         let Ok(Ok(active)) = self.conn.intern_atom(false, b"_NET_ACTIVE_WINDOW").map(|c| c.reply()) else {
             return false;
         };
-        let Ok(Ok(prop)) =
-            self.conn.get_property(false, self.root, active.atom, AtomEnum::WINDOW, 0, 1).map(|c| c.reply())
-        else {
-            return false;
-        };
-        let Some(win) = prop.value32().and_then(|mut it| it.next()).filter(|&w| w != 0) else {
-            return false;
-        };
-        let Ok(Ok(class)) =
-            self.conn.get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256).map(|c| c.reply())
-        else {
-            return false;
-        };
-        let text = String::from_utf8_lossy(&class.value);
-        is_terminal_wm_class(&text)
+        window_is_terminal(&self.conn, self.root, active.atom)
     }
+}
+
+fn window_is_terminal(conn: &RustConnection, root: Window, active_atom: u32) -> bool {
+    let Ok(Ok(prop)) = conn.get_property(false, root, active_atom, AtomEnum::WINDOW, 0, 1).map(|c| c.reply()) else {
+        return false;
+    };
+    let Some(win) = prop.value32().and_then(|mut it| it.next()).filter(|&w| w != 0) else {
+        return false;
+    };
+    let Ok(Ok(class)) = conn.get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256).map(|c| c.reply())
+    else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&class.value);
+    is_terminal_wm_class(&text)
 }
 
 pub fn type_text(text: &str) -> Result<(), PlatformError> {
@@ -310,6 +310,21 @@ impl Watch {
         let fullscreen = states.value32()?.any(|a| a == self.fullscreen);
         Some(fullscreen)
     }
+
+    fn active_is_terminal(&self) -> bool {
+        window_is_terminal(&self.conn, self.root, self.active)
+    }
+}
+
+/// Whether the active X11 window's `WM_CLASS` matches a known terminal emulator.
+pub fn active_window_is_terminal() -> bool {
+    WATCH.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = open_watch();
+        }
+        slot.as_ref().is_some_and(Watch::active_is_terminal)
+    })
 }
 
 /// Whether the active window asked the window manager for full screen. No answer means no.

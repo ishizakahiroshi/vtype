@@ -261,6 +261,18 @@ pub fn is_terminal_wm_class(wm_class: &str) -> bool {
     })
 }
 
+/// On X11, many terminal emulators (such as QTerminal, Alacritty, Kitty, xterm) do not expose
+/// `Role::Terminal` over AT-SPI and instead report a container role like `page tab`, which would
+/// make AT-SPI say `Some(false)` and divert speech to the kept-words bubble. When the active X11
+/// window's `WM_CLASS` is a known terminal, treat it as a text field.
+pub fn resolve_x11_text_field(atspi_is_text_field: Option<bool>, active_is_terminal: bool) -> Option<bool> {
+    if active_is_terminal {
+        Some(true)
+    } else {
+        atspi_is_text_field
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,5 +389,14 @@ mod tests {
         assert!(!is_terminal_wm_class("google-chrome\0Google-chrome\0"));
         assert!(!is_terminal_wm_class("code\0Code\0"));
         assert!(!is_terminal_wm_class(""));
+    }
+
+    #[test]
+    fn active_x11_terminal_overrides_non_text_atspi_role() {
+        assert_eq!(resolve_x11_text_field(Some(false), true), Some(true));
+        assert_eq!(resolve_x11_text_field(None, true), Some(true));
+        assert_eq!(resolve_x11_text_field(Some(false), false), Some(false));
+        assert_eq!(resolve_x11_text_field(Some(true), false), Some(true));
+        assert_eq!(resolve_x11_text_field(None, false), None);
     }
 }
