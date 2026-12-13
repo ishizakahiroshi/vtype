@@ -216,11 +216,50 @@ pub fn keysym_batches(keysyms: &[u32], spare: usize) -> Vec<Vec<u32>> {
 
 pub const XK_RETURN: u32 = 0xff0d;
 pub const XK_TAB: u32 = 0xff09;
+pub const XK_SHIFT_L: u32 = 0xffe1;
 pub const XK_CONTROL_L: u32 = 0xffe3;
 pub const XK_V: u32 = 0x0076;
 pub const XK_A: u32 = 0x0061;
 pub const XK_C: u32 = 0x0063;
 pub const XK_BACKSPACE: u32 = 0xff08;
+
+/// Whether an X11 `WM_CLASS` property (`instance\0class\0`) belongs to a terminal emulator that
+/// expects Ctrl+Shift+V rather than Ctrl+V for pasting.
+pub fn is_terminal_wm_class(wm_class: &str) -> bool {
+    wm_class.split('\0').map(|s| s.trim().to_ascii_lowercase()).any(|token| {
+        matches!(
+            token.as_str(),
+            "qterminal"
+                | "gnome-terminal"
+                | "gnome-terminal-server"
+                | "org.gnome.terminal"
+                | "kgx"
+                | "org.gnome.console"
+                | "ptyxis"
+                | "org.gnome.ptyxis"
+                | "xfce4-terminal"
+                | "lxterminal"
+                | "mate-terminal"
+                | "konsole"
+                | "kitty"
+                | "alacritty"
+                | "wezterm"
+                | "org.wezfurlong.wezterm"
+                | "foot"
+                | "tilix"
+                | "terminator"
+                | "urxvt"
+                | "rxvt"
+                | "xterm"
+                | "uxterm"
+                | "sakura"
+                | "st"
+                | "st-256color"
+                | "ghostty"
+                | "com.mitchellh.ghostty"
+        )
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -327,5 +366,16 @@ mod tests {
         assert_eq!(keysym_batches(&[1, 2, 1, 3, 2, 4], 2), vec![vec![1, 2, 1], vec![3, 2], vec![4]]);
         assert_eq!(keysym_batches(&[5, 5, 5], 1), vec![vec![5, 5, 5]]);
         assert!(keysym_batches(&[], 4).is_empty());
+    }
+
+    #[test]
+    fn identifies_terminal_wm_classes() {
+        assert!(is_terminal_wm_class("qterminal\0qterminal\0"));
+        assert!(is_terminal_wm_class("gnome-terminal-server\0Gnome-terminal\0"));
+        assert!(is_terminal_wm_class("Alacritty\0Alacritty\0"));
+        assert!(is_terminal_wm_class("org.wezfurlong.wezterm\0org.wezfurlong.wezterm\0"));
+        assert!(!is_terminal_wm_class("google-chrome\0Google-chrome\0"));
+        assert!(!is_terminal_wm_class("code\0Code\0"));
+        assert!(!is_terminal_wm_class(""));
     }
 }

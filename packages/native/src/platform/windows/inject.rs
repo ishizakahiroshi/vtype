@@ -5,9 +5,10 @@ use std::thread;
 use std::time::Duration;
 
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_BACK,
-    VK_CONTROL, VK_RETURN, VK_TAB,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_INSERT, VK_RETURN, VK_SHIFT, VK_TAB,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use crate::config::{InjectMethod, SendKey};
 use crate::platform::{EditKeys, InjectOutcome, PlatformError};
@@ -139,20 +140,89 @@ impl PasteClipboard for arboard::Clipboard {
     }
 }
 
-/// Puts the text on the clipboard, presses Ctrl+V, and brings back what was there (text or image;
-/// cleared if it held neither, so typed voice text does not linger on the clipboard).
-pub fn paste_text(text: &str) -> Result<(), PlatformError> {
-    let mut clipboard = arboard::Clipboard::new().map_err(PlatformError::failed)?;
-    paste_with(&mut clipboard, text, || {
-        let v = 'V' as VIRTUAL_KEY;
-        let inputs = [
+/// Which shortcut pastes from the clipboard in the foreground app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PasteKeys {
+    CtrlV,
+    CtrlShiftV,
+    ShiftInsert,
+}
+
+/// Terminal emulators do not bind Ctrl+V to paste by default (Windows Terminal binds
+/// Ctrl+Shift+V and Shift+Insert; mintty binds Shift+Insert), so Ctrl+V is forwarded to the
+/// shell or TUI inside instead of pasting.
+fn paste_keys_for_app(app_id: Option<&str>) -> PasteKeys {
+    let Some(name) = app_id else {
+        return PasteKeys::CtrlV;
+    };
+    match name.to_ascii_lowercase().as_str() {
+        "windowsterminal.exe"
+        | "wezterm-gui.exe"
+        | "alacritty.exe"
+        | "kitty.exe"
+        | "rio.exe"
+        | "ghostty.exe"
+        | "hyper.exe"
+        | "tabby.exe"
+        | "fluentterminal.app.exe"
+        | "conemu.exe"
+        | "conemu64.exe"
+        | "conemuc.exe"
+        | "conemuc64.exe" => PasteKeys::CtrlShiftV,
+        "mintty.exe" => PasteKeys::ShiftInsert,
+        _ => PasteKeys::CtrlV,
+    }
+}
+
+fn foreground_app_id() -> Option<String> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return None;
+        }
+        super::system_process_name(pid)
+    }
+}
+
+fn paste_inputs(keys: PasteKeys) -> Vec<INPUT> {
+    let v = 'V' as VIRTUAL_KEY;
+    match keys {
+        PasteKeys::CtrlV => vec![
             key_input(VK_CONTROL, 0, 0),
             key_input(v, 0, 0),
             key_input(v, 0, KEYEVENTF_KEYUP),
             key_input(VK_CONTROL, 0, KEYEVENTF_KEYUP),
-        ];
-        send(&inputs) == inputs.len()
-    })
+        ],
+        PasteKeys::CtrlShiftV => vec![
+            key_input(VK_CONTROL, 0, 0),
+            key_input(VK_SHIFT, 0, 0),
+            key_input(v, 0, 0),
+            key_input(v, 0, KEYEVENTF_KEYUP),
+            key_input(VK_SHIFT, 0, KEYEVENTF_KEYUP),
+            key_input(VK_CONTROL, 0, KEYEVENTF_KEYUP),
+        ],
+        PasteKeys::ShiftInsert => vec![
+            key_input(VK_SHIFT, 0, 0),
+            key_input(VK_INSERT, 0, KEYEVENTF_EXTENDEDKEY),
+            key_input(VK_INSERT, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+            key_input(VK_SHIFT, 0, KEYEVENTF_KEYUP),
+        ],
+    }
+}
+
+/// Puts the text on the clipboard, presses the foreground app's paste shortcut (Ctrl+V, or
+/// Ctrl+Shift+V / Shift+Insert for terminals), and brings back what was there (text or image;
+/// cleared if it held neither, so typed voice text does not linger on the clipboard).
+pub fn paste_text(text: &str) -> Result<(), PlatformError> {
+    let mut clipboard = arboard::Clipboard::new().map_err(PlatformError::failed)?;
+    let keys = paste_keys_for_app(foreground_app_id().as_deref());
+    let inputs = paste_inputs(keys);
+    paste_with(&mut clipboard, text, || send(&inputs) == inputs.len())
 }
 
 fn paste_with(
@@ -350,5 +420,36 @@ mod tests {
                 assert!(matches!(typed, Ok(InjectOutcome::Typed)));
             }
         }
+    }
+
+    #[test]
+    fn terminals_use_their_paste_shortcut() {
+        assert_eq!(paste_keys_for_app(Some("windowsterminal.exe")), PasteKeys::CtrlShiftV);
+        assert_eq!(paste_keys_for_app(Some("WindowsTerminal.exe")), PasteKeys::CtrlShiftV);
+        assert_eq!(paste_keys_for_app(Some("wezterm-gui.exe")), PasteKeys::CtrlShiftV);
+        assert_eq!(paste_keys_for_app(Some("alacritty.exe")), PasteKeys::CtrlShiftV);
+        assert_eq!(paste_keys_for_app(Some("mintty.exe")), PasteKeys::ShiftInsert);
+        assert_eq!(paste_keys_for_app(Some("chrome.exe")), PasteKeys::CtrlV);
+        assert_eq!(paste_keys_for_app(Some("notepad.exe")), PasteKeys::CtrlV);
+        assert_eq!(paste_keys_for_app(None), PasteKeys::CtrlV);
+    }
+
+    #[test]
+    fn paste_inputs_press_and_release_in_order() {
+        let ctrl_v = paste_inputs(PasteKeys::CtrlV);
+        assert_eq!(ctrl_v.len(), 4);
+        let ctrl_shift_v = paste_inputs(PasteKeys::CtrlShiftV);
+        assert_eq!(ctrl_shift_v.len(), 6);
+        let vks: Vec<VIRTUAL_KEY> = ctrl_shift_v.iter().map(|i| unsafe { i.Anonymous.ki.wVk }).collect();
+        assert_eq!(vks, vec![VK_CONTROL, VK_SHIFT, 'V' as VIRTUAL_KEY, 'V' as VIRTUAL_KEY, VK_SHIFT, VK_CONTROL]);
+        let flags: Vec<u32> = ctrl_shift_v.iter().map(|i| unsafe { i.Anonymous.ki.dwFlags }).collect();
+        assert_eq!(flags, vec![0, 0, 0, KEYEVENTF_KEYUP, KEYEVENTF_KEYUP, KEYEVENTF_KEYUP]);
+
+        let shift_ins = paste_inputs(PasteKeys::ShiftInsert);
+        assert_eq!(shift_ins.len(), 4);
+        let ins_vks: Vec<VIRTUAL_KEY> = shift_ins.iter().map(|i| unsafe { i.Anonymous.ki.wVk }).collect();
+        assert_eq!(ins_vks, vec![VK_SHIFT, VK_INSERT, VK_INSERT, VK_SHIFT]);
+        let ins_flags: Vec<u32> = shift_ins.iter().map(|i| unsafe { i.Anonymous.ki.dwFlags }).collect();
+        assert_eq!(ins_flags, vec![0, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, KEYEVENTF_KEYUP]);
     }
 }

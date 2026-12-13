@@ -17,7 +17,10 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::CURRENT_TIME;
 
 use crate::config::{InjectMethod, SendKey};
-use crate::linux_setup::{keysym_batches, keysym_for, XK_A, XK_BACKSPACE, XK_C, XK_CONTROL_L, XK_RETURN, XK_TAB, XK_V};
+use crate::linux_setup::{
+    is_terminal_wm_class, keysym_batches, keysym_for, XK_A, XK_BACKSPACE, XK_C, XK_CONTROL_L, XK_RETURN, XK_SHIFT_L,
+    XK_TAB, XK_V,
+};
 use crate::platform::{EditKeys, InjectOutcome, PlatformError};
 
 /// How long an app gets to notice a changed keyboard mapping before the keys come.
@@ -129,6 +132,28 @@ impl Keyboard {
             None => self.type_keysyms(&[keysym], spare),
         }
     }
+
+    /// Whether the active window's `WM_CLASS` is a terminal emulator (expects Ctrl+Shift+V).
+    fn active_window_is_terminal(&self) -> bool {
+        let Ok(Ok(active)) = self.conn.intern_atom(false, b"_NET_ACTIVE_WINDOW").map(|c| c.reply()) else {
+            return false;
+        };
+        let Ok(Ok(prop)) =
+            self.conn.get_property(false, self.root, active.atom, AtomEnum::WINDOW, 0, 1).map(|c| c.reply())
+        else {
+            return false;
+        };
+        let Some(win) = prop.value32().and_then(|mut it| it.next()).filter(|&w| w != 0) else {
+            return false;
+        };
+        let Ok(Ok(class)) =
+            self.conn.get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256).map(|c| c.reply())
+        else {
+            return false;
+        };
+        let text = String::from_utf8_lossy(&class.value);
+        is_terminal_wm_class(&text)
+    }
 }
 
 pub fn type_text(text: &str) -> Result<(), PlatformError> {
@@ -166,11 +191,18 @@ pub fn paste_text(text: &str) -> Result<(), PlatformError> {
     let (Some(ctrl), Some(v)) = (kb.keycode_for(XK_CONTROL_L), kb.keycode_for(XK_V)) else {
         return Err(err("no Control or V key on this keyboard"));
     };
+    let shift = kb.active_window_is_terminal().then(|| kb.keycode_for(XK_SHIFT_L)).flatten();
     let mut clipboard = arboard::Clipboard::new().map_err(err)?;
     let previous = clipboard.get_text().ok();
     clipboard.set_text(text.to_string()).map_err(err)?;
     kb.key(ctrl, true)?;
+    if let Some(s) = shift {
+        kb.key(s, true)?;
+    }
     kb.tap(v)?;
+    if let Some(s) = shift {
+        kb.key(s, false)?;
+    }
     kb.key(ctrl, false)?;
     kb.sync()?;
     thread::sleep(PASTE_RESTORE_DELAY);

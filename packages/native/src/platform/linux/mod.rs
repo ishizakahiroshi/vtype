@@ -77,7 +77,8 @@ impl Platform for LinuxPlatform {
         match self.session {
             Session::X11 => x11::inject(text, method),
             Session::Wayland => {
-                let result = crate::wayland_inject::inject_wayland(text, &mut wayland::Routes);
+                let mut routes = wayland::Routes { terminal: self.focus.is_terminal() };
+                let result = crate::wayland_inject::inject_wayland(text, &mut routes);
                 self.note("wayland_inject", result.trail);
                 result.outcome
             }
