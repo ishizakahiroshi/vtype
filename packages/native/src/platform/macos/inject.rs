@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventTapLocation, CGKeyCode};
 
+use super::system;
 use crate::config::{InjectMethod, SendKey};
 use crate::platform::{EditKeys, InjectOutcome, PlatformError};
 use crate::text_chunks::{key_steps, KeyStep, MAC_MAX_UNITS};
@@ -67,14 +68,28 @@ fn press(key: CGKeyCode, text: Option<&[u16]>, flags: CGEventFlags) -> bool {
     true
 }
 
-/// True when every event could be made (macOS does not report whether an app took them).
-pub fn type_text(text: &str) -> bool {
+/// Types the text one event at a time, checking before each event that insertion should still
+/// continue. macOS does not report whether an app took the events.
+pub fn type_text(text: &str, should_continue: &dyn Fn() -> bool) -> Result<(), PlatformError> {
     let none = CGEventFlags(0);
-    key_steps(text, MAC_MAX_UNITS).iter().all(|step| match step {
-        KeyStep::Text(units) => press(0, Some(units), none),
-        KeyStep::Enter => press(KEY_RETURN, None, none),
-        KeyStep::Tab => press(KEY_TAB, None, none),
-    })
+    for step in key_steps(text, MAC_MAX_UNITS) {
+        if !should_continue() {
+            return Err(PlatformError::FocusChanged);
+        }
+        let ok = match &step {
+            KeyStep::Text(units) => press(0, Some(units), none),
+            KeyStep::Enter => press(KEY_RETURN, None, none),
+            KeyStep::Tab => press(KEY_TAB, None, none),
+        };
+        if !ok {
+            return Err(PlatformError::Failed("typing failed".into()));
+        }
+    }
+    if should_continue() {
+        Ok(())
+    } else {
+        Err(PlatformError::FocusChanged)
+    }
 }
 
 enum PreviousClipboard {
@@ -83,9 +98,28 @@ enum PreviousClipboard {
     Empty,
 }
 
+fn restore_clipboard(clipboard: &mut arboard::Clipboard, previous: PreviousClipboard) {
+    match previous {
+        PreviousClipboard::Text(old) => {
+            let _ = system::copy_text_private(&old);
+        }
+        PreviousClipboard::Image(img) => {
+            if clipboard.set_image(img).is_ok() {
+                system::mark_clipboard_private();
+            }
+        }
+        PreviousClipboard::Empty => {
+            let _ = clipboard.clear();
+        }
+    }
+}
+
 /// Puts the text on the clipboard, presses Cmd+V, and brings back what was there (text or image;
 /// cleared if it held neither, so typed voice text does not linger on the clipboard).
-pub fn paste_text(text: &str) -> Result<(), PlatformError> {
+pub fn paste_text(text: &str, should_continue: &dyn Fn() -> bool) -> Result<(), PlatformError> {
+    if !should_continue() {
+        return Err(PlatformError::FocusChanged);
+    }
     let mut clipboard = arboard::Clipboard::new().map_err(PlatformError::failed)?;
     let previous = match clipboard.get_text() {
         Ok(t) => PreviousClipboard::Text(t),
@@ -98,20 +132,14 @@ pub fn paste_text(text: &str) -> Result<(), PlatformError> {
             Err(_) => PreviousClipboard::Empty,
         },
     };
-    clipboard.set_text(text.to_string()).map_err(PlatformError::failed)?;
+    system::copy_text_private(text)?;
+    if !should_continue() {
+        restore_clipboard(&mut clipboard, previous);
+        return Err(PlatformError::FocusChanged);
+    }
     let pressed = press(KEY_V, None, CGEventFlags::MaskCommand);
     thread::sleep(PASTE_RESTORE_DELAY);
-    match previous {
-        PreviousClipboard::Text(old) => {
-            let _ = clipboard.set_text(old);
-        }
-        PreviousClipboard::Image(img) => {
-            let _ = clipboard.set_image(img);
-        }
-        PreviousClipboard::Empty => {
-            let _ = clipboard.clear();
-        }
-    }
+    restore_clipboard(&mut clipboard, previous);
     if pressed {
         Ok(())
     } else {
@@ -120,15 +148,24 @@ pub fn paste_text(text: &str) -> Result<(), PlatformError> {
 }
 
 pub fn inject(text: &str, method: InjectMethod) -> Result<InjectOutcome, PlatformError> {
+    inject_guarded(text, method, &|| true)
+}
+
+pub fn inject_guarded(
+    text: &str,
+    method: InjectMethod,
+    should_continue: &dyn Fn() -> bool,
+) -> Result<InjectOutcome, PlatformError> {
     if method == InjectMethod::Paste {
-        return paste_text(text).map(|()| InjectOutcome::Pasted);
+        return paste_text(text, should_continue).map(|()| InjectOutcome::Pasted);
     }
-    if type_text(text) {
-        return Ok(InjectOutcome::Typed);
+    match type_text(text, should_continue) {
+        Ok(()) => return Ok(InjectOutcome::Typed),
+        Err(PlatformError::FocusChanged) => return Err(PlatformError::FocusChanged),
+        Err(e) if method != InjectMethod::Auto => return Err(e),
+        Err(e) => {
+            tracing::info!(error = %e, "typing failed; pasting instead");
+        }
     }
-    if method == InjectMethod::Auto {
-        tracing::info!("typing failed; pasting instead");
-        return paste_text(text).map(|()| InjectOutcome::Pasted);
-    }
-    Err(PlatformError::Failed("typing failed".into()))
+    paste_text(text, should_continue).map(|()| InjectOutcome::Pasted)
 }

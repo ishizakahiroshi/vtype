@@ -61,6 +61,9 @@ function makePage(href = `${PAGE}?consent=1`, mic = "granted", doc: Document | n
   return createSpeechPage({
     href,
     doc,
+    // Tests still use the old URL spelling to say which flow they mean; production
+    // receives this state only in the server's in-memory bootstrap.
+    consented: new URL(href).searchParams.get("consent") === "1",
     language: "ja",
     connect: (url) => new FakeSocket(url),
     queryMicrophone: async () => mic,
@@ -383,6 +386,7 @@ describe("the window", () => {
     let answer: (state: string) => void = () => undefined;
     page = createSpeechPage({
       href: `${PAGE}?consent=1`,
+      consented: true,
       doc: null,
       connect: (url) => new FakeSocket(url),
       queryMicrophone: () => new Promise((resolve) => (answer = resolve)),
@@ -401,6 +405,7 @@ describe("the window", () => {
     const win = new EventTarget();
     page = createSpeechPage({
       href,
+      consented: new URL(href).searchParams.get("consent") === "1",
       doc: null,
       win,
       connect: (url) => new FakeSocket(url),

@@ -44,6 +44,22 @@ struct Keyboard {
     map: Vec<Keysym>,
 }
 
+/// Keycodes whose keysyms were lent to the text being typed. They are given back even when a
+/// server roundtrip or key press fails part-way, so the user's keyboard is not left remapped.
+struct LentKeys<'a> {
+    keyboard: &'a Keyboard,
+    codes: Vec<Keycode>,
+}
+
+impl Drop for LentKeys<'_> {
+    fn drop(&mut self) {
+        for code in &self.codes {
+            let _ = self.keyboard.set_mapping(*code, 0);
+        }
+        let _ = self.keyboard.sync();
+    }
+}
+
 impl Keyboard {
     fn open() -> Result<Keyboard, PlatformError> {
         let (conn, screen) = x11rb::connect(None).map_err(err)?;
@@ -97,19 +113,33 @@ impl Keyboard {
         Ok(())
     }
 
-    /// Types `keysyms` on lent keys, a group at a time, and gives the keys back.
-    fn type_keysyms(&self, keysyms: &[Keysym], spare: &[Keycode]) -> Result<(), PlatformError> {
+    /// Types `keysyms` on lent keys, a group at a time, and gives the keys back even when it
+    /// stops early. `should_continue` is asked before every remapped group and before the keys.
+    fn type_keysyms(
+        &self,
+        keysyms: &[Keysym],
+        spare: &[Keycode],
+        should_continue: &dyn Fn() -> bool,
+    ) -> Result<(), PlatformError> {
         for batch in keysym_batches(keysyms, spare.len()) {
+            if !should_continue() {
+                return Err(PlatformError::FocusChanged);
+            }
             let mut lent: Vec<(Keysym, Keycode)> = Vec::new();
+            let mut guard = LentKeys { keyboard: self, codes: Vec::new() };
             for &k in &batch {
                 if !lent.iter().any(|(s, _)| *s == k) {
                     let code = spare[lent.len()];
                     self.set_mapping(code, k)?;
                     lent.push((k, code));
+                    guard.codes.push(code);
                 }
             }
             self.sync()?;
             thread::sleep(MAPPING_SETTLE);
+            if !should_continue() {
+                return Err(PlatformError::FocusChanged);
+            }
             for k in &batch {
                 if let Some((_, code)) = lent.iter().find(|(s, _)| s == k) {
                     self.tap(*code)?;
@@ -117,21 +147,27 @@ impl Keyboard {
             }
             self.sync()?;
             thread::sleep(MAPPING_SETTLE);
-            for (_, code) in &lent {
-                self.set_mapping(*code, 0)?;
-            }
+            drop(guard);
         }
         self.sync()
     }
 
     /// A named key (Return, Tab) on its own keycode, or lent one when the keyboard has none.
-    fn press_named(&self, keysym: Keysym, spare: &[Keycode]) -> Result<(), PlatformError> {
+    fn press_named(
+        &self,
+        keysym: Keysym,
+        spare: &[Keycode],
+        should_continue: &dyn Fn() -> bool,
+    ) -> Result<(), PlatformError> {
+        if !should_continue() {
+            return Err(PlatformError::FocusChanged);
+        }
         match self.keycode_for(keysym) {
             Some(code) => {
                 self.tap(code)?;
                 self.sync()
             }
-            None => self.type_keysyms(&[keysym], spare),
+            None => self.type_keysyms(&[keysym], spare, should_continue),
         }
     }
 
@@ -158,11 +194,14 @@ fn window_is_terminal(conn: &RustConnection, root: Window, active_atom: u32) -> 
     is_terminal_wm_class(&text)
 }
 
-pub fn type_text(text: &str) -> Result<(), PlatformError> {
+pub fn type_text(text: &str, should_continue: &dyn Fn() -> bool) -> Result<(), PlatformError> {
     let kb = Keyboard::open()?;
     let spare = kb.spare_keycodes();
     if spare.is_empty() {
         return Err(err("no free key to lend on this keyboard"));
+    }
+    if !should_continue() {
+        return Err(PlatformError::FocusChanged);
     }
     let mut run: Vec<Keysym> = Vec::new();
     let mut chars = text.chars().peekable();
@@ -179,24 +218,44 @@ pub fn type_text(text: &str) -> Result<(), PlatformError> {
         };
         match named {
             Some(keysym) => {
-                kb.type_keysyms(&std::mem::take(&mut run), &spare)?;
-                kb.press_named(keysym, &spare)?;
+                kb.type_keysyms(&std::mem::take(&mut run), &spare, should_continue)?;
+                kb.press_named(keysym, &spare, should_continue)?;
             }
             None => run.push(keysym_for(c)),
         }
     }
-    kb.type_keysyms(&run, &spare)
+    kb.type_keysyms(&run, &spare, should_continue)?;
+    if should_continue() {
+        Ok(())
+    } else {
+        Err(PlatformError::FocusChanged)
+    }
 }
 
-pub fn paste_text(text: &str) -> Result<(), PlatformError> {
+pub fn paste_text(text: &str, should_continue: &dyn Fn() -> bool) -> Result<(), PlatformError> {
+    if !should_continue() {
+        return Err(PlatformError::FocusChanged);
+    }
     let kb = Keyboard::open()?;
     let (Some(ctrl), Some(v)) = (kb.keycode_for(XK_CONTROL_L), kb.keycode_for(XK_V)) else {
         return Err(err("no Control or V key on this keyboard"));
     };
     let shift = kb.active_window_is_terminal().then(|| kb.keycode_for(XK_SHIFT_L)).flatten();
+    use arboard::SetExtLinux;
     let mut clipboard = arboard::Clipboard::new().map_err(err)?;
     let previous = clipboard.get_text().ok();
-    clipboard.set_text(text.to_string()).map_err(err)?;
+    clipboard.set().exclude_from_history().text(text.to_string()).map_err(err)?;
+    if !should_continue() {
+        match previous {
+            Some(old) => {
+                let _ = clipboard.set().exclude_from_history().text(old);
+            }
+            None => {
+                let _ = clipboard.clear();
+            }
+        }
+        return Err(PlatformError::FocusChanged);
+    }
     kb.key(ctrl, true)?;
     if let Some(s) = shift {
         kb.key(s, true)?;
@@ -210,7 +269,7 @@ pub fn paste_text(text: &str) -> Result<(), PlatformError> {
     thread::sleep(PASTE_RESTORE_DELAY);
     match previous {
         Some(old) => {
-            let _ = clipboard.set_text(old);
+            let _ = clipboard.set().exclude_from_history().text(old);
         }
         // As on Windows: the typed voice text does not linger on the clipboard.
         None => {
@@ -260,14 +319,23 @@ pub fn press_keys(keys: EditKeys) -> Result<(), PlatformError> {
 }
 
 pub fn inject(text: &str, method: InjectMethod) -> Result<InjectOutcome, PlatformError> {
+    inject_guarded(text, method, &|| true)
+}
+
+pub fn inject_guarded(
+    text: &str,
+    method: InjectMethod,
+    should_continue: &dyn Fn() -> bool,
+) -> Result<InjectOutcome, PlatformError> {
     if method == InjectMethod::Paste {
-        return paste_text(text).map(|()| InjectOutcome::Pasted);
+        return paste_text(text, should_continue).map(|()| InjectOutcome::Pasted);
     }
-    match type_text(text) {
+    match type_text(text, should_continue) {
         Ok(()) => Ok(InjectOutcome::Typed),
+        Err(PlatformError::FocusChanged) => Err(PlatformError::FocusChanged),
         Err(e) if method == InjectMethod::Auto => {
             tracing::info!(error = %e, "typing failed; pasting instead");
-            paste_text(text).map(|()| InjectOutcome::Pasted)
+            paste_text(text, should_continue).map(|()| InjectOutcome::Pasted)
         }
         Err(e) => Err(e),
     }

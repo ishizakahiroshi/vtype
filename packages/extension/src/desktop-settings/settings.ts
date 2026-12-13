@@ -47,6 +47,10 @@ export interface SettingsPageOptions {
   close?: () => void;
   /** When this window opened, to tell the newer of two. Default: now. */
   openedAt?: number;
+  /** In-memory API credential embedded by the desktop app's server. Default: its bootstrap global. */
+  sessionKey?: string;
+  /** Shared per-start key for messages between settings windows. Default: its bootstrap global. */
+  channelKey?: string;
 }
 
 /** The BroadcastChannel settings windows find each other on (the settings profile only). */
@@ -71,17 +75,27 @@ export interface SettingsDraft {
 }
 
 /** The form's fields for the desktop app's own settings (saved with its button). */
-const NATIVE_FIELDS = ["nc-hotkey", "nc-icon-visible", "nc-icon-fullscreen", "nc-inject", "nc-send-key", "nc-silence-stop", "nc-beside", "nc-beside-trigger", "nc-beside-chrome"];
+const NATIVE_FIELDS = ["nc-hotkey", "nc-icon-visible", "nc-icon-fullscreen", "nc-inject", "nc-terminal-newlines", "nc-send-key", "nc-silence-stop", "nc-beside", "nc-beside-trigger", "nc-beside-chrome"];
 
 type ChannelMessage =
-  | { type: "opened"; id: string; at: number }
-  | { type: "draft"; to: string; draft: SettingsDraft };
+  | { type: "opened"; id: string; at: number; key?: string }
+  | { type: "draft"; to: string; draft: SettingsDraft; key?: string };
 
-function isChannelMessage(data: unknown): data is ChannelMessage {
+function isChannelMessage(data: unknown, channelKey?: string): data is ChannelMessage {
   if (typeof data !== "object" || data === null) return false;
   const m = data as Record<string, unknown>;
+  if (channelKey !== undefined && m.key !== channelKey) return false;
   if (m.type === "opened") return typeof m.id === "string" && typeof m.at === "number";
   return m.type === "draft" && typeof m.to === "string" && typeof m.draft === "object" && m.draft !== null;
+}
+
+interface PageBootstrap {
+  sessionKey?: unknown;
+  settingsChannel?: unknown;
+}
+
+function bootstrap(): PageBootstrap {
+  return ((globalThis as { __VTYPE_BOOTSTRAP__?: PageBootstrap }).__VTYPE_BOOTSTRAP__ ?? {}) as PageBootstrap;
 }
 
 export interface SettingsPage {
@@ -155,7 +169,14 @@ export function clampIconScale(typed: string): number | null {
 export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPage {
   const doc = options.doc ?? document;
   const t = translator(options.language ?? globalThis.navigator?.language);
-  const fetchJson: Fetch = options.fetch ?? ((url, init) => globalThis.fetch(url, init));
+  const rawFetch: Fetch = options.fetch ?? ((url, init) => globalThis.fetch(url, init));
+  const boot = bootstrap();
+  const sessionKey = options.sessionKey ?? (typeof boot.sessionKey === "string" ? boot.sessionKey : undefined);
+  const channelKey = options.channelKey ?? (typeof boot.settingsChannel === "string" ? boot.settingsChannel : undefined);
+  const fetchJson: Fetch = (url, init) => rawFetch(url, {
+    ...init,
+    headers: { ...(init?.headers ?? {}), ...(sessionKey === undefined ? {} : { "X-Vtype-Session": sessionKey }) },
+  });
   const href = options.href ?? globalThis.location?.href ?? "http://127.0.0.1/settings";
   const url = apiUrl(href);
   const autostartUrl = apiUrl(href, "autostart");
@@ -203,6 +224,10 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
   setText("nc-inject-auto", t("optionsNativeInjectAuto"));
   setText("nc-inject-type", t("optionsNativeInjectType"));
   setText("nc-inject-paste", t("optionsNativeInjectPaste"));
+  setText("nc-terminal-newlines-label", t("settings_terminalNewlines"));
+  setText("nc-terminal-newlines-block", t("settings_terminalNewlinesBlock"));
+  setText("nc-terminal-newlines-allow", t("settings_terminalNewlinesAllow"));
+  setText("nc-terminal-newlines-hint", t("settings_terminalNewlinesHint"));
   setText("nc-send-key-label", t("optionsNativeSendKey"));
   setText("nc-send-enter", t("optionsNativeSendKeyEnter"));
   setText("nc-send-ctrl-enter", t("optionsNativeSendKeyCtrlEnter"));
@@ -360,6 +385,8 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     fillScale(c);
     const inject = el("nc-inject", HTMLSelectElement);
     if (inject !== null) inject.value = c.inject;
+    const terminalNewlines = el("nc-terminal-newlines", HTMLSelectElement);
+    if (terminalNewlines !== null) terminalNewlines.value = c.terminalNewlines ?? "block";
     const sendKey = el("nc-send-key", HTMLSelectElement);
     if (sendKey !== null) sendKey.value = c.sendKey ?? "enter";
     const silenceStop = el("nc-silence-stop", HTMLSelectElement);
@@ -379,6 +406,7 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
   function readNative(base: NativeConfig): NativeConfig {
     const hotkey = el("nc-hotkey", HTMLInputElement)?.value.trim() ?? "";
     const inject = el("nc-inject", HTMLSelectElement)?.value;
+    const terminalNewlines = el("nc-terminal-newlines", HTMLSelectElement)?.value;
     const trigger = el("nc-beside-trigger", HTMLSelectElement)?.value;
     const sendKey = el("nc-send-key", HTMLSelectElement)?.value;
     const silenceStop = Number.parseInt(el("nc-silence-stop", HTMLSelectElement)?.value ?? "", 10);
@@ -392,6 +420,8 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
         scale: clampIconScale(scaleNumber?.value ?? "") ?? base.icon.scale ?? ICON_SCALE_DEFAULT,
       },
       inject: inject === "type" || inject === "paste" || inject === "auto" ? inject : base.inject,
+      terminalNewlines:
+        terminalNewlines === "allow" || terminalNewlines === "block" ? terminalNewlines : (base.terminalNewlines ?? "block"),
       sendKey: sendKey === "enter" || sendKey === "ctrl-enter" ? sendKey : (base.sendKey ?? "enter"),
       silenceStopSec: Number.isInteger(silenceStop) ? silenceStop : (base.silenceStopSec ?? SILENCE_STOP_DEFAULT),
       besideField: {
@@ -712,16 +742,16 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     const close = options.close ?? (() => doc.defaultView?.close());
     channel.addEventListener("message", (event) => {
       const m = event.data;
-      if (!isChannelMessage(m)) return;
+      if (!isChannelMessage(m, channelKey)) return;
       if (m.type === "opened" && m.id !== me.id && (m.at > me.at || (m.at === me.at && m.id > me.id))) {
         const d = draft();
-        if (d !== null) channel.postMessage({ type: "draft", to: m.id, draft: d });
+        if (d !== null) channel.postMessage({ type: "draft", to: m.id, draft: d, ...(channelKey === undefined ? {} : { key: channelKey }) });
         close();
       } else if (m.type === "draft" && m.to === me.id) {
         void loaded.then(() => takeOver(m.draft));
       }
     });
-    channel.postMessage({ type: "opened", id: me.id, at: me.at });
+    channel.postMessage({ type: "opened", id: me.id, at: me.at, ...(channelKey === undefined ? {} : { key: channelKey }) });
   }
 
   return { loaded, about };

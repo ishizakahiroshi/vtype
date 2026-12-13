@@ -383,6 +383,10 @@
     "message": "選択された文字がありませんでした。文字を選んでから、もう一度どうぞ。",
     "description": "Desktop app: nothing was selected in the front app to save as a template"
   },
+  "native_bubblePasswordCopy": {
+    "message": "パスワード欄が前面にあるため、選択範囲をコピーしませんでした。",
+    "description": "Desktop app: the selected text was not copied as a template because a password field is in front"
+  },
   "native_bubbleClearNotField": {
     "message": "文字の入力欄にカーソルがないので、消しませんでした。",
     "description": "Desktop app: the clear button did nothing because the focus is not in a text field (or is in a password field)"
@@ -421,6 +425,14 @@
   "native_notifyPasswordField": {
     "message": "パスワード欄が前面にあるため、入力しませんでした。",
     "description": "Desktop app: notification when recognized text was not typed because a password field is in front"
+  },
+  "native_notifyFocusChanged": {
+    "message": "入力先が変わったため、途中で入力を止めました。",
+    "description": "Desktop app: notification when vtype stopped inserting recognized text because the focus moved while it was typing"
+  },
+  "native_notifyTerminalNewlines": {
+    "message": "端末への改行入力がオフのため、入力しませんでした。設定で許可できます。",
+    "description": "Desktop app: notification when recognized text was not inserted into a terminal because it contained a line break and terminal newlines are blocked"
   },
   "native_notifyWordsLost": {
     "message": "話した言葉を入力もコピーもできませんでした。もう一度話してください。",
@@ -629,6 +641,22 @@
   "optionsNativeInjectPaste": {
     "message": "常に貼り付け（クリップボードは元に戻します）",
     "description": "Options page: always paste the text (the clipboard is restored afterwards)"
+  },
+  "settings_terminalNewlines": {
+    "message": "端末への改行入力",
+    "description": "Desktop app settings page: label of whether text containing line breaks may be inserted into terminal emulators"
+  },
+  "settings_terminalNewlinesBlock": {
+    "message": "入力しない",
+    "description": "Desktop app settings page: choice that refuses text containing line breaks in terminal emulators"
+  },
+  "settings_terminalNewlinesAllow": {
+    "message": "許可する",
+    "description": "Desktop app settings page: choice that allows line breaks in terminal emulators"
+  },
+  "settings_terminalNewlinesHint": {
+    "message": "端末では改行がコマンド実行になることがあります。複数行の入力が必要なときだけ許可してください。",
+    "description": "Desktop app settings page: hint under the terminal line break choice"
   },
   "optionsNativeSendKey": {
     "message": "送信ボタンで押すキー",

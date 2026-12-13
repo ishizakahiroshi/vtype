@@ -65,7 +65,15 @@ impl Tracker {
 
     pub fn field(&self) -> FieldInfo {
         let f = self.focus.lock().unwrap_or_else(|e| e.into_inner());
-        FieldInfo { is_password: f.is_password, caret_rect: None, app_id: None, is_text_field: f.is_text_field }
+        let focus_key = f.item.as_ref().map(|(bus, path)| format!("{bus}\0{path}"));
+        FieldInfo {
+            is_password: f.is_password,
+            caret_rect: None,
+            app_id: None,
+            is_text_field: f.is_text_field,
+            focus_key,
+            is_terminal: f.is_terminal,
+        }
     }
 
     pub fn is_terminal(&self) -> bool {

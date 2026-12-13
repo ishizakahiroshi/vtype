@@ -4,12 +4,18 @@
 use std::thread;
 use std::time::Duration;
 
+use windows_sys::Win32::Foundation::GlobalFree;
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
     VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_INSERT, VK_RETURN, VK_SHIFT, VK_TAB,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
+use super::clipboard::ClipboardSnapshot;
 use crate::config::{InjectMethod, SendKey};
 use crate::platform::{EditKeys, InjectOutcome, PlatformError};
 
@@ -82,17 +88,85 @@ fn send(inputs: &[INPUT]) -> usize {
     unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) as usize }
 }
 
-/// True when every event of the text went through.
-pub fn type_text(text: &str) -> bool {
+/// Events sent in one batch before the focused element is checked again. Large enough not to
+/// make normal dictation slow, small enough that a long template cannot all go somewhere else.
+const TYPE_CHECK_EVENTS: usize = 40;
+
+/// Types the text in batches, checking before each batch that insertion should still continue.
+pub fn type_text(text: &str, should_continue: &dyn Fn() -> bool) -> Result<(), PlatformError> {
+    type_text_with(text, should_continue, send)
+}
+
+fn type_text_with(
+    text: &str,
+    should_continue: &dyn Fn() -> bool,
+    send: impl Fn(&[INPUT]) -> usize,
+) -> Result<(), PlatformError> {
     let inputs = inputs_for(&plan_keys(text));
-    let sent = send(&inputs);
-    sent == inputs.len()
+    for chunk in inputs.chunks(TYPE_CHECK_EVENTS) {
+        if !should_continue() {
+            return Err(PlatformError::FocusChanged);
+        }
+        if send(chunk) != chunk.len() {
+            return Err(PlatformError::Failed("typing was blocked".into()));
+        }
+    }
+    if !should_continue() {
+        return Err(PlatformError::FocusChanged);
+    }
+    Ok(())
 }
 
 enum PreviousClipboard {
     Text(String),
     Image(arboard::ImageData<'static>),
     Empty,
+    Snapshot(ClipboardSnapshot),
+}
+
+fn set_clipboard_exclusion(format_name: &str) -> bool {
+    let wide: Vec<u16> = format_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let format = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
+    if format == 0 {
+        return false;
+    }
+    unsafe {
+        let handle = GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of::<u32>());
+        if handle.is_null() {
+            return false;
+        }
+        let data = GlobalLock(handle);
+        if data.is_null() {
+            GlobalFree(handle);
+            return false;
+        }
+        data.cast::<u32>().write(0);
+        let _ = GlobalUnlock(handle);
+        if SetClipboardData(format, handle).is_null() {
+            GlobalFree(handle);
+            return false;
+        }
+    }
+    true
+}
+
+fn mark_clipboard_unrecorded() {
+    if unsafe { OpenClipboard(std::ptr::null_mut()) } == 0 {
+        return;
+    }
+    for name in
+        ["ExcludeClipboardContentFromMonitorProcessing", "CanUploadToCloudClipboard", "CanIncludeInClipboardHistory"]
+    {
+        if !set_clipboard_exclusion(name) {
+            tracing::warn!(format = name, "could not mark the restored clipboard image");
+        }
+    }
+    unsafe { CloseClipboard() };
+}
+
+fn write_unrecorded_text(clipboard: &mut arboard::Clipboard, text: &str) -> Result<(), PlatformError> {
+    use arboard::SetExtWindows;
+    clipboard.set().exclude_from_history().exclude_from_cloud().text(text.to_string()).map_err(PlatformError::failed)
 }
 
 /// What pasting does with the clipboard. Every write is kept out of the Windows clipboard history
@@ -101,7 +175,7 @@ enum PreviousClipboard {
 trait PasteClipboard {
     fn previous(&mut self) -> PreviousClipboard;
     fn put_unrecorded(&mut self, text: &str) -> Result<(), PlatformError>;
-    fn put_back_unrecorded(&mut self, previous: PreviousClipboard);
+    fn put_back_unrecorded(&mut self, previous: PreviousClipboard) -> Result<(), PlatformError>;
 }
 
 impl PasteClipboard for arboard::Clipboard {
@@ -120,22 +194,52 @@ impl PasteClipboard for arboard::Clipboard {
     }
 
     fn put_unrecorded(&mut self, text: &str) -> Result<(), PlatformError> {
-        use arboard::SetExtWindows;
-        self.set().exclude_from_history().exclude_from_cloud().text(text.to_string()).map_err(PlatformError::failed)
+        write_unrecorded_text(self, text)
     }
 
-    fn put_back_unrecorded(&mut self, previous: PreviousClipboard) {
+    fn put_back_unrecorded(&mut self, previous: PreviousClipboard) -> Result<(), PlatformError> {
         match previous {
-            PreviousClipboard::Text(old) => {
-                let _ = self.put_unrecorded(&old);
-            }
-            // arboard 3.6 has no marks for an image: it goes back as it was copied.
+            PreviousClipboard::Text(old) => self.put_unrecorded(&old),
             PreviousClipboard::Image(img) => {
-                let _ = self.set_image(img);
+                self.set_image(img).map_err(PlatformError::failed)?;
+                mark_clipboard_unrecorded();
+                Ok(())
             }
-            PreviousClipboard::Empty => {
-                let _ = self.clear();
-            }
+            PreviousClipboard::Empty => self.clear().map_err(PlatformError::failed),
+            PreviousClipboard::Snapshot(snapshot) => snapshot.restore(),
+        }
+    }
+}
+
+struct SnapshotClipboard {
+    inner: arboard::Clipboard,
+    snapshot: Option<ClipboardSnapshot>,
+}
+
+impl SnapshotClipboard {
+    fn new() -> Result<SnapshotClipboard, PlatformError> {
+        let snapshot = ClipboardSnapshot::capture()?;
+        let inner = arboard::Clipboard::new().map_err(PlatformError::failed)?;
+        Ok(SnapshotClipboard { inner, snapshot: Some(snapshot) })
+    }
+}
+
+impl PasteClipboard for SnapshotClipboard {
+    fn previous(&mut self) -> PreviousClipboard {
+        match self.snapshot.take() {
+            Some(snapshot) => PreviousClipboard::Snapshot(snapshot),
+            None => PreviousClipboard::Empty,
+        }
+    }
+
+    fn put_unrecorded(&mut self, text: &str) -> Result<(), PlatformError> {
+        write_unrecorded_text(&mut self.inner, text)
+    }
+
+    fn put_back_unrecorded(&mut self, previous: PreviousClipboard) -> Result<(), PlatformError> {
+        match previous {
+            PreviousClipboard::Snapshot(snapshot) => snapshot.restore(),
+            _ => self.inner.put_back_unrecorded(previous),
         }
     }
 }
@@ -148,6 +252,30 @@ enum PasteKeys {
     ShiftInsert,
 }
 
+/// Whether the executable is a terminal emulator whose Ctrl+V is not necessarily paste.
+pub(crate) fn is_terminal_app(app_id: Option<&str>) -> bool {
+    let Some(name) = app_id else {
+        return false;
+    };
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "windowsterminal.exe"
+            | "wezterm-gui.exe"
+            | "alacritty.exe"
+            | "kitty.exe"
+            | "rio.exe"
+            | "ghostty.exe"
+            | "hyper.exe"
+            | "tabby.exe"
+            | "fluentterminal.app.exe"
+            | "conemu.exe"
+            | "conemu64.exe"
+            | "conemuc.exe"
+            | "conemuc64.exe"
+            | "mintty.exe"
+    )
+}
+
 /// Terminal emulators do not bind Ctrl+V to paste by default (Windows Terminal binds
 /// Ctrl+Shift+V and Shift+Insert; mintty binds Shift+Insert), so Ctrl+V is forwarded to the
 /// shell or TUI inside instead of pasting.
@@ -155,22 +283,12 @@ fn paste_keys_for_app(app_id: Option<&str>) -> PasteKeys {
     let Some(name) = app_id else {
         return PasteKeys::CtrlV;
     };
+    if !is_terminal_app(Some(name)) {
+        return PasteKeys::CtrlV;
+    }
     match name.to_ascii_lowercase().as_str() {
-        "windowsterminal.exe"
-        | "wezterm-gui.exe"
-        | "alacritty.exe"
-        | "kitty.exe"
-        | "rio.exe"
-        | "ghostty.exe"
-        | "hyper.exe"
-        | "tabby.exe"
-        | "fluentterminal.app.exe"
-        | "conemu.exe"
-        | "conemu64.exe"
-        | "conemuc.exe"
-        | "conemuc64.exe" => PasteKeys::CtrlShiftV,
         "mintty.exe" => PasteKeys::ShiftInsert,
-        _ => PasteKeys::CtrlV,
+        _ => PasteKeys::CtrlShiftV,
     }
 }
 
@@ -216,25 +334,32 @@ fn paste_inputs(keys: PasteKeys) -> Vec<INPUT> {
 }
 
 /// Puts the text on the clipboard, presses the foreground app's paste shortcut (Ctrl+V, or
-/// Ctrl+Shift+V / Shift+Insert for terminals), and brings back what was there (text or image;
-/// cleared if it held neither, so typed voice text does not linger on the clipboard).
-pub fn paste_text(text: &str) -> Result<(), PlatformError> {
-    let mut clipboard = arboard::Clipboard::new().map_err(PlatformError::failed)?;
+/// Ctrl+Shift+V / Shift+Insert for terminals), and restores the full clipboard snapshot.
+pub fn paste_text(text: &str, should_continue: &dyn Fn() -> bool) -> Result<(), PlatformError> {
+    let mut clipboard = SnapshotClipboard::new()?;
     let keys = paste_keys_for_app(foreground_app_id().as_deref());
     let inputs = paste_inputs(keys);
-    paste_with(&mut clipboard, text, || send(&inputs) == inputs.len())
+    paste_with(&mut clipboard, text, || send(&inputs) == inputs.len(), should_continue)
 }
 
 fn paste_with(
     clipboard: &mut impl PasteClipboard,
     text: &str,
     press_paste: impl FnOnce() -> bool,
+    should_continue: &dyn Fn() -> bool,
 ) -> Result<(), PlatformError> {
+    if !should_continue() {
+        return Err(PlatformError::FocusChanged);
+    }
     let previous = clipboard.previous();
     clipboard.put_unrecorded(text)?;
+    if !should_continue() {
+        clipboard.put_back_unrecorded(previous)?;
+        return Err(PlatformError::FocusChanged);
+    }
     let pressed = press_paste();
     thread::sleep(PASTE_RESTORE_DELAY);
-    clipboard.put_back_unrecorded(previous);
+    clipboard.put_back_unrecorded(previous)?;
     if pressed {
         Ok(())
     } else {
@@ -281,7 +406,15 @@ pub fn press_keys(keys: EditKeys) -> Result<(), PlatformError> {
 }
 
 pub fn inject(text: &str, method: InjectMethod) -> Result<InjectOutcome, PlatformError> {
-    inject_with(text, method, type_text, paste_text)
+    inject_guarded(text, method, &|| true)
+}
+
+pub fn inject_guarded(
+    text: &str,
+    method: InjectMethod,
+    should_continue: &dyn Fn() -> bool,
+) -> Result<InjectOutcome, PlatformError> {
+    inject_with(text, method, type_text, paste_text, should_continue)
 }
 
 /// SendInput accepting every event does not mean the app inserted the same text: an active
@@ -290,17 +423,17 @@ pub fn inject(text: &str, method: InjectMethod) -> Result<InjectOutcome, Platfor
 fn inject_with(
     text: &str,
     method: InjectMethod,
-    type_text: impl FnOnce(&str) -> bool,
-    paste_text: impl FnOnce(&str) -> Result<(), PlatformError>,
+    type_text: impl FnOnce(&str, &dyn Fn() -> bool) -> Result<(), PlatformError>,
+    paste_text: impl FnOnce(&str, &dyn Fn() -> bool) -> Result<(), PlatformError>,
+    should_continue: &dyn Fn() -> bool,
 ) -> Result<InjectOutcome, PlatformError> {
+    if !should_continue() {
+        return Err(PlatformError::FocusChanged);
+    }
     if method != InjectMethod::Type {
-        return paste_text(text).map(|()| InjectOutcome::Pasted);
+        return paste_text(text, should_continue).map(|()| InjectOutcome::Pasted);
     }
-    let typed_all = type_text(text);
-    if typed_all {
-        return Ok(InjectOutcome::Typed);
-    }
-    Err(PlatformError::Failed("typing was blocked".into()))
+    type_text(text, should_continue).map(|()| InjectOutcome::Typed)
 }
 
 #[cfg(test)]
@@ -348,11 +481,12 @@ mod tests {
             let outcome = inject_with(
                 text,
                 InjectMethod::Auto,
-                |_| panic!("typing can report success even when the IME changes the text"),
-                |pasted| {
+                |_, _| panic!("typing can report success even when the IME changes the text"),
+                |pasted, _| {
                     assert_eq!(pasted, text);
                     Ok(())
                 },
+                &|| true,
             );
             assert!(matches!(outcome, Ok(InjectOutcome::Pasted)));
         }
@@ -363,8 +497,9 @@ mod tests {
         let outcome = inject_with(
             "ExampleBrowser",
             InjectMethod::Auto,
-            |_| panic!("must not type after a failed paste"),
-            |_| Err(PlatformError::Failed("Ctrl+V was blocked".into())),
+            |_, _| panic!("must not type after a failed paste"),
+            |_, _| Err(PlatformError::Failed("Ctrl+V was blocked".into())),
+            &|| true,
         );
         assert!(outcome.is_err());
     }
@@ -383,12 +518,14 @@ mod tests {
             self.log.push(format!("unrecorded {text}"));
             Ok(())
         }
-        fn put_back_unrecorded(&mut self, previous: PreviousClipboard) {
+        fn put_back_unrecorded(&mut self, previous: PreviousClipboard) -> Result<(), PlatformError> {
             self.log.push(match previous {
                 PreviousClipboard::Text(t) => format!("back unrecorded {t}"),
                 PreviousClipboard::Image(_) => "back image".into(),
                 PreviousClipboard::Empty => "back empty".into(),
+                PreviousClipboard::Snapshot(_) => "back snapshot".into(),
             });
+            Ok(())
         }
     }
 
@@ -396,30 +533,76 @@ mod tests {
     fn pasting_keeps_the_words_and_the_restored_text_out_of_the_clipboard_history() {
         let mut clipboard = FakeClipboard { held: Some(PreviousClipboard::Text("copied before".into())), log: vec![] };
         let mut pressed = false;
-        let outcome = paste_with(&mut clipboard, "dictated words", || {
-            pressed = true;
-            true
-        });
+        let outcome = paste_with(
+            &mut clipboard,
+            "dictated words",
+            || {
+                pressed = true;
+                true
+            },
+            &|| true,
+        );
         assert!(outcome.is_ok());
         assert!(pressed);
         assert_eq!(clipboard.log, ["unrecorded dictated words", "back unrecorded copied before"]);
         // Nothing was there: cleared afterwards, even when Ctrl+V was blocked.
         let mut clipboard = FakeClipboard { held: None, log: vec![] };
-        assert!(paste_with(&mut clipboard, "abc", || false).is_err());
+        assert!(paste_with(&mut clipboard, "abc", || false, &|| true).is_err());
         assert_eq!(clipboard.log, ["unrecorded abc", "back empty"]);
     }
 
     #[test]
+    fn paste_restores_the_clipboard_when_the_focus_check_fails_before_the_shortcut() {
+        let mut clipboard = FakeClipboard { held: Some(PreviousClipboard::Text("copied before".into())), log: vec![] };
+        let checks = std::cell::Cell::new(0);
+        let outcome =
+            paste_with(&mut clipboard, "dictated words", || panic!("must not paste after the focus changed"), &|| {
+                let n = checks.get() + 1;
+                checks.set(n);
+                n == 1
+            });
+        assert_eq!(outcome, Err(PlatformError::FocusChanged));
+        assert_eq!(clipboard.log, ["unrecorded dictated words", "back unrecorded copied before"]);
+    }
+
+    #[test]
     fn explicit_methods_keep_their_selected_transport() {
-        let pasted = inject_with("abc", InjectMethod::Paste, |_| panic!("must paste"), |_| Ok(()));
+        let pasted = inject_with("abc", InjectMethod::Paste, |_, _| panic!("must paste"), |_, _| Ok(()), &|| true);
         assert!(matches!(pasted, Ok(InjectOutcome::Pasted)));
         for accepted in [true, false] {
-            let typed = inject_with("abc", InjectMethod::Type, |_| accepted, |_| panic!("must type"));
+            let typed = inject_with(
+                "abc",
+                InjectMethod::Type,
+                |_, _| if accepted { Ok(()) } else { Err(PlatformError::Failed("typing was blocked".into())) },
+                |_, _| panic!("must type"),
+                &|| true,
+            );
             assert_eq!(typed.is_ok(), accepted);
             if accepted {
                 assert!(matches!(typed, Ok(InjectOutcome::Typed)));
             }
         }
+    }
+
+    #[test]
+    fn typing_stops_before_the_next_batch_when_the_focus_check_fails() {
+        let text = "x".repeat(25); // 50 key events: more than one batch
+        let checks = std::cell::Cell::new(0);
+        let batches = std::cell::Cell::new(0);
+        let outcome = type_text_with(
+            &text,
+            &|| {
+                let n = checks.get() + 1;
+                checks.set(n);
+                n == 1
+            },
+            |_| {
+                batches.set(batches.get() + 1);
+                TYPE_CHECK_EVENTS
+            },
+        );
+        assert_eq!(outcome, Err(PlatformError::FocusChanged));
+        assert_eq!(batches.get(), 1);
     }
 
     #[test]

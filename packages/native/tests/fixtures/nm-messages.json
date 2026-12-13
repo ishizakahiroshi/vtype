@@ -13,6 +13,7 @@
         "hotkey": null,
         "icon": { "visible": true, "x": null, "y": null, "hideOnFullscreen": true, "scale": 100 },
         "inject": "auto",
+        "terminalNewlines": "block",
         "besideField": { "enabled": false, "trigger": "focus", "inChrome": true },
         "extraExtensionIds": [],
         "inputMode": "normal",
@@ -42,6 +43,7 @@
         "hotkey": "Ctrl+Shift+F9",
         "icon": { "visible": false, "x": 1200, "y": -40, "hideOnFullscreen": false, "scale": 150 },
         "inject": "paste",
+        "terminalNewlines": "block",
         "besideField": { "enabled": true, "trigger": "hover", "inChrome": false },
         "extraExtensionIds": ["abcdefghijklmnopabcdefghijklmnop"],
         "inputMode": "kana",
@@ -77,6 +79,7 @@
         "hotkey": null,
         "icon": { "visible": true, "x": null, "y": null, "hideOnFullscreen": true, "scale": 100 },
         "inject": "auto",
+        "terminalNewlines": "block",
         "besideField": { "enabled": false, "trigger": "focus", "inChrome": true },
         "extraExtensionIds": [],
         "removeJapaneseSpaces": "yes"
