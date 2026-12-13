@@ -273,6 +273,23 @@ pub fn resolve_x11_text_field(atspi_is_text_field: Option<bool>, active_is_termi
     }
 }
 
+/// Whether an X11 `WM_CLASS` property (`instance\0class\0`) belongs to vtype's hidden Chrome
+/// speech window (`--app=http://127.0.0.1:<port>/.../<token>/speech`). The settings window uses
+/// `_settings` and normal Chrome windows have no `127.0.0.1__` prefix, so neither matches.
+pub fn is_speech_chrome_wm_class(wm_class: &str) -> bool {
+    let mut is_chrome = false;
+    let mut is_speech_app = false;
+    for token in wm_class.split('\0').map(|s| s.trim().to_ascii_lowercase()) {
+        if token.contains("chrome") || token.contains("chromium") {
+            is_chrome = true;
+        }
+        if token.starts_with("127.0.0.1__") && token.ends_with("_speech") {
+            is_speech_app = true;
+        }
+    }
+    is_chrome && is_speech_app
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,5 +415,14 @@ mod tests {
         assert_eq!(resolve_x11_text_field(Some(false), false), Some(false));
         assert_eq!(resolve_x11_text_field(Some(true), false), Some(true));
         assert_eq!(resolve_x11_text_field(None, false), None);
+    }
+
+    #[test]
+    fn identifies_hidden_speech_chrome_wm_class() {
+        assert!(is_speech_chrome_wm_class("127.0.0.1__b_5ac7dd62ce0fd9f14e2ae4be569619eb_speech\0Google-chrome\0"));
+        assert!(is_speech_chrome_wm_class("127.0.0.1__t_0123456789abcdef_speech\0Chromium\0"));
+        assert!(!is_speech_chrome_wm_class("127.0.0.1__b_78ad36b36424cdc69ffee4f2c5f50456_settings\0Google-chrome\0"));
+        assert!(!is_speech_chrome_wm_class("google-chrome\0Google-chrome\0"));
+        assert!(!is_speech_chrome_wm_class("qterminal\0qterminal\0"));
     }
 }

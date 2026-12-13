@@ -6,12 +6,13 @@
 
 use std::cell::RefCell;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
 use x11rb::protocol::shape::{self, SK, SO};
 use x11rb::protocol::xproto::{
-    AtomEnum, ClipOrdering, ConnectionExt as _, Keycode, Keysym, Rectangle, Window, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+    AtomEnum, ClientMessageEvent, ClipOrdering, ConnectionExt as _, EventMask, Keycode, Keysym, Rectangle, Window,
+    KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
@@ -19,8 +20,8 @@ use x11rb::CURRENT_TIME;
 
 use crate::config::{InjectMethod, SendKey};
 use crate::linux_setup::{
-    is_terminal_wm_class, keysym_batches, keysym_for, XK_A, XK_BACKSPACE, XK_C, XK_CONTROL_L, XK_RETURN, XK_SHIFT_L,
-    XK_TAB, XK_V,
+    is_speech_chrome_wm_class, is_terminal_wm_class, keysym_batches, keysym_for, XK_A, XK_BACKSPACE, XK_C,
+    XK_CONTROL_L, XK_RETURN, XK_SHIFT_L, XK_TAB, XK_V,
 };
 use crate::platform::{EditKeys, InjectOutcome, PlatformError};
 
@@ -390,4 +391,81 @@ pub fn clear_window_shape(xid: Window) {
         shape::mask(conn, SO::SET, SK::BOUNDING, xid, 0, 0, x11rb::NONE)?;
         conn.flush()
     });
+}
+
+/// The currently active X11 top-level window (`_NET_ACTIVE_WINDOW`), if any.
+pub fn active_window() -> Option<Window> {
+    let (conn, screen) = x11rb::connect(None).ok()?;
+    let root = conn.setup().roots[screen].root;
+    let active = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW").ok()?.reply().ok()?.atom;
+    let prop = conn.get_property(false, root, active, AtomEnum::WINDOW, 0, 1).ok()?.reply().ok()?;
+    prop.value32()?.next().filter(|&w| w != 0)
+}
+
+const OFF_SCREEN_WAIT: Duration = Duration::from_secs(20);
+const OFF_SCREEN_POLL: Duration = Duration::from_millis(50);
+/// ICCCM `IconicState` for `WM_CHANGE_STATE`.
+const ICONIC_STATE: u32 = 3;
+/// EWMH `_NET_WM_STATE_ADD`.
+const NET_WM_STATE_ADD: u32 = 1;
+
+/// Hides vtype's off-screen Chrome speech window on X11 (the Linux counterpart of Windows'
+/// `keep_off_screen_chrome_off_taskbar`). Window managers like Openbox clamp off-screen windows
+/// back onto the monitor, so this removes the window from the taskbar/pager, iconifies it so it
+/// stays off screen while SpeechRecognition keeps running, and restores focus to `restore_focus`.
+pub fn hide_speech_chrome_window(restore_focus: Option<Window>) {
+    let Ok((conn, screen)) = x11rb::connect(None) else {
+        return;
+    };
+    let root = conn.setup().roots[screen].root;
+    let atom = |name: &[u8]| conn.intern_atom(false, name).ok()?.reply().ok().map(|r| r.atom);
+    let (Some(client_list), Some(wm_state), Some(skip_taskbar), Some(skip_pager), Some(change_state), Some(active)) = (
+        atom(b"_NET_CLIENT_LIST"),
+        atom(b"_NET_WM_STATE"),
+        atom(b"_NET_WM_STATE_SKIP_TASKBAR"),
+        atom(b"_NET_WM_STATE_SKIP_PAGER"),
+        atom(b"WM_CHANGE_STATE"),
+        atom(b"_NET_ACTIVE_WINDOW"),
+    ) else {
+        return;
+    };
+
+    let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+    let until = Instant::now() + OFF_SCREEN_WAIT;
+    while Instant::now() < until {
+        let windows: Vec<Window> = conn
+            .get_property(false, root, client_list, AtomEnum::WINDOW, 0, 1024)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|p| p.value32().map(|it| it.collect()))
+            .unwrap_or_default();
+        let mut found = Vec::new();
+        for win in windows {
+            if let Ok(Ok(class)) =
+                conn.get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256).map(|c| c.reply())
+            {
+                let text = String::from_utf8_lossy(&class.value);
+                if is_speech_chrome_wm_class(&text) {
+                    found.push(win);
+                }
+            }
+        }
+        if !found.is_empty() {
+            for win in found {
+                let skip =
+                    ClientMessageEvent::new(32, win, wm_state, [NET_WM_STATE_ADD, skip_taskbar, skip_pager, 1, 0]);
+                let _ = conn.send_event(false, root, mask, skip);
+                let iconify = ClientMessageEvent::new(32, win, change_state, [ICONIC_STATE, 0, 0, 0, 0]);
+                let _ = conn.send_event(false, root, mask, iconify);
+            }
+            if let Some(prev) = restore_focus {
+                let refocus = ClientMessageEvent::new(32, prev, active, [1, CURRENT_TIME, 0, 0, 0]);
+                let _ = conn.send_event(false, root, mask, refocus);
+            }
+            let _ = conn.flush();
+            return;
+        }
+        thread::sleep(OFF_SCREEN_POLL);
+    }
+    tracing::warn!("the hidden Chrome speech window did not show; it may stay visible on X11");
 }

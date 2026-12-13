@@ -180,6 +180,12 @@ impl Platform for LinuxPlatform {
         system::launch_chrome(args)
     }
 
+    fn hidden_page_has_taskbar_button(&self) -> bool {
+        // On X11, launch_chrome removes the hidden speech window from the taskbar/pager and
+        // iconifies it; keeping taskbar=0 also prevents stray focus from opening settings.
+        self.session != Session::X11
+    }
+
     fn open_url(&self, url: &str) -> Result<(), PlatformError> {
         system::open_url(url)
     }
