@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { startContentScript, type ContentScript } from "../src/content/index";
 import { FakeChromeHub, FakeSpeechRecognition, flush } from "./fake-chrome";
+import { allowAll } from "./start-guard";
 
 // Kept alone in this file on purpose. insert.ts tracks IME composition per document from the
 // first call on; any earlier insertAtCursor in the same module instance would install that
@@ -24,7 +25,12 @@ afterEach(() => {
 it("a composition begun before the first insert is waited for (tracking starts with the content script)", async () => {
   const hub = new FakeChromeHub();
   hub.startBackground();
-  script = startContentScript({ hoverCapable: () => true, runtime: hub.contentRuntime(1, 0), language: "en" });
+  script = startContentScript({
+    hoverCapable: () => true,
+    runtime: hub.contentRuntime(1, 0),
+    language: "en",
+    startGuard: allowAll(),
+  });
   const wrap = document.createElement("div");
   wrap.innerHTML = `<input id="f" type="text" value="">`;
   document.body.append(wrap);

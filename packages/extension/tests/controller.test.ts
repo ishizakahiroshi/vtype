@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startContentScript, type ContentScript } from "../src/content/index";
 import { STOP_TIMEOUT_MS } from "../src/content/controller";
 import { COMPOSITION_TIMEOUT_MS } from "../src/content/insert";
+import { createStartGuard, type StartGuard, type VisibilityEntry } from "../src/content/visibility";
 import { FakeChromeHub, FakeSpeechRecognition, flush } from "./fake-chrome";
+import { allowAll, testGuard } from "./start-guard";
 
 // End to end inside one test process: content script (real) -> fake Chrome bus -> background
 // (real) -> offscreen (real) -> vtype-core (real) -> fake SpeechRecognition.
@@ -27,11 +29,12 @@ function pick<T extends Element = HTMLElement>(root: ParentNode, selector: strin
 /** Set by traceOrder: records when the content script *asks* for something, not when it arrives. */
 let orderSink: string[] | null = null;
 
-function start(tabId = 1, frameId = 0): ContentScript {
+function start(tabId = 1, frameId = 0, guard: StartGuard = allowAll()): ContentScript {
   const runtime = hub.contentRuntime(tabId, frameId);
   script = startContentScript({
     hoverCapable: () => true,
     language: "en",
+    startGuard: guard,
     runtime: {
       onMessage: runtime.onMessage,
       sendMessage: (message) => {
@@ -754,5 +757,220 @@ describe("silence and stop timeout", () => {
     await flush(vi, STOP_TIMEOUT_MS + 100);
     expect(s.controller.phase).toBe("idle");
     expect(field.value).toBe("rescued late"); // still exactly once
+  });
+});
+
+describe("a press only starts a recording on a mic the user can see (start guard)", () => {
+  function thinMic(s: ContentScript): HTMLElement {
+    return pick(root(s), ".mic");
+  }
+
+  /**
+   * Give the focused field a place on screen (happy-dom has no layout, and a field that is not
+   * on screen loses its mic and panel), then rest the pointer on the thin mic's box, which opens
+   * the panel after a moment.
+   */
+  function hoverOpen(s: ContentScript): void {
+    const field = document.activeElement as HTMLElement;
+    vi.spyOn(field, "getBoundingClientRect").mockReturnValue({
+      left: 100,
+      top: 100,
+      right: 400,
+      bottom: 130,
+      width: 300,
+      height: 30,
+      x: 100,
+      y: 100,
+      toJSON: () => ({}),
+    } as DOMRect);
+    s.anchor.update();
+    thinMic(s).parentElement!.dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
+  }
+
+  function pressThinMic(s: ContentScript): void {
+    thinMic(s).dispatchEvent(new PointerEvent("pointerup", { pointerType: "mouse", bubbles: true }));
+  }
+
+  it("a press on the thin mic that the guard refuses starts nothing and says why", async () => {
+    const guard = testGuard(false);
+    const s = start(1, 0, guard);
+    const field = pick<HTMLInputElement>(mount(`<input id="f" type="text" value="">`), "#f");
+    field.focus();
+    pressThinMic(s);
+    await flush(vi);
+    expect(s.controller.phase).toBe("idle");
+    expect(FakeSpeechRecognition.instances.some((i) => i.startCalls > 0)).toBe(false);
+    expect(guard.asked).toContain(thinMic(s)); // asked about the control that was pressed
+    expect(pick(root(s), ".message").textContent).toContain("covered");
+  });
+
+  it("a press on the panel's mic that the guard refuses starts nothing", async () => {
+    const guard = testGuard(false);
+    const s = start(1, 0, guard);
+    const field = pick<HTMLInputElement>(mount(`<input id="f" type="text" value="">`), "#f");
+    field.focus();
+    await pressMic(s);
+    expect(s.controller.phase).toBe("idle");
+    expect(FakeSpeechRecognition.instances.some((i) => i.startCalls > 0)).toBe(false);
+    expect(guard.asked).toContain(pick(root(s), ".record"));
+  });
+
+  it("the same presses start a recording once the guard allows them", async () => {
+    const guard = testGuard(false);
+    const s = start(1, 0, guard);
+    const field = pick<HTMLInputElement>(mount(`<input id="f" type="text" value="">`), "#f");
+    field.focus();
+    pressThinMic(s);
+    await flush(vi);
+    expect(s.controller.phase).toBe("idle");
+    guard.answer = true;
+    pressThinMic(s);
+    await flush(vi);
+    expect(s.controller.phase).toBe("recording");
+  });
+
+  it("stopping is never guarded", async () => {
+    const guard = testGuard(true);
+    const s = start(1, 0, guard);
+    const field = pick<HTMLInputElement>(mount(`<input id="f" type="text" value="">`), "#f");
+    field.focus();
+    await beginRecording(s);
+    expect(s.controller.phase).toBe("recording");
+    guard.answer = false;
+    const askedBefore = guard.asked.length;
+    await pressMic(s); // stop
+    await flush(vi, STOP_TIMEOUT_MS + 100);
+    expect(s.controller.phase).toBe("idle");
+    expect(guard.asked.length).toBe(askedBefore);
+  });
+
+  it("a start nobody pressed for (the hover setting) waits for a mic that only just appeared", async () => {
+    const guard = testGuard(false);
+    guard.waitAnswer = 200; // visible, but not for long enough yet
+    const s = start(1, 0, guard);
+    const field = pick<HTMLInputElement>(mount(`<input id="f" type="text" value="">`), "#f");
+    field.focus();
+    hoverOpen(s);
+    await flush(vi, 500);
+    expect(s.anchor.isOpen).toBe(true);
+    s.controller.autoStart();
+    await flush(vi);
+    expect(s.controller.phase).toBe("idle");
+    expect(guard.asked).toContain(thinMic(s)); // the mic of the field the panel opened on
+    expect(pick(root(s), ".message").hidden).toBe(true); // nothing to say yet
+    guard.answer = true; // the wait is over
+    await flush(vi, 200);
+    expect(s.controller.phase).toBe("recording");
+  });
+
+  it("the waiting start gives up when the panel closes", async () => {
+    const guard = testGuard(false);
+    guard.waitAnswer = 200;
+    const s = start(1, 0, guard);
+    const field = pick<HTMLInputElement>(mount(`<input id="f" type="text" value="">`), "#f");
+    field.focus();
+    hoverOpen(s);
+    await flush(vi, 500);
+    expect(s.anchor.isOpen).toBe(true);
+    s.controller.autoStart();
+    await flush(vi);
+    s.anchor.closePanel();
+    guard.answer = true;
+    await flush(vi, 1000);
+    expect(s.controller.phase).toBe("idle");
+  });
+
+  it("a start nobody pressed for says why when waiting will not help (mic covered)", async () => {
+    const guard = testGuard(false); // waitAnswer null: not visible
+    const s = start(1, 0, guard);
+    const field = pick<HTMLInputElement>(mount(`<input id="f" type="text" value="">`), "#f");
+    field.focus();
+    hoverOpen(s);
+    await flush(vi, 500);
+    expect(s.anchor.isOpen).toBe(true);
+    s.controller.autoStart();
+    await flush(vi, 1000);
+    expect(s.controller.phase).toBe("idle");
+    expect(pick(root(s), ".message").hidden).toBe(false);
+    expect(pick(root(s), ".message").textContent).toContain("covered");
+  });
+
+  it("a waiting start that never gets there stops trying and says why", async () => {
+    const guard = testGuard(false);
+    guard.waitAnswer = 100; // always "a little longer"
+    const s = start(1, 0, guard);
+    const field = pick<HTMLInputElement>(mount(`<input id="f" type="text" value="">`), "#f");
+    field.focus();
+    hoverOpen(s);
+    await flush(vi, 500);
+    expect(s.anchor.isOpen).toBe(true);
+    s.controller.autoStart();
+    await flush(vi, 2000);
+    expect(s.controller.phase).toBe("idle");
+    expect(guard.asked.length).toBe(4); // the first try and three more
+    expect(pick(root(s), ".message").textContent).toContain("covered");
+  });
+
+  it("with the real guard: a mic slid under a resting pointer does not start, one the pointer moved onto does", async () => {
+    // What a frame sees when its parent page moves the whole frame: the mic itself never moves
+    // inside the frame, it is simply under the pointer. Only how the pointer got there differs.
+    let now = 0;
+    let report: ((entries: readonly VisibilityEntry[]) => void) | null = null;
+    const observed = new Set<Element>();
+    const guard = createStartGuard({
+      now: () => now,
+      observe: (cb) => {
+        report = cb;
+        return { observe: (el) => observed.add(el), unobserve: (el) => observed.delete(el), disconnect: () => {} };
+      },
+    });
+    const s = start(1, 0, guard);
+    const field = pick<HTMLInputElement>(mount(`<input id="f" type="text" value="">`), "#f");
+    field.focus();
+    await flush(vi);
+    report!([...observed].map((target) => ({ target, isIntersecting: true, isVisible: true })));
+    now = 10_000; // visible and in place for long enough
+
+    const mic = thinMic(s);
+    const fire = (type: string, movementX = 0): void => {
+      const e = new Event(type, { bubbles: true, composed: true });
+      for (const [key, value] of [
+        ["pointerType", "mouse"],
+        ["pointerId", 1],
+        ["clientX", 5],
+        ["clientY", 5],
+        ["movementX", movementX],
+        ["movementY", 0],
+      ] as const) {
+        Object.defineProperty(e, key, { value });
+      }
+      mic.dispatchEvent(e);
+    };
+
+    fire("pointerenter");
+    now += 30;
+    fire("pointerdown");
+    fire("pointerup");
+    await flush(vi);
+    expect(s.controller.phase).toBe("idle");
+    expect(FakeSpeechRecognition.instances.some((i) => i.startCalls > 0)).toBe(false);
+
+    fire("pointerleave");
+    fire("pointerenter");
+    fire("pointermove", 40); // came from 40 px to the left
+    now += 30;
+    fire("pointerdown");
+    fire("pointerup");
+    await flush(vi);
+    expect(s.controller.phase).toBe("recording");
+  });
+
+  it("the thin mics and the panel's mic are watched", () => {
+    const guard = testGuard(true);
+    const s = start(1, 0, guard);
+    const field = pick<HTMLInputElement>(mount(`<input id="f" type="text" value="">`), "#f");
+    field.focus();
+    expect(guard.watched.has(thinMic(s))).toBe(true);
+    expect(guard.watched.has(pick(root(s), ".record"))).toBe(true);
   });
 });

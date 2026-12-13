@@ -107,7 +107,19 @@ from it. Releasing turns `## [Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD` and op
 
 ### Fixed
 
--
+- Japanese text no longer comes with a space between every word ("音声 入力 テスト" is typed as
+  "音声入力テスト"; "GitHub の 設定" as "GitHubの設定"), whichever recognition path Chrome used.
+  Spaces between words that are not Japanese ("Visual Studio Code"), full-width spaces and line
+  breaks stay, and other languages are not touched. On by default; "Remove unneeded spaces in
+  Japanese" on the extension's and the desktop app's settings pages switches it off. A replacement
+  written with the spaces still matches. `vtype-core` does it in `createSpeechRecognizer`
+  (`removeJapaneseSpaces`, default on), so other apps built on it get it too.
+- A press on a mic (beside the field or in the panel) starts a recording only when the browser
+  reports that mic as fully visible and in place for half a second, and, for a mouse or pen,
+  when the pointer moved onto the mic or rested on it for half a second; otherwise the panel
+  says why and nothing starts. With the `hover` setting, a mic that only just appeared starts
+  once it has been in view long enough. Stopping a recording is not affected. The faint look of
+  the mic at rest now comes from its colours instead of transparency.
 
 ## [0.1.0] - 2026-09-22
 

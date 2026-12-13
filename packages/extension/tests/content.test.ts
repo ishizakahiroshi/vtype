@@ -18,6 +18,7 @@ import {
   type StorageChangeListener,
   type StorageView,
 } from "../src/shared/settings";
+import { allowAll, testGuard } from "./start-guard";
 
 /** What storage holds when the `hover` setting was chosen. */
 const HOVER_STORED: Record<string, unknown> = { [TRIGGER_KEY]: "hover" };
@@ -60,7 +61,8 @@ let script: ContentScript | null = null;
 let hoverCapable = true;
 
 function start(extra: Parameters<typeof startContentScript>[0] = {}): ContentScript {
-  script = startContentScript({ hoverCapable: () => hoverCapable, ...extra });
+  // happy-dom has no IntersectionObserver v2: every press counts as one the user could see.
+  script = startContentScript({ hoverCapable: () => hoverCapable, startGuard: allowAll(), ...extra });
   return script;
 }
 
@@ -1526,5 +1528,30 @@ describe("listeners do not leak", () => {
     s.stop();
     script = null;
     expect(document.querySelector(HOST_TAG)).toBeNull();
+  });
+});
+
+describe("start guard: the anchor reports where its controls are and when they move", () => {
+  it("a mic placed somewhere else is reported as moved, together with the panel's mic; one that stays is not", () => {
+    const guard = testGuard(true);
+    const s = start({ runtime: stubRuntime().runtime, language: "en", storage: null, startGuard: guard });
+    const field = pick<HTMLInputElement>(mount(`<input id="f" type="text">`), "#f");
+    setBox(field, FIELD);
+    field.focus();
+    const mic = pick(s.anchor.root as ShadowRoot, ".mic");
+    const record = pick(s.anchor.root as ShadowRoot, ".record");
+    expect(guard.watched.has(mic)).toBe(true);
+    expect(guard.watched.has(record)).toBe(true);
+    s.anchor.update();
+    const micMoves = guard.movedCount.get(mic) ?? 0;
+    const recordMoves = guard.movedCount.get(record) ?? 0;
+    expect(micMoves).toBeGreaterThan(0); // the first placement counts
+    s.anchor.update(); // nothing changed
+    expect(guard.movedCount.get(mic) ?? 0).toBe(micMoves);
+    expect(guard.movedCount.get(record) ?? 0).toBe(recordMoves);
+    setBox(field, { ...FIELD, top: FIELD.top + 40 }); // the page moved the field (and its mic)
+    s.anchor.update();
+    expect(guard.movedCount.get(mic)).toBe(micMoves + 1);
+    expect(guard.movedCount.get(record)).toBe(recordMoves + 1);
   });
 });

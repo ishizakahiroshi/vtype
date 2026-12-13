@@ -134,6 +134,8 @@ pub struct Core {
     now: Box<dyn Fn() -> Instant + Send>,
     /// Last character typed in this recording (to space English finals apart).
     last_char: Option<char>,
+    /// Receive order within a recording; diagnostics never include recognized text.
+    received_final_count: u64,
     /// The send button was pressed while recording: the recording stops, and the send key is
     /// pressed once the last text went in (when the session ends).
     send_after_stop: bool,
@@ -189,6 +191,8 @@ pub struct Core {
     /// Words said while no text field had the focus, kept above the mic until the user copies,
     /// inserts or throws them away (plan C11). Empty when there are none.
     kept: String,
+    /// The next setting changed is not saved because config.json could not be read: say so.
+    tell_unsaved: bool,
 }
 
 impl Core {
@@ -205,6 +209,7 @@ impl Core {
             errors: ErrorLog::default(),
             now: Box::new(Instant::now),
             last_char: None,
+            received_final_count: 0,
             send_after_stop: false,
             deleted_template: None,
             beside_shown: false,
@@ -227,7 +232,14 @@ impl Core {
             silence_stop_at: None,
             stop_sent: false,
             kept: String::new(),
+            tell_unsaved: false,
         }
+    }
+
+    /// config.json is there but could not be read, so it is not written over (`config::save_path`):
+    /// the user is told so, once, when a setting changes.
+    pub fn config_was_unread(&mut self) {
+        self.tell_unsaved = true;
     }
 
     /// Lets the daemon write the microphone grant into its Chrome profile (chrome_launch.rs).
@@ -406,8 +418,13 @@ impl Core {
                 }
             }
         }
-        let url = chrome_launch::page_url(&base, self.config.consented, placement);
-        let args = chrome_launch::speech_args(&self.profile_dir, &url, placement);
+        let url = chrome_launch::page_url(
+            &base,
+            self.config.consented,
+            placement,
+            self.platform.hidden_page_has_taskbar_button(),
+        );
+        let args = chrome_launch::speech_args(&self.profile_dir, &crate::speech_host::launch_url(&url), placement);
         tracing::info!(?placement, "not connected; starting Chrome");
         if let Err(e) = self.platform.launch_chrome(&args) {
             tracing::warn!(error = %e, "could not start Chrome");
@@ -450,6 +467,8 @@ impl Core {
                 if self.host.as_ref().is_some_and(|h| h.conn == conn) {
                     tracing::info!("extension disconnected");
                     self.host = None;
+                    // Its recording will not say it ended: a send asked for meanwhile is void.
+                    self.send_after_stop = false;
                     self.end_recording_ui();
                     self.page_closed();
                     self.update_tray();
@@ -770,7 +789,7 @@ impl Core {
         if let Some(part) = part {
             url.push_str(&format!("#{part}"));
         }
-        let args = chrome_launch::settings_args(&self.profile_dir, &url);
+        let args = chrome_launch::settings_args(&self.profile_dir, &crate::speech_host::launch_url(&url));
         match self.platform.launch_chrome(&args) {
             Ok(()) => Reply::Ok,
             Err(e) => Reply::error("chrome_launch_failed", e.to_string()),
@@ -866,7 +885,23 @@ impl Core {
                 }
                 self.update_tray();
             }
-            FromExtension::Session { event } => self.session_event(event),
+            FromExtension::Session { event, recognition_id, is_current } => {
+                if matches!(event, SessionEvent::Final { .. }) {
+                    self.received_final_count += 1;
+                    let span = tracing::info_span!(
+                        "voice_segment",
+                        receive_order = self.received_final_count,
+                        recognition_id = ?recognition_id,
+                        is_current = ?is_current
+                    );
+                    let _entered = span.enter();
+                    tracing::info!("recognized segment received");
+                    self.session_event(event);
+                    tracing::info!("recognized segment handled");
+                } else {
+                    self.session_event(event);
+                }
+            }
             FromExtension::SetNativeConfig { config } => {
                 self.apply_config(config);
                 self.send(&ToExtension::NativeConfig { config: self.config.clone() });
@@ -988,7 +1023,10 @@ impl Core {
         match event {
             SessionEvent::Started => {
                 self.recording = true;
+                // A send is for the recording it was asked in, never for a later one.
+                self.send_after_stop = false;
                 self.last_char = None;
+                self.received_final_count = 0;
                 self.silence_stop_at = None;
                 self.stop_sent = false;
                 self.show_icon(IconState::Recording);
@@ -1052,6 +1090,7 @@ impl Core {
         }
         // Chrome ends a recognition after each utterance, so one recording yields several finals.
         // English words would run together ("helloworld"); Japanese needs no space.
+        let words = text;
         let spaced = match (self.last_char, text.chars().next()) {
             (Some(a), Some(b)) if a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric() => {
                 format!(" {text}")
@@ -1091,10 +1130,18 @@ impl Core {
             Err(e) => {
                 tracing::warn!(error = %e, "could not insert; copying instead");
                 self.errors.push("inject_failed");
-                if self.platform.copy_to_clipboard(text).is_ok() {
+                if self.platform.copy_unrecorded(text).is_ok() {
                     self.platform.tell(&t("native_notifyPasteManually"), MESSAGE_HOLD, true);
+                    return Put::Copied;
                 }
-                Put::Copied
+                // Neither typed nor copied: the words must not vanish without a word.
+                self.errors.push("copy_failed");
+                if self.can_keep() {
+                    self.keep(words);
+                    return Put::Kept;
+                }
+                self.platform.tell(&t("native_notifyWordsLost"), MESSAGE_HOLD, true);
+                Put::Refused
             }
         }
     }
@@ -1105,6 +1152,8 @@ impl Core {
                 tracing::warn!(error = %e, "could not save config.json");
                 self.errors.push("config_save_failed");
             }
+        } else if std::mem::take(&mut self.tell_unsaved) {
+            self.platform.tell(&t("native_notifyConfigUnreadable"), MESSAGE_HOLD, true);
         }
     }
 
@@ -1438,6 +1487,11 @@ pub fn run() -> Result<()> {
     let config_path = crate::paths::config_file();
     let (cfg, outcome) = config::load(&config_path);
     tracing::info!(?outcome, "config");
+    let save_to = config::save_path(&config_path, &outcome);
+    let unread = save_to.is_none();
+    if unread {
+        tracing::warn!("config.json could not be read; settings changed now are not saved");
+    }
 
     let (tx, rx) = mpsc::channel::<Event>();
     let accept_tx = tx.clone();
@@ -1463,7 +1517,10 @@ pub fn run() -> Result<()> {
 
     let core_platform = platform.clone();
     thread::spawn(move || {
-        let mut core = Core::new(core_platform.clone(), cfg, Some(config_path));
+        let mut core = Core::new(core_platform.clone(), cfg, save_to);
+        if unread {
+            core.config_was_unread();
+        }
         if let Some(url) = speech_page {
             core.set_speech_page(url);
         }
@@ -1505,14 +1562,27 @@ pub mod tests {
         pub autostart: Mutex<Option<Autostart>>,
         /// Switching starting at sign-in fails.
         pub autostart_fails: Mutex<bool>,
+        /// The clipboard cannot be written (another program holds it open).
+        pub copy_fails: Mutex<bool>,
     }
 
     impl FakePlatform {
         fn log(&self, s: String) {
             self.calls.lock().unwrap().push(s);
         }
+        /// The calls so far. A single-use launch address (`/b/<nonce>/`) reads as the page's own
+        /// (`/t/<token>/`), so the tests compare the page that was opened, not the nonce.
         pub fn take(&self) -> Vec<String> {
-            std::mem::take(&mut *self.calls.lock().unwrap())
+            let calls = std::mem::take(&mut *self.calls.lock().unwrap());
+            calls
+                .into_iter()
+                .map(|call| match call.find("/b/") {
+                    Some(i) if call.len() >= i + 3 + 33 => {
+                        format!("{}/t/0123456789abcdef0123456789abcdef{}", &call[..i], &call[i + 3 + 32..])
+                    }
+                    _ => call,
+                })
+                .collect()
         }
     }
 
@@ -1603,6 +1673,16 @@ pub mod tests {
         }
         fn copy_to_clipboard(&self, text: &str) -> Result<(), PlatformError> {
             self.log(format!("copy {}", text.len()));
+            if *self.copy_fails.lock().unwrap() {
+                return Err(PlatformError::Failed("the clipboard is busy".into()));
+            }
+            Ok(())
+        }
+        fn copy_unrecorded(&self, text: &str) -> Result<(), PlatformError> {
+            self.log(format!("copy unrecorded {}", text.len()));
+            if *self.copy_fails.lock().unwrap() {
+                return Err(PlatformError::Failed("the clipboard is busy".into()));
+            }
             Ok(())
         }
         fn os_description(&self) -> String {
@@ -2419,6 +2499,71 @@ pub mod tests {
     }
 
     #[test]
+    fn source_order_metadata_does_not_reorder_or_drop_received_segments() {
+        // tracing's callsite registry is shared by all tests. Exercise the actual log output
+        // in a fresh test process so concurrent subscriber-free tests cannot affect it.
+        const CHILD: &str = "VTYPE_ORDER_LOG_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "daemon::tests::source_order_metadata_does_not_reorder_or_drop_received_segments"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated log test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let writer = Capture(bytes.clone());
+        let subscriber =
+            tracing_subscriber::fmt().without_time().with_ansi(false).with_writer(move || writer.clone()).finish();
+        let mut h = Harness::new();
+        h.connect();
+        session(&mut h, json!({"kind":"started"}));
+        tracing::subscriber::with_default(subscriber, || {
+            for (source, current, text) in [(1, true, "甲"), (2, true, "丙"), (1, false, "乙")] {
+                h.ext(json!({
+                    "type":"session", "recognitionId": source, "isCurrent": current,
+                    "event":{"kind":"final","text": text}
+                }));
+            }
+        });
+        let injected: Vec<String> = h.fake.take().into_iter().filter(|c| c.starts_with("inject ")).collect();
+        assert_eq!(injected, vec!["inject 甲 Auto", "inject 丙 Auto", "inject 乙 Auto"]);
+        assert_eq!(h.core.received_final_count, 3);
+        session(&mut h, json!({"kind":"started"}));
+        assert_eq!(h.core.received_final_count, 0);
+        let log = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        let mut previous = 0;
+        for order in 1..=3 {
+            let marker = format!("receive_order={order}");
+            let at = log.find(&marker).expect("receive order missing from diagnostics");
+            assert!(at >= previous);
+            previous = at;
+            assert!(log.lines().any(|line| line.contains(&marker) && line.contains("inserted")));
+        }
+        assert!(log.contains("recognition_id=Some(1) is_current=Some(false)"));
+        for text in ["甲", "乙", "丙"] {
+            assert!(!log.contains(text), "recognized text must not be logged");
+        }
+    }
+
+    #[test]
     fn never_types_into_a_password_field() {
         let mut h = Harness::new();
         h.connect();
@@ -2610,8 +2755,91 @@ pub mod tests {
         *h.fake.inject.lock().unwrap() = Some(Err(PlatformError::Failed("x".into())));
         h.ext(json!({"type":"session","event":{"kind":"final","text":"abc"}}));
         let calls = h.fake.take();
-        assert!(calls.contains(&"copy 3".to_string()));
+        // Not the user's own "Copy": kept out of the clipboard history.
+        assert!(calls.contains(&"copy unrecorded 3".to_string()), "{calls:?}");
+        assert!(!calls.contains(&"copy 3".to_string()), "{calls:?}");
         assert!(calls.contains(&format!("tell {} 6s notify=true", t("native_notifyPasteManually"))));
+    }
+
+    #[test]
+    fn words_that_can_be_neither_typed_nor_copied_are_kept() {
+        let mut h = Harness::new();
+        h.connect();
+        *h.fake.inject.lock().unwrap() = Some(Err(PlatformError::Failed("x".into())));
+        *h.fake.copy_fails.lock().unwrap() = true;
+        session(&mut h, json!({"kind":"final","text":"abc"}));
+        let calls = h.fake.take();
+        assert!(calls.contains(&"kept abc".to_string()), "{calls:?}");
+        assert!(!calls.contains(&format!("tell {} 6s notify=true", t("native_notifyPasteManually"))), "{calls:?}");
+        assert_eq!(h.core.kept, "abc");
+        // "Insert" failing the same way does not throw the kept words away.
+        kept_button(&mut h, KeptButton::Insert);
+        assert_eq!(h.core.kept, "abc");
+        assert_eq!(h.fake.take().last().map(String::as_str), Some("kept abc"));
+    }
+
+    #[test]
+    fn words_that_can_be_neither_typed_nor_copied_nor_kept_are_told_about() {
+        let mut h = Harness::new();
+        h.connect();
+        *h.fake.cannot_keep.lock().unwrap() = true;
+        *h.fake.inject.lock().unwrap() = Some(Err(PlatformError::Failed("x".into())));
+        *h.fake.copy_fails.lock().unwrap() = true;
+        session(&mut h, json!({"kind":"final","text":"abc"}));
+        let calls = h.fake.take();
+        // Not "could not copy" alone: the words were neither typed nor copied, and are gone.
+        assert!(calls.contains(&format!("tell {} 6s notify=true", t("native_notifyWordsLost"))), "{calls:?}");
+        assert_ne!(t("native_notifyWordsLost"), "native_notifyWordsLost");
+        assert!(!calls.contains(&format!("tell {} 6s notify=true", t("native_notifyPasteManually"))), "{calls:?}");
+        assert!(!calls.iter().any(|c| c.starts_with("kept")), "{calls:?}");
+    }
+
+    #[test]
+    fn settings_that_cannot_be_saved_because_the_file_was_unread_are_told_about_once() {
+        let mut h = Harness::new();
+        h.core.config_was_unread();
+        h.cli(Request::SetConfig { config: NativeConfig { hotkey: Some("Ctrl+Alt+V".into()), ..Default::default() } });
+        let told = format!("tell {} 6s notify=true", t("native_notifyConfigUnreadable"));
+        assert_ne!(t("native_notifyConfigUnreadable"), "native_notifyConfigUnreadable");
+        assert_eq!(h.fake.take().iter().filter(|c| **c == told).count(), 1);
+        h.cli(Request::SetConfig { config: NativeConfig::default() });
+        assert!(!h.fake.take().contains(&told));
+    }
+
+    #[test]
+    fn nothing_is_told_about_saving_when_the_file_was_read() {
+        let mut h = Harness::new();
+        h.cli(Request::SetConfig { config: NativeConfig::default() });
+        assert!(!h.fake.take().iter().any(|c| c.contains(&t("native_notifyConfigUnreadable"))));
+    }
+
+    #[test]
+    fn a_send_asked_for_before_the_page_went_away_is_not_pressed_after_the_next_recording() {
+        let mut h = Harness::new();
+        recording(&mut h);
+        h.core.handle(Event::Platform(PlatformEvent::MicButton(MicButton::Send)));
+        // The page goes away before its recording ends: no "ended" comes.
+        h.core.handle(Event::Closed { conn: 1 });
+        // A new page, and a recording of its own.
+        recording(&mut h);
+        session(&mut h, json!({"kind":"final","text":"hello"}));
+        session(&mut h, json!({"kind":"ended","reason":"user"}));
+        let calls = h.fake.take();
+        assert!(calls.contains(&"inject hello Auto".to_string()), "{calls:?}");
+        assert!(!calls.iter().any(|c| c.starts_with("keys")), "{calls:?}");
+    }
+
+    #[test]
+    fn a_send_left_over_from_a_lost_ending_is_dropped_when_the_next_recording_starts() {
+        let mut h = Harness::new();
+        recording(&mut h);
+        h.core.handle(Event::Platform(PlatformEvent::MicButton(MicButton::Send)));
+        // The page says the recording is over without its "ended", then records again.
+        h.ext(json!({"type":"state","mode":"normal","recording":false}));
+        session(&mut h, json!({"kind":"started"}));
+        session(&mut h, json!({"kind":"final","text":"hello"}));
+        session(&mut h, json!({"kind":"ended","reason":"user"}));
+        assert!(!h.fake.take().iter().any(|c| c.starts_with("keys")));
     }
 
     #[test]

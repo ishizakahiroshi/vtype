@@ -9,7 +9,9 @@ v0.2.0 の提出時に使う下書き。**v0.1.0 の審査が終わるまでは�
 v0.1.0 からの変更点:
 
 - 入力モード（通常 / 英語 / カタカナ）と置き換え表。認識した文字をパッケージ内の辞書でカタカナへ変換し、
-  利用者が登録した「A を B にする」の組を当てる。どちらもブラウザの中だけで行う
+  利用者が登録した「A を B にする」の組を当てる。どちらもブラウザの中だけで行う。辞書のフォルダ `dict/` には、
+  読みに使う kuromoji のライセンス（`LICENSE-kuromoji.txt`・`NOTICE.md`）と、一緒に同梱した MIT の
+  ライブラリ 2 つのライセンス（`LICENSE-async.txt`・`LICENSE-doublearray.txt`）も入れている
 - 不具合の報告: 設定ページの「報告フォームを開く」は GitHub の新しい issue の入力画面を、版・OS・
   ブラウザ名を埋めて新しいタブで開くだけで、自動では何も送らない
 
@@ -25,8 +27,8 @@ Web ページのテキスト入力欄へ、音声で文字を入力すること�
 `offscreen` / `storage` / content script の `http://*/*` と `https://*/*` の説明は v0.1.0 と同じ文を使う。
 権限は増えない。`storage` の説明にだけ次を足す:
 
-- `storage` の保存項目に、入力モード（`inputMode`）と置き換え表（`replacements`・`chrome.storage.local`）を
-  足します
+- `storage` の保存項目に、入力モード（`inputMode`）、置き換え表（`replacements`・`chrome.storage.local`）、
+  日本語の語と語の間の不要な空白を除去するかどうか（`removeJapaneseSpaces`。既定は除去する）を足します
 
 ## データ取り扱い
 

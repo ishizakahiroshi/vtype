@@ -24,6 +24,9 @@ struct Focus {
     is_password: Option<bool>,
     /// Whether it is an editable text field (what the clear button may empty).
     is_text_field: Option<bool>,
+    /// Whether the focused accessible element is a terminal (`Role::Terminal`), which pastes with
+    /// Ctrl+Shift+V rather than Ctrl+V.
+    is_terminal: bool,
     /// Which element that answer is about (bus name and path).
     item: Option<(String, String)>,
 }
@@ -53,6 +56,7 @@ impl Tracker {
             f.status = status;
             f.is_password = None;
             f.is_text_field = None;
+            f.is_terminal = false;
         });
         if let Err(e) = spawned {
             set_status(&self.focus, &format!("unavailable: {e}"));
@@ -62,6 +66,10 @@ impl Tracker {
     pub fn field(&self) -> FieldInfo {
         let f = self.focus.lock().unwrap_or_else(|e| e.into_inner());
         FieldInfo { is_password: f.is_password, caret_rect: None, app_id: None, is_text_field: f.is_text_field }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        self.focus.lock().unwrap_or_else(|e| e.into_inner()).is_terminal
     }
 
     pub fn status(&self) -> String {
@@ -102,7 +110,9 @@ async fn listen(focus: Arc<Mutex<Focus>>) -> Result<(), atspi::AtspiError> {
             let role = role_of(&conn, &changed).await;
             let mut f = focus.lock().unwrap_or_else(|e| e.into_inner());
             f.is_password = role.as_ref().map(|r| *r == Role::PasswordText);
-            f.is_text_field = role.as_ref().map(|r| matches!(r, Role::Text | Role::Entry | Role::PasswordText));
+            f.is_text_field =
+                role.as_ref().map(|r| matches!(r, Role::Text | Role::Entry | Role::PasswordText | Role::Terminal));
+            f.is_terminal = role.as_ref().is_some_and(|r| *r == Role::Terminal);
             f.item = Some(item);
         } else {
             // Focus left an element. The next one may already have said it has it (the order
@@ -111,6 +121,7 @@ async fn listen(focus: Arc<Mutex<Focus>>) -> Result<(), atspi::AtspiError> {
             if f.item.as_ref() == Some(&item) {
                 f.is_password = None;
                 f.is_text_field = None;
+                f.is_terminal = false;
                 f.item = None;
             }
         }

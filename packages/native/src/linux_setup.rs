@@ -216,11 +216,79 @@ pub fn keysym_batches(keysyms: &[u32], spare: usize) -> Vec<Vec<u32>> {
 
 pub const XK_RETURN: u32 = 0xff0d;
 pub const XK_TAB: u32 = 0xff09;
+pub const XK_SHIFT_L: u32 = 0xffe1;
 pub const XK_CONTROL_L: u32 = 0xffe3;
 pub const XK_V: u32 = 0x0076;
 pub const XK_A: u32 = 0x0061;
 pub const XK_C: u32 = 0x0063;
 pub const XK_BACKSPACE: u32 = 0xff08;
+
+/// Whether an X11 `WM_CLASS` property (`instance\0class\0`) belongs to a terminal emulator that
+/// expects Ctrl+Shift+V rather than Ctrl+V for pasting.
+pub fn is_terminal_wm_class(wm_class: &str) -> bool {
+    wm_class.split('\0').map(|s| s.trim().to_ascii_lowercase()).any(|token| {
+        matches!(
+            token.as_str(),
+            "qterminal"
+                | "gnome-terminal"
+                | "gnome-terminal-server"
+                | "org.gnome.terminal"
+                | "kgx"
+                | "org.gnome.console"
+                | "ptyxis"
+                | "org.gnome.ptyxis"
+                | "xfce4-terminal"
+                | "lxterminal"
+                | "mate-terminal"
+                | "konsole"
+                | "kitty"
+                | "alacritty"
+                | "wezterm"
+                | "org.wezfurlong.wezterm"
+                | "foot"
+                | "tilix"
+                | "terminator"
+                | "urxvt"
+                | "rxvt"
+                | "xterm"
+                | "uxterm"
+                | "sakura"
+                | "st"
+                | "st-256color"
+                | "ghostty"
+                | "com.mitchellh.ghostty"
+        )
+    })
+}
+
+/// On X11, many terminal emulators (such as QTerminal, Alacritty, Kitty, xterm) do not expose
+/// `Role::Terminal` over AT-SPI and instead report a container role like `page tab`, which would
+/// make AT-SPI say `Some(false)` and divert speech to the kept-words bubble. When the active X11
+/// window's `WM_CLASS` is a known terminal, treat it as a text field.
+pub fn resolve_x11_text_field(atspi_is_text_field: Option<bool>, active_is_terminal: bool) -> Option<bool> {
+    if active_is_terminal {
+        Some(true)
+    } else {
+        atspi_is_text_field
+    }
+}
+
+/// Whether an X11 `WM_CLASS` property (`instance\0class\0`) belongs to vtype's hidden Chrome
+/// speech window (`--app=http://127.0.0.1:<port>/.../<token>/speech`). The settings window uses
+/// `_settings` and normal Chrome windows have no `127.0.0.1__` prefix, so neither matches.
+pub fn is_speech_chrome_wm_class(wm_class: &str) -> bool {
+    let mut is_chrome = false;
+    let mut is_speech_app = false;
+    for token in wm_class.split('\0').map(|s| s.trim().to_ascii_lowercase()) {
+        if token.contains("chrome") || token.contains("chromium") {
+            is_chrome = true;
+        }
+        if token.starts_with("127.0.0.1__") && token.ends_with("_speech") {
+            is_speech_app = true;
+        }
+    }
+    is_chrome && is_speech_app
+}
 
 #[cfg(test)]
 mod tests {
@@ -327,5 +395,34 @@ mod tests {
         assert_eq!(keysym_batches(&[1, 2, 1, 3, 2, 4], 2), vec![vec![1, 2, 1], vec![3, 2], vec![4]]);
         assert_eq!(keysym_batches(&[5, 5, 5], 1), vec![vec![5, 5, 5]]);
         assert!(keysym_batches(&[], 4).is_empty());
+    }
+
+    #[test]
+    fn identifies_terminal_wm_classes() {
+        assert!(is_terminal_wm_class("qterminal\0qterminal\0"));
+        assert!(is_terminal_wm_class("gnome-terminal-server\0Gnome-terminal\0"));
+        assert!(is_terminal_wm_class("Alacritty\0Alacritty\0"));
+        assert!(is_terminal_wm_class("org.wezfurlong.wezterm\0org.wezfurlong.wezterm\0"));
+        assert!(!is_terminal_wm_class("google-chrome\0Google-chrome\0"));
+        assert!(!is_terminal_wm_class("code\0Code\0"));
+        assert!(!is_terminal_wm_class(""));
+    }
+
+    #[test]
+    fn active_x11_terminal_overrides_non_text_atspi_role() {
+        assert_eq!(resolve_x11_text_field(Some(false), true), Some(true));
+        assert_eq!(resolve_x11_text_field(None, true), Some(true));
+        assert_eq!(resolve_x11_text_field(Some(false), false), Some(false));
+        assert_eq!(resolve_x11_text_field(Some(true), false), Some(true));
+        assert_eq!(resolve_x11_text_field(None, false), None);
+    }
+
+    #[test]
+    fn identifies_hidden_speech_chrome_wm_class() {
+        assert!(is_speech_chrome_wm_class("127.0.0.1__b_5ac7dd62ce0fd9f14e2ae4be569619eb_speech\0Google-chrome\0"));
+        assert!(is_speech_chrome_wm_class("127.0.0.1__t_0123456789abcdef_speech\0Chromium\0"));
+        assert!(!is_speech_chrome_wm_class("127.0.0.1__b_78ad36b36424cdc69ffee4f2c5f50456_settings\0Google-chrome\0"));
+        assert!(!is_speech_chrome_wm_class("google-chrome\0Google-chrome\0"));
+        assert!(!is_speech_chrome_wm_class("qterminal\0qterminal\0"));
     }
 }

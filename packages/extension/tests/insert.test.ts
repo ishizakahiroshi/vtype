@@ -477,6 +477,22 @@ describe("[C7d 4] live insert into contenteditable goes through execCommand", ()
     expect(host.textContent).toBe("draft spoken words");
   });
 
+  it("an empty update after a commit leaves the committed text alone", async () => {
+    // Chrome's empty final during silence, or a replacement rule that removes the whole word,
+    // reaches the session as update(""): it must remove the interim, not write the text again.
+    stubExecCommand(editorLikeInsertText);
+    const host = pick(mount(`<div id="f" contenteditable="true" tabindex="0"></div>`), "#f");
+    host.focus();
+    const live = beginLiveInsert(host);
+    expect(await live.update("a")).toEqual({ ok: true });
+    expect(await live.commit("Hello.")).toEqual({ ok: true });
+    expect(await live.update("")).toEqual({ ok: true });
+    expect(host.textContent).toBe("Hello.");
+    expect(await live.update("next")).toEqual({ ok: true });
+    expect(await live.update("")).toEqual({ ok: true });
+    expect(host.textContent).toBe("Hello.");
+  });
+
   it("falls back to a Range when the browser has no execCommand", async () => {
     stubExecCommand(undefined);
     const insertNode = vi.spyOn(Range.prototype, "insertNode");
@@ -507,6 +523,42 @@ describe("[C7d 5] live insert waits for the IME", () => {
     expect(await first).toEqual({ ok: true });
     expect(await second).toEqual({ ok: true });
     expect(input.value).toBe("early words"); // the latest state, written once
+  });
+
+  it("results that pile up behind the IME are written in order, each with its own text", async () => {
+    vi.useFakeTimers();
+    const input = pick<HTMLInputElement>(mount(`<input id="f" type="text" value="">`), "#f");
+    startCompositionTracking(document);
+    const live = beginLiveInsert(input);
+    input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, composed: true }));
+    const first = live.commit("S1");
+    const between = live.update("I2");
+    const second = live.commit("S2");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(input.value).toBe("");
+    input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, composed: true }));
+    await vi.advanceTimersByTimeAsync(5);
+    expect(await first).toEqual({ ok: true });
+    expect(await between).toEqual({ ok: true });
+    expect(await second).toEqual({ ok: true });
+    expect(input.value).toBe("S1S2"); // both segments are in the field, in the order heard
+    expect(live.committedText).toBe("S1S2");
+  });
+
+  it("queued results give up together when the composition never ends", async () => {
+    vi.useFakeTimers();
+    const input = pick<HTMLInputElement>(mount(`<input id="f" type="text" value="">`), "#f");
+    startCompositionTracking(document);
+    const live = beginLiveInsert(input, { compositionTimeoutMs: 100 });
+    input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, composed: true }));
+    const first = live.commit("one");
+    const second = live.commit("two");
+    await vi.advanceTimersByTimeAsync(150);
+    expect(await first).toEqual({ ok: false, reason: "composition-timeout" });
+    expect(await second).toEqual({ ok: false, reason: "composition-timeout" });
+    expect(input.value).toBe("");
+    expect(live.committedText).toBe("");
+    input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, composed: true }));
   });
 
   it("gives up if the composition never ends", async () => {

@@ -17,7 +17,7 @@ What it does:
 - A shortcut that works from any app, and a tray icon
 - Input modes (normal / English / katakana) that stay until you change them
 - A replacement table: "when it hears A, write B"
-- Nothing is typed into password fields
+- Nothing is typed into password fields that Windows reports as password fields, nor into the sign-in and credential screens. Where the system cannot say what kind of field it is (an app that does not report its fields), and for a password asked for inside a terminal (sudo and the like), vtype cannot tell and types
 - No account, no time limit, no paid plan
 
 Where your voice goes:

@@ -26,6 +26,7 @@ import css from "../ui/styles.css?raw";
 import { createPanel, type Panel } from "../ui/panel";
 import { createTrigger } from "../ui/toolbar";
 import { NO_OFFSET, type MicOffset } from "../shared/settings";
+import { createStartGuard, type StartGuard } from "./visibility";
 
 /** How long the pointer must rest on the mic before the panel opens (a pass-over must not open it). */
 export const OPEN_DELAY_MS = 350;
@@ -114,6 +115,12 @@ export interface AnchorOptions {
    * there", which puts every mic where vtype has always put it.
    */
   elementsAt?: (x: number, y: number) => readonly Element[];
+  /**
+   * Whether a press on one of our controls may start a recording: the control has to have
+   * been fully visible and in place for a while (content/visibility.ts). The anchor tells it
+   * which controls exist and when they move. Default: IntersectionObserver v2 of `doc`.
+   */
+  startGuard?: StartGuard;
 }
 
 export interface Anchor {
@@ -142,6 +149,17 @@ export interface Anchor {
   readonly fields: readonly Element[];
   /** C7h: which spot each mic ended up in (for tests and for looking at what happened). */
   spotOf(field: Element): MicSpot | null;
+  /**
+   * Whether a recording may start now. Asked about the control being pressed (a thin mic or
+   * the panel's mic); with no press going on (the `hover` setting opened the panel by itself),
+   * about the current field's thin mic. Stopping never asks.
+   */
+  mayStart(): boolean;
+  /**
+   * Milliseconds until mayStart() turns true if nothing changes (0: it is true now), or null
+   * when waiting will not help. Asked about the same control as mayStart().
+   */
+  startWait(): number | null;
   /**
    * C7h: look at the page again and decide where each mic goes. For when the page itself
    * changed (a button appeared beside a field); scrolling does not need it, because a field and
@@ -192,6 +210,9 @@ interface MicEntry {
   spot: number;
   /** C7h: the spot has to be decided at the next placement (a new mic, a resized field). */
   decide: boolean;
+  /** Which way the panel opened at the last placement (a flip moves the panel's mic). */
+  flipX: boolean;
+  flipY: boolean;
 }
 
 function defaultHoverCapable(doc: Document): () => boolean {
@@ -296,6 +317,9 @@ export function createAnchor(options: AnchorOptions = {}): Anchor {
   const onOffsetChange = options.onOffsetChange;
   const canAutoClose = options.canAutoClose;
   const canSwitchTarget = options.canSwitchTarget;
+  const startGuard = options.startGuard ?? createStartGuard({ doc });
+  /** The control a press is being handled for right now (only during that press). */
+  let pressed: Element | null = null;
 
   let host: HTMLElement | null = null;
   let root: ShadowRoot | null = null;
@@ -435,13 +459,23 @@ export function createAnchor(options: AnchorOptions = {}): Anchor {
       // A recording is running elsewhere: the press still reaches the controller (it stops
       // that recording), but the panel stays with the field being dictated into.
       if (!maySwitchTo(entry)) {
-        onMicPress?.();
+        pressOn(entry.mic, onMicPress);
         return;
       }
       setTarget(entry.field);
     }
-    onMicPress?.();
+    pressOn(entry.mic, onMicPress);
     setOpen(true);
+  }
+
+  /** Run `handler` for a press on `control`, so that mayStart() asks about that control. */
+  function pressOn(control: Element, handler: (() => void) | undefined): void {
+    pressed = control;
+    try {
+      handler?.();
+    } finally {
+      pressed = null;
+    }
   }
 
   // ---- dragging the mic aside (C7f) ------------------------------------------------------
@@ -540,6 +574,20 @@ export function createAnchor(options: AnchorOptions = {}): Anchor {
       ui = createPanel({ doc });
       panel = ui.element;
       root.append(style, panel);
+      // The panel's own mic starts recordings too. Its click runs panel.onMic; the press is
+      // marked around it (capture on the panel runs first, bubbling on the panel runs last).
+      const record = ui.toolbar.micButton;
+      startGuard.watch(record);
+      panel.addEventListener(
+        "click",
+        (e) => {
+          if (e.composedPath().includes(record)) pressed = record;
+        },
+        true,
+      );
+      panel.addEventListener("click", () => {
+        pressed = null;
+      });
     }
     if (!host.isConnected) doc.documentElement.append(host);
   }
@@ -563,6 +611,8 @@ export function createAnchor(options: AnchorOptions = {}): Anchor {
       observer: null,
       spot: 0,
       decide: true,
+      flipX: false,
+      flipY: false,
     };
     box.addEventListener("pointerenter", (e) => onBoxEnter(entry, e as PointerEvent));
     box.addEventListener("pointerleave", (e) => onBoxLeave(entry, e as PointerEvent));
@@ -575,6 +625,7 @@ export function createAnchor(options: AnchorOptions = {}): Anchor {
     mic.addEventListener("pointercancel", (e) => {
       endDrag(e as PointerEvent);
     });
+    startGuard.watch(mic);
     return entry;
   }
 
@@ -631,6 +682,8 @@ export function createAnchor(options: AnchorOptions = {}): Anchor {
     previous?.box.classList.remove("open");
     target = field;
     const entry = current();
+    // The panel (and its mic) is about to be somewhere else on screen.
+    if (ui !== null) startGuard.moved(ui.toolbar.micButton);
     if (entry !== null && panel !== null) {
       entry.box.append(panel); // the panel always sits after the mic of the field it serves
       ui?.setTrigger(entry.mic);
@@ -732,16 +785,27 @@ export function createAnchor(options: AnchorOptions = {}): Anchor {
     let y = chosen.y + offset.y;
     if (vw > 0) x = Math.min(Math.max(x, VIEWPORT_MARGIN_PX), vw - MIC_SIZE_PX - VIEWPORT_MARGIN_PX);
     if (vh > 0) y = Math.min(Math.max(y, 0), vh - MIC_SIZE_PX);
-    entry.box.style.left = `${Math.round(x)}px`;
-    entry.box.style.top = `${Math.round(y)}px`;
+    const left = `${Math.round(x)}px`;
+    const top = `${Math.round(y)}px`;
+    const boxMoved = entry.box.style.left !== left || entry.box.style.top !== top;
+    entry.box.style.left = left;
+    entry.box.style.top = top;
     // The panel opens below-right of the mic; flip it when that would leave the viewport.
     const onPanel = entry.field === target && panel !== null && !panel.hidden;
     const panelHeight = onPanel && panel !== null ? panel.getBoundingClientRect().height : 0;
-    entry.box.classList.toggle("flip-x", vw > 0 && x + PANEL_WIDTH_PX > vw - VIEWPORT_MARGIN_PX);
-    entry.box.classList.toggle(
+    const flipX = entry.box.classList.toggle("flip-x", vw > 0 && x + PANEL_WIDTH_PX > vw - VIEWPORT_MARGIN_PX);
+    const flipY = entry.box.classList.toggle(
       "flip-y",
       vh > 0 && y + MIC_SIZE_PX + (panelHeight || PANEL_HEIGHT_ESTIMATE_PX) > vh - VIEWPORT_MARGIN_PX,
     );
+    // A control that has just moved may have been slid under the pointer: a press on it must
+    // not start a recording until it has stayed put for a while (content/visibility.ts).
+    if (boxMoved) startGuard.moved(entry.mic);
+    if (entry.field === target && ui !== null && (boxMoved || flipX !== entry.flipX || flipY !== entry.flipY)) {
+      startGuard.moved(ui.toolbar.micButton);
+    }
+    entry.flipX = flipX;
+    entry.flipY = flipY;
     entry.box.hidden = false;
     entry.visible = true;
   }
@@ -891,6 +955,14 @@ export function createAnchor(options: AnchorOptions = {}): Anchor {
       const entry = entries.get(field);
       return entry === undefined ? null : (MIC_SPOTS[entry.spot] ?? MIC_SPOTS[0]);
     },
+    mayStart(): boolean {
+      const control = pressed ?? current()?.mic ?? null;
+      return control !== null && startGuard.allows(control);
+    },
+    startWait(): number | null {
+      const control = pressed ?? current()?.mic ?? null;
+      return control === null ? null : startGuard.wait(control);
+    },
     remeasure,
     setMics,
     setOffset(next: MicOffset): void {
@@ -915,6 +987,7 @@ export function createAnchor(options: AnchorOptions = {}): Anchor {
       wanted = new Set();
       stopTrackingIfIdle();
       ui?.destroy();
+      startGuard.dispose();
       host?.remove();
     },
   };

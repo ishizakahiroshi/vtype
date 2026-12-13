@@ -123,7 +123,8 @@ please tell me in an [issue](https://github.com/ishizakahiroshi/vtype/issues).
 - Words said while no text field has the cursor are not typed into whatever is in front: they
   wait in a bubble above the mic, with **Copy** and **Insert** (click a field, then Insert)
 - Nothing is typed into password fields (on Linux, wherever the desktop's accessibility service
-  can tell that it is one)
+  can tell that it is one). Where the system cannot say what kind of field it is, and in
+  password prompts inside a terminal, vtype cannot tell and types
 - Experimental, off by default (Windows and macOS): a mic beside the text field you are in
 
 ### The first time

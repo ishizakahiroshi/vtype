@@ -446,11 +446,12 @@ export function beginLiveInsert(field: Element, options: InsertOptions = {}): Li
 
   function write(): void {
     if (isTextControl(field)) writeTextControl();
-    else writeEditable(interim === "" ? confirmed : interim);
+    // An empty interim removes the one shown (as writeTextControl does); the confirmed text is
+    // already in the field and must not be written again.
+    else writeEditable(interim);
   }
 
-  async function apply(): Promise<LiveResult> {
-    if (!active) return { ok: false, reason: "ended" };
+  function refusal(): LiveResult | null {
     if (!field.isConnected) {
       active = false;
       return { ok: false, reason: "disconnected" };
@@ -459,24 +460,65 @@ export function beginLiveInsert(field: Element, options: InsertOptions = {}): Li
       active = false;
       return { ok: false, reason: "not-a-target" };
     }
-    if (isComposing(field)) {
-      // Never rewrite the field in the middle of an IME composition (C6). The state written
-      // afterwards is the latest one, so waiting callers coalesce.
-      if (!(await waitForCompositionEnd(field, timeoutMs))) return { ok: false, reason: "composition-timeout" };
+    return null;
+  }
+
+  /**
+   * Write the current state. Synchronous unless an IME composition is in progress (C6): then it
+   * waits for the composition to end, until `deadline` (set when the write was asked for).
+   */
+  function apply(deadline: number): LiveResult | Promise<LiveResult> {
+    const refused = refusal();
+    if (refused !== null) return refused;
+    if (!isComposing(field)) {
+      write();
+      return { ok: true };
+    }
+    return waitForCompositionEnd(field, Math.max(0, deadline - Date.now())).then((ended): LiveResult => {
+      if (!ended) return { ok: false, reason: "composition-timeout" };
       // `active` is not re-checked here on purpose: a write that was legitimate when it was
       // asked for still lands after the composition ends, even if the user stopped recognition
       // while the IME was busy. Otherwise that text would be lost.
-      if (!field.isConnected) {
-        active = false;
-        return { ok: false, reason: "disconnected" };
+      const again = refusal();
+      if (again !== null) return again;
+      write();
+      return { ok: true };
+    });
+  }
+
+  // update and commit run one after another in call order, and each sets the state it writes
+  // only when its turn comes. Results that arrive while an IME composition holds the field
+  // then land in the order they were heard, each with its own text (a commit must not write
+  // a later update's text and then record its own segment as written). With nothing waiting,
+  // a request runs at once, synchronously.
+  let pending = 0;
+  let tail: Promise<unknown> = Promise.resolve();
+
+  function enqueue(step: () => LiveResult | Promise<LiveResult>): Promise<LiveResult> {
+    pending += 1;
+    const start = (): LiveResult | Promise<LiveResult> => {
+      let out: LiveResult | Promise<LiveResult>;
+      try {
+        out = step();
+      } catch (error) {
+        pending -= 1;
+        throw error;
       }
-      if (resolveTarget(field) !== field) {
-        active = false;
-        return { ok: false, reason: "not-a-target" };
+      if (out instanceof Promise) {
+        return out.finally(() => {
+          pending -= 1;
+        });
       }
-    }
-    write();
-    return { ok: true };
+      pending -= 1;
+      return out;
+    };
+    const run: Promise<LiveResult> =
+      pending === 1 ? new Promise<LiveResult>((resolve) => resolve(start())) : tail.then(start);
+    tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   anchorNow();
@@ -492,22 +534,33 @@ export function beginLiveInsert(field: Element, options: InsertOptions = {}): Li
     get committedText() {
       return confirmed;
     },
-    async update(next: string): Promise<LiveResult> {
-      interim = next;
-      return apply();
+    update(next: string): Promise<LiveResult> {
+      if (!active) return Promise.resolve<LiveResult>({ ok: false, reason: "ended" });
+      const deadline = Date.now() + timeoutMs;
+      return enqueue(() => {
+        interim = next;
+        return apply(deadline);
+      });
     },
-    async commit(segment: string): Promise<LiveResult> {
+    commit(segment: string): Promise<LiveResult> {
+      if (!active) return Promise.resolve<LiveResult>({ ok: false, reason: "ended" });
+      const deadline = Date.now() + timeoutMs;
       // The segment becomes part of the confirmed text; the next interim follows it.
-      interim = segment;
-      const result = await apply();
-      if (result.ok) {
-        confirmed += segment;
-        interim = "";
-        if (anchor.kind === "editable") anchor.interimLength = 0;
-      } else {
-        interim = "";
-      }
-      return result;
+      const settle = (result: LiveResult): LiveResult => {
+        if (result.ok) {
+          confirmed += segment;
+          interim = "";
+          if (anchor.kind === "editable") anchor.interimLength = 0;
+        } else {
+          interim = "";
+        }
+        return result;
+      };
+      return enqueue(() => {
+        interim = segment;
+        const result = apply(deadline);
+        return result instanceof Promise ? result.then(settle) : settle(result);
+      });
     },
     resync(): void {
       confirmed = "";

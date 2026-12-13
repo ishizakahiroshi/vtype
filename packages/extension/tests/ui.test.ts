@@ -295,6 +295,19 @@ describe("stylesheet", () => {
     expect(css).toMatch(/\.panel\.processing\s*\{[^}]*animation:\s*vt-processing-pulse 1400ms/);
   });
 
+  it("the controls that start a recording are never drawn transparent (start guard)", () => {
+    // IntersectionObserver v2 counts anything below opacity 1 as not visible, which would make
+    // the mic refuse every press. Faintness has to come from colours instead.
+    const code = css.replace(/\/\*[\s\S]*?\*\//g, "");
+    for (const m of code.matchAll(/opacity:\s*([0-9.]+)/g)) {
+      const before = code.slice(0, m.index);
+      const open = before.lastIndexOf("{");
+      const selector = before.slice(before.lastIndexOf("}", open) + 1, open).trim();
+      if (/\.clear/.test(selector) || /\.transcript/.test(selector)) continue; // not a start control
+      expect(`${selector} -> ${m[1]}`).toMatch(/-> 1$/);
+    }
+  });
+
   it("prefers-reduced-motion turns every animation off", () => {
     const code = css.replace(/\/\*[\s\S]*?\*\//g, "");
     const at = code.indexOf("@media (prefers-reduced-motion: reduce)");

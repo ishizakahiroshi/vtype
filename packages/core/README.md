@@ -87,7 +87,8 @@ through `createVoiceInput`.** If you create the engines separately, pass your ow
 
 Browser engine (ported from many-ai-cli `voice.ts`).
 
-Options: `lang` (string or function, **required**), `SpeechRecognition?` (constructor to inject;
+Options: `lang` (string or function, **required**), `removeJapaneseSpaces?` (boolean or function,
+default `true`; see contract note 9), `SpeechRecognition?` (constructor to inject;
 `null` = missing), `navigator?`, `isChromium?`, `stuckTimeoutMs?` (20000),
 `diagnosticEventLimit?` (80), `getAppVersion?` (for the diagnostic report).
 
@@ -167,6 +168,11 @@ support options. Members: `start()`, `stop()`, `stopForVoiceInput(): Promise<boo
 `appLangToRecognitionLang(lang)`, `buildTranscribeUrl(endpoint, token?, param?)`,
 `graceSecondsToSilenceMs(raw, defaultSec)`, `prepareBaseText(value)`, `joinTranscript(base, text)`,
 `encodeWavPcm16(chunks, sourceRate, targetRate)`, plus the timing and threshold constants.
+`removeJapaneseSpaces(text)`, `isJapaneseLang(lang)` and `isJapaneseChar(char)` are the pure
+functions behind the recognizer's `removeJapaneseSpaces` option (contract note 9).
+`transformTranscript` / `transformTranscriptSync` (input modes and the replacement table) take
+`removeJapaneseSpaces?` too: pass the recognizer's value (Japanese only) so that a replacement
+written with the spaces (`ブイ タイプ`) still matches; spaces in a replacement's `to` are kept.
 
 ## Driving an existing UI unchanged (many-ai-cli)
 
@@ -282,12 +288,24 @@ wh.on('stop', () => { setProcessingLook(false); hideVoiceBar(); set_voiceActive(
    `vi` → `vi-VN`, else `en-US`, empty → `ja`). Other hosts should pass their own `lang`.
 5. **Version.** `package.json` says `0.0.1`, which is already taken on npm by the name
    reservation. It must be bumped before any publish.
-6. **Empty transcripts are passed through.** The browser engine emits results exactly as Chrome
-   delivers them, including an empty final transcript during silence. Filter them in the host
-   if you do not want them.
+6. **Empty transcripts are passed through.** The browser engine emits results as Chrome delivers
+   them (see note 9 for the one change it makes), including an empty final transcript during
+   silence. Filter them in the host if you do not want them.
 7. **Whisper cancel during transcription reports twice.** `cancel()` emits `stop {reason:'cancel'}`
    at once. The aborted request then emits `error {cancelled:true}` and a second
    `stop {reason:'cancel'}`, as `voice-whisper.ts` did (it dispatched `voiceinput:stopped` twice).
 8. **Whisper worklet.** The recorder worklet module is not shipped here. Pass
    `recorderWorklet` to use the AudioWorklet path; otherwise the ScriptProcessor fallback of
    the source is used.
+9. **Japanese spaces are removed by default.** Some recognition paths put a half-width space
+   between the words of a Japanese result (`音声 入力 テスト`). With `removeJapaneseSpaces` on
+   (the default) and a Japanese language (`ja` / `ja-*`, taken from the recognition instance that
+   produced the result), `result.transcript` has every run of half-width spaces removed that
+   touches a Japanese character (kanji, kana and their punctuation) with a character on its other
+   side: `音声入力テスト`, `GitHub の 設定` → `GitHubの設定`, `Windows 11 を` → `Windows 11を`,
+   `12 月 1 日` → `12月1日`. Spaces between words that are not Japanese (`Visual Studio Code`),
+   full-width spaces, line breaks, tabs and spaces at either end stay; nothing is trimmed or
+   normalized otherwise. Interim and final results get the same rule. Other languages are never
+   changed. The option may be a function, read on every result. Pass `false` for the transcript
+   exactly as Chrome delivers it, which is what versions without the option emitted. Whisper and
+   the hotword listener are not affected.

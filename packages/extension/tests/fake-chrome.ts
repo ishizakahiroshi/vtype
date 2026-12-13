@@ -197,9 +197,11 @@ export class FakeChromeHub {
         },
       },
       // The language comes from the offscreen document (mode-aware); normal mode is ja-JP here.
-      createRecognizer: (lang) =>
+      // So does the Japanese spaces setting, from the open session.
+      createRecognizer: (lang, removeJapaneseSpaces) =>
         createSpeechRecognizer({
           lang,
+          removeJapaneseSpaces,
           SpeechRecognition: FakeSpeechRecognition as never,
           isChromium: true,
         }),

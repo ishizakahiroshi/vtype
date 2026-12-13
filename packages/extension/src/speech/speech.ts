@@ -7,7 +7,7 @@
 // extension's Native Messaging bridge (shared/native-messages.ts), so the Rust side keeps its
 // vocabulary.
 //
-//   page URL   http://127.0.0.1:<port>/t/<token>/speech[?consent=1][&setup=1|&stay=1]
+//   page URL   http://127.0.0.1:<port>/t/<token>/speech[?consent=1][&setup=1|&stay=1|&taskbar=0]
 //   WebSocket  ws://127.0.0.1:<port>/t/<token>/ws      (the page's own directory + "ws")
 //   dictionary /t/<token>/dict/                        (relative, so reading.ts works as is)
 //
@@ -27,7 +27,9 @@
 //
 // The off-screen window still has a taskbar button (with vtype's icon). Nothing on the page can be
 // seen, so a click on that button asks the desktop app to open its settings instead. Only a focus
-// that follows a blur counts: Chrome may hand the window the focus when it starts it.
+// that follows a blur counts: Chrome may hand the window the focus when it starts it. On Windows
+// the desktop app takes the button away (`taskbar=0`); the window can still get the focus there,
+// when the window in front closes, and that is not the user asking for anything.
 //
 // A lost WebSocket is retried from 1 s, doubling up to 30 s. A recording that loses the desktop
 // app is stopped: nobody is left to type what it hears.
@@ -39,7 +41,7 @@ import {
   type ReplacementRule,
   type SpeechRecognizer,
 } from "vtype-core";
-import { createOffscreen, type Offscreen } from "../offscreen/offscreen";
+import { createOffscreen, type Offscreen, type OffscreenOptions } from "../offscreen/offscreen";
 import { createReadingProvider } from "../offscreen/reading";
 import { translator } from "../shared/i18n";
 import {
@@ -90,7 +92,7 @@ export interface SpeechPageOptions {
   queryMicrophone?: () => Promise<string>;
   /** Passed through to createOffscreen (tests give a fake recognizer). */
   recognizer?: SpeechRecognizer;
-  createRecognizer?: (lang: () => string) => SpeechRecognizer;
+  createRecognizer?: OffscreenOptions["createRecognizer"];
   baseLang?: () => string;
   reading?: ReadingProvider;
   /** Closes this window. Default: `window.close()` (it works for the `--app` window). */
@@ -134,6 +136,8 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
   let consented = params.get("consent") === "1";
   const setup = params.get("setup") === "1";
   const stay = params.get("stay") === "1";
+  /** The desktop app took the window's taskbar button away (Windows): there is nothing to click. */
+  const noTaskbarButton = params.get("taskbar") === "0";
   const closeWindow = options.closeWindow ?? (() => globalThis.close?.());
   /** The microphone's state was read once; until then the page state is not reported. */
   let micKnown = false;
@@ -142,6 +146,8 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
   let mode: InputMode = DEFAULT_INPUT_MODE;
   /** The desktop app's replacement table, from its latest `native-config`. */
   let rules: ReplacementRule[] = [];
+  /** Remove the spaces between Japanese words: the desktop app's setting, on when it does not say (Issue #5). */
+  let removeJapaneseSpaces = true;
   let sessionId: string | null = null;
   let socket: SocketLike | null = null;
   let connected = false;
@@ -177,7 +183,13 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
     const event = toNativeEvent(message.event);
     if (event === null) return;
     if (event.kind === "ended") sessionId = null;
-    post({ type: "session", event });
+    post({
+      type: "session",
+      event,
+      ...(message.event.kind === "result"
+        ? { recognitionId: message.event.recognitionId, isCurrent: message.event.isCurrent }
+        : {}),
+    });
     if (event.kind === "started" || event.kind === "ended") postState();
   }
 
@@ -226,7 +238,15 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
     }
     sessionCount += 1;
     sessionId = globalThis.crypto?.randomUUID?.() ?? `desktop-${Date.now()}-${sessionCount}`;
-    toOffscreen({ target: "offscreen", type: "start", sessionId, owner: NATIVE_OWNER, mode: requested ?? mode, rules });
+    toOffscreen({
+      target: "offscreen",
+      type: "start",
+      sessionId,
+      owner: NATIVE_OWNER,
+      mode: requested ?? mode,
+      rules,
+      removeJapaneseSpaces,
+    });
   }
 
   function stopSession(): void {
@@ -266,6 +286,7 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
         break;
       case "native-config":
         rules = normalizeReplacementRules(message.config.replacements ?? []);
+        removeJapaneseSpaces = message.config.removeJapaneseSpaces ?? true;
         break;
       case "open-options":
         break; // the settings page is the desktop app's own
@@ -390,7 +411,7 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
   setText("ready-lead", stay ? t("speech_ready_stay") : t("speech_ready"));
   doc?.getElementById("consent-button")?.addEventListener("click", () => void consent());
   doc?.getElementById("microphone-button")?.addEventListener("click", () => void requestMicrophone());
-  if (!setup && !stay) {
+  if (!setup && !stay && !noTaskbarButton) {
     const win = options.win === undefined ? (globalThis.window ?? null) : options.win;
     let blurred = false;
     win?.addEventListener("blur", () => {

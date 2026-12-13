@@ -65,8 +65,13 @@ function makePage(href = `${PAGE}?consent=1`, mic = "granted", doc: Document | n
     connect: (url) => new FakeSocket(url),
     queryMicrophone: async () => mic,
     getUserMedia: async () => ({ getTracks: () => [{ stop: () => undefined }] }) as unknown as MediaStream,
-    createRecognizer: (lang) =>
-      createSpeechRecognizer({ lang, SpeechRecognition: FakeSpeechRecognition as never, isChromium: true }),
+    createRecognizer: (lang, removeJapaneseSpaces) =>
+      createSpeechRecognizer({
+        lang,
+        removeJapaneseSpaces,
+        SpeechRecognition: FakeSpeechRecognition as never,
+        isChromium: true,
+      }),
     baseLang: () => "ja-JP",
     closeWindow: () => {
       closed += 1;
@@ -141,6 +146,29 @@ describe("the speech page and the desktop app", () => {
     expect(s.events()).toContainEqual({ kind: "activity", activity: "speechstart" });
   });
 
+  it("keeps source cycle numbers when an older recognition delivers a late final", async () => {
+    page = makePage();
+    const s = await connected();
+    const first = await started(s);
+    first.fireResult("segment-a", true);
+    first.fireEnd();
+    await flush(vi);
+    const second = FakeSpeechRecognition.started();
+    second.fireStart();
+    second.fireResult("segment-c", true);
+    first.fireResult("segment-b", true);
+    await flush(vi);
+
+    const finals = s.ofType("session").filter((m) => (m.event as Record<string, unknown>).kind === "final");
+    expect(finals.map((m) => (m.event as Record<string, unknown>).text)).toEqual([
+      "segment-a", "segment-c", "segment-b",
+    ]);
+    expect(finals[0]!.recognitionId).toEqual(expect.any(Number));
+    expect(finals[1]!.recognitionId as number).toBeGreaterThan(finals[0]!.recognitionId as number);
+    expect(finals[2]!.recognitionId).toBe(finals[0]!.recognitionId);
+    expect(finals.map((m) => m.isCurrent)).toEqual([true, true, false]);
+  });
+
   it("stop ends the session with ended:user and reports not recording", async () => {
     page = makePage();
     const s = await connected();
@@ -172,6 +200,36 @@ describe("the speech page and the desktop app", () => {
     sr.fireResult("ブイタイプで入力", true);
     await flush(vi);
     expect(s.events().at(-1)).toEqual({ kind: "final", text: "vtypeで入力" });
+  });
+
+  it("[Issue #5] removes the spaces between Japanese words unless the desktop app's config switches it off", async () => {
+    page = makePage();
+    const s = await connected();
+    const config = {
+      hotkey: null,
+      icon: { visible: true, x: null, y: null, hideOnFullscreen: true },
+      inject: "auto",
+      besideField: { enabled: false, trigger: "focus" },
+      extraExtensionIds: [],
+      replacements: [{ from: "ブイ タイプ", to: "vtype" }],
+    };
+    // An older desktop app says nothing about it: on.
+    s.receive({ type: "native-config", config });
+    let sr = await started(s);
+    sr.fireResult("ブイ タイプ で 音声 入力", false);
+    sr.fireResult("ブイ タイプ で 音声 入力 する", true);
+    s.receive({ type: "stop" });
+    await flush(vi);
+    expect(s.events().filter((e) => e.kind === "interim" || e.kind === "final")).toEqual([
+      { kind: "interim", text: "vtypeで音声入力" },
+      { kind: "final", text: "vtypeで音声入力する" },
+    ]);
+
+    s.receive({ type: "native-config", config: { ...config, removeJapaneseSpaces: false } });
+    sr = await started(s);
+    sr.fireResult("ブイ タイプ で 音声 入力", true);
+    await flush(vi);
+    expect(s.events().at(-1)).toEqual({ kind: "final", text: "vtype で 音声 入力" });
   });
 
   it("set-mode is used by the next start", async () => {
@@ -374,5 +432,14 @@ describe("the window", () => {
       win.dispatchEvent(new Event("focus"));
       expect(s.ofType("open-settings")).toEqual([]);
     }
+  });
+
+  it("an off-screen window without a taskbar button does not open the settings when it gets the focus", async () => {
+    // Windows takes the button away, and hands this window the focus when the one in front closes.
+    const win = pageWithWindow(`${PAGE}?consent=1&taskbar=0`);
+    const s = await connected();
+    win.dispatchEvent(new Event("blur"));
+    win.dispatchEvent(new Event("focus"));
+    expect(s.ofType("open-settings")).toEqual([]);
   });
 });

@@ -32,7 +32,7 @@ platform packages list none), so the macOS and Linux binaries would not start af
    packed from the released files (the zip and both tar.gz, so 3 lines):
 
    ```sh
-   run=$(gh run list --workflow native-release.yml --branch native-v<ver> --limit 1 --json databaseId --jq '.[0].databaseId')
+   run=$(gh run list --workflow native-release.yml --branch native-v<ver> --event push --limit 1 --json databaseId --jq '.[0].databaseId')
    gh run download "$run" -n npm-packages -D npm-packages
    cd npm-packages
    gh release download native-v<ver> -p SHA256SUMS.txt

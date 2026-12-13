@@ -4,10 +4,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   INPUT_MODE_KEY,
+  JAPANESE_SPACES_KEY,
   REPLACEMENTS_KEY,
   readInputMode,
+  readRemoveJapaneseSpaces,
   readReplacements,
   writeInputMode,
+  writeRemoveJapaneseSpaces,
   writeReplacements,
 } from "../src/shared/settings";
 import { FakeChromeHub, FakeSpeechRecognition, flush } from "./fake-chrome";
@@ -119,6 +122,14 @@ describe("a session in each mode", () => {
     expect(sr.lang).toBe("en-US");
   });
 
+  it("removes the spaces between Japanese words in katakana mode too", async () => {
+    setup({ sync: { [INPUT_MODE_KEY]: "kana" } });
+    const sr = await start();
+    sr.fireResult("てすと です", true);
+    await flush(vi);
+    expect(results()).toEqual([{ transcript: "テストデス", isFinal: true }]);
+  });
+
   it("keeps the order when the final result waits for the dictionary", async () => {
     setup({ sync: { [INPUT_MODE_KEY]: "kana" } });
     let release!: () => void;
@@ -139,5 +150,102 @@ describe("a session in each mode", () => {
     const kinds = received.map((e) => e.kind);
     expect(kinds.slice(-2)).toEqual(["result", "ended"]);
     expect(results().at(-1)).toEqual({ transcript: "トウキョウニ行ク", isFinal: true });
+  });
+});
+
+describe("Japanese spaces (Issue #5)", () => {
+  it("are removed unless switched off, also where nothing was stored or nothing can be read", async () => {
+    expect(await readRemoveJapaneseSpaces(stubStorage().view)).toBe(true);
+    expect(await readRemoveJapaneseSpaces(stubStorage({}, true).view)).toBe(true);
+    expect(await readRemoveJapaneseSpaces(null)).toBe(true);
+    expect(await readRemoveJapaneseSpaces(stubStorage({ sync: { [JAPANESE_SPACES_KEY]: "junk" } }).view)).toBe(true);
+    expect(await readRemoveJapaneseSpaces(stubStorage({ sync: { [JAPANESE_SPACES_KEY]: false } }).view)).toBe(false);
+  });
+
+  it("are kept in sync, and read back as stored", async () => {
+    const s = stubStorage();
+    expect(await writeRemoveJapaneseSpaces(s.view, false)).toBe(true);
+    expect(s.sync[JAPANESE_SPACES_KEY]).toBe(false);
+    expect(s.local[JAPANESE_SPACES_KEY]).toBeUndefined();
+    expect(await readRemoveJapaneseSpaces(s.view)).toBe(false);
+    expect(await writeRemoveJapaneseSpaces(s.view, true)).toBe(true);
+    expect(await readRemoveJapaneseSpaces(s.view)).toBe(true);
+    expect(await writeRemoveJapaneseSpaces(stubStorage({}, true).view, false)).toBe(false);
+    expect(await writeRemoveJapaneseSpaces(null, false)).toBe(false);
+  });
+
+  it("go from interim and final results when nothing is stored", async () => {
+    setup();
+    const sr = await start();
+    sr.fireResult("音声 入力", false);
+    sr.fireResult("GitHub の 設定 を 確認 する", true);
+    await flush(vi);
+    expect(results()).toEqual([
+      { transcript: "音声入力", isFinal: false },
+      { transcript: "GitHubの設定を確認する", isFinal: true },
+    ]);
+  });
+
+  it("stay as recognized when switched off", async () => {
+    setup({ sync: { [JAPANESE_SPACES_KEY]: false } });
+    const sr = await start();
+    sr.fireResult("音声 入力", false);
+    sr.fireResult("音声 入力 テスト", true);
+    await flush(vi);
+    expect(results()).toEqual([
+      { transcript: "音声 入力", isFinal: false },
+      { transcript: "音声 入力 テスト", isFinal: true },
+    ]);
+  });
+
+  it("are left alone in English", async () => {
+    setup({ sync: { [INPUT_MODE_KEY]: "en" } });
+    const sr = await start();
+    sr.fireResult("音声 入力 Visual Studio Code", true);
+    await flush(vi);
+    expect(results()).toEqual([{ transcript: "音声 入力 Visual Studio Code", isFinal: true }]);
+  });
+
+  it("do not stop a replacement written with them, nor remove the spaces a replacement writes", async () => {
+    setup({
+      local: {
+        [REPLACEMENTS_KEY]: [
+          { from: "ブイ タイプ", to: "vtype" },
+          { from: "まる", to: "● " },
+        ],
+      },
+    });
+    const sr = await start();
+    sr.fireResult("ブイ タイプ を 使う", false);
+    sr.fireResult("まる ブイ タイプ を 使う", true);
+    await flush(vi);
+    expect(results()).toEqual([
+      { transcript: "vtypeを使う", isFinal: false },
+      { transcript: "● vtypeを使う", isFinal: true },
+    ]);
+  });
+
+  it("go from the late final that arrives after the user stopped", async () => {
+    setup();
+    const sr = await start();
+    sr.fireResult("音声 入", false);
+    await hub.contentRuntime(1, 0).sendMessage({ target: "background", type: "stop", sessionId: "s1" });
+    await flush(vi);
+    sr.fireResult("音声 入力", true); // from the replaced instance
+    await flush(vi);
+    const tail = received.slice(-2);
+    expect(tail[0]).toMatchObject({ kind: "result", transcript: "音声入力", isFinal: true, isCurrent: false });
+    expect(tail[1]).toEqual({ kind: "ended", reason: "user" });
+  });
+
+  it("follow the setting changed in the options page for the next session", async () => {
+    setup();
+    await writeRemoveJapaneseSpaces(store.view, false);
+    await flush(vi);
+    const sr = await start();
+    sr.fireResult("音声 入力", true);
+    await flush(vi);
+    expect(results()).toEqual([{ transcript: "音声 入力", isFinal: true }]);
+    expect(hub.toOffscreen.at(-1)).toMatchObject({ type: "start", removeJapaneseSpaces: false });
   });
 });

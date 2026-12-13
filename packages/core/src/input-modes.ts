@@ -2,9 +2,14 @@
 // inserted. Pure functions only (no DOM, no chrome.*), so the extension's offscreen document and
 // the desktop app share one implementation.
 //
-// Order of transformTranscript: replacements -> (kana) reading -> toKatakana. Replacements run
-// first so a registered proper noun (e.g. "vtype") is never turned into katakana; the replaced
-// spans are passed through untouched by the later steps.
+// Order of transformTranscript: (Japanese spaces) -> replacements -> (kana) reading -> toKatakana.
+// Replacements run before the katakana steps so a registered proper noun (e.g. "vtype") is never
+// turned into katakana; the replaced spans are passed through untouched by the later steps, so a
+// space written in a rule's `to` stays. Japanese spaces go before the replacements, and the rules'
+// `from` are matched with theirs removed the same way: a rule written as the recognizer used to
+// spell a word ("ブイ タイプ") still matches the text without the spaces ("ブイタイプ").
+
+import { removeJapaneseSpaces } from './japanese-spacing.js';
 
 export type InputMode = 'normal' | 'en' | 'kana';
 
@@ -159,24 +164,49 @@ export type ReadingProvider = (text: string) => Promise<string>;
 export interface TransformOptions {
   mode: InputMode;
   rules: readonly ReplacementRule[];
+  /**
+   * The transcript is Japanese and its Japanese spaces go (see `removeJapaneseSpaces()`): pass
+   * the same value the recognizer was given, and only for a Japanese language. They are removed
+   * from the text before the replacements (a recognizer with the option on already did), and
+   * every rule's `from` is matched with its Japanese spaces removed the same way. Spaces in a
+   * rule's `to` are kept. Default `false`: the text and the rules are used as they are.
+   */
+  removeJapaneseSpaces?: boolean;
 }
 
 export interface AsyncTransformOptions extends TransformOptions {
   reading?: ReadingProvider;
 }
 
+/**
+ * The text and the rules to replace with: without Japanese spaces when asked. Rules whose `from`
+ * become the same (or empty) are dropped like duplicates, the first one kept.
+ */
+function prepare(
+  text: string,
+  rules: readonly ReplacementRule[],
+  spaces: boolean | undefined,
+): [string, readonly ReplacementRule[]] {
+  if (!spaces) return [text, rules];
+  const spaceless = rules.map((r) => ({ from: removeJapaneseSpaces(r.from), to: r.to }));
+  return [removeJapaneseSpaces(text), normalizeReplacementRules(spaceless)];
+}
+
 /** Synchronous transform (no reading). Used for interim results. */
-export function transformTranscriptSync(text: string, { mode, rules }: TransformOptions): string {
-  const segments = replaceToSegments(text, rules);
+export function transformTranscriptSync(text: string, options: TransformOptions): string {
+  const { mode } = options;
+  const [input, table] = prepare(text, options.rules, options.removeJapaneseSpaces);
+  const segments = replaceToSegments(input, table);
   if (mode !== 'kana') return segments.map((s) => s.text).join('');
   return segments.map((s) => (s.replaced ? s.text : toKatakana(s.text))).join('');
 }
 
-/** Replacements -> (kana) reading -> toKatakana. Replaced spans are never given to `reading`. */
+/** (Japanese spaces) -> replacements -> (kana) reading -> toKatakana. Replaced spans are never given to `reading`. */
 export async function transformTranscript(text: string, options: AsyncTransformOptions): Promise<string> {
-  const { mode, rules, reading } = options;
-  if (mode !== 'kana' || !reading) return transformTranscriptSync(text, { mode, rules });
-  const segments = replaceToSegments(text, rules);
+  const { mode, reading } = options;
+  if (mode !== 'kana' || !reading) return transformTranscriptSync(text, options);
+  const [input, rules] = prepare(text, options.rules, options.removeJapaneseSpaces);
+  const segments = replaceToSegments(input, rules);
   const parts = await Promise.all(
     segments.map(async (s) => (s.replaced || s.text === '' ? s.text : toKatakana(await reading(s.text)))),
   );

@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use super::{FieldInfo, IconState, InjectOutcome, Platform, PlatformError, PlatformEvent, TrayState, MESSAGE_LINES};
 use crate::config::InjectMethod;
-use crate::linux_setup::{current_session, Session};
+use crate::linux_setup::{current_session, resolve_x11_text_field, Session};
 
 pub struct LinuxPlatform {
     shared: Arc<ui::Shared>,
@@ -77,7 +77,8 @@ impl Platform for LinuxPlatform {
         match self.session {
             Session::X11 => x11::inject(text, method),
             Session::Wayland => {
-                let result = crate::wayland_inject::inject_wayland(text, &mut wayland::Routes);
+                let mut routes = wayland::Routes { terminal: self.focus.is_terminal() };
+                let result = crate::wayland_inject::inject_wayland(text, &mut routes);
                 self.note("wayland_inject", result.trail);
                 result.outcome
             }
@@ -111,7 +112,11 @@ impl Platform for LinuxPlatform {
     }
 
     fn focused_field(&self) -> FieldInfo {
-        self.focus.field()
+        let mut field = self.focus.field();
+        if self.session == Session::X11 {
+            field.is_text_field = resolve_x11_text_field(field.is_text_field, x11::active_window_is_terminal());
+        }
+        field
     }
 
     fn show_icon(&self, state: IconState, position: Option<(i32, i32)>) {
@@ -173,6 +178,12 @@ impl Platform for LinuxPlatform {
 
     fn launch_chrome(&self, args: &[String]) -> Result<(), PlatformError> {
         system::launch_chrome(args)
+    }
+
+    fn hidden_page_has_taskbar_button(&self) -> bool {
+        // On X11, launch_chrome removes the hidden speech window from the taskbar/pager and
+        // iconifies it; keeping taskbar=0 also prevents stray focus from opening settings.
+        self.session != Session::X11
     }
 
     fn open_url(&self, url: &str) -> Result<(), PlatformError> {

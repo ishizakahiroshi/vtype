@@ -27,9 +27,15 @@
 // ReadingProvider (kanji -> katakana), which is asynchronous. Every event of a session is sent
 // through one promise chain, so a final that waits for the dictionary is never overtaken by the
 // `ended` that follows it.
+//
+// Japanese spaces (Issue #5): the session also says whether the spaces some recognition paths put
+// between Japanese words are removed. The recognizer removes them (vtype-core's option, read from
+// the open session), and the shaping is told so, so that a replacement written with the spaces
+// still matches.
 
 import {
   createSpeechRecognizer,
+  isJapaneseLang,
   recognitionLangFor,
   transformTranscript,
   transformTranscriptSync,
@@ -66,6 +72,8 @@ interface Session {
   readonly owner: Owner;
   readonly mode: InputMode;
   readonly rules: readonly ReplacementRule[];
+  /** Remove the spaces between Japanese words (for a Japanese language only). */
+  readonly removeJapaneseSpaces: boolean;
   /** Every message of this session goes out through this chain, in order. */
   outbox: Promise<void>;
   /** Results from recognition instances before this one belong to an earlier session. */
@@ -91,9 +99,12 @@ export interface Offscreen {
 
 export interface OffscreenOptions {
   chrome: OffscreenChrome;
-  /** A ready recognizer (its language is then its own), or a factory given the mode-aware language. */
+  /**
+   * A ready recognizer (its language and Japanese spaces are then its own), or a factory given
+   * the mode-aware language and the open session's Japanese spaces setting.
+   */
   recognizer?: SpeechRecognizer;
-  createRecognizer?: (lang: () => string) => SpeechRecognizer;
+  createRecognizer?: (lang: () => string, removeJapaneseSpaces: () => boolean) => SpeechRecognizer;
   /** Normal mode's language. Default: this document's navigator.language. */
   baseLang?: () => string;
   /** Kanji -> katakana reading for kana mode. Without it kana mode converts kana only. */
@@ -104,9 +115,16 @@ export function createOffscreen(options: OffscreenOptions): Offscreen {
   const chrome = options.chrome;
   const baseLang = options.baseLang ?? (() => globalThis.navigator?.language || "en-US");
   let session: Session | null = null;
-  const lang = (): string => recognitionLangFor(session?.mode ?? "normal", baseLang());
+  const langOf = (s: Session | null): string => recognitionLangFor(s?.mode ?? "normal", baseLang());
+  const lang = (): string => langOf(session);
+  // A result that arrives with no session open is dropped anyway; on is vtype-core's default.
+  const japaneseSpaces = (): boolean => session?.removeJapaneseSpaces ?? true;
   const recognizer =
-    options.recognizer ?? (options.createRecognizer ?? ((l) => createSpeechRecognizer({ lang: l })))(lang);
+    options.recognizer ??
+    (
+      options.createRecognizer ??
+      ((l, spaces) => createSpeechRecognizer({ lang: l, removeJapaneseSpaces: spaces }))
+    )(lang, japaneseSpaces);
   const reading = options.reading;
 
   function send(s: Session, event: SessionEvent): void {
@@ -126,7 +144,11 @@ export function createOffscreen(options: OffscreenOptions): Offscreen {
 
   /** A result, shaped for the session's mode. The final one may wait for the dictionary. */
   function postResult(s: Session, event: Extract<SessionEvent, { kind: "result" }>): void {
-    const options = { mode: s.mode, rules: s.rules };
+    const options = {
+      mode: s.mode,
+      rules: s.rules,
+      removeJapaneseSpaces: s.removeJapaneseSpaces && isJapaneseLang(langOf(s)),
+    };
     if (!event.isFinal || reading === undefined || s.mode !== "kana") {
       post(s, { ...event, transcript: transformTranscriptSync(event.transcript, options) });
       return;
@@ -242,7 +264,13 @@ export function createOffscreen(options: OffscreenOptions): Offscreen {
     cycleEnded(s, s.currentRecognitionId);
   });
 
-  function onStart(sessionId: string, owner: Owner, mode: InputMode, rules: readonly ReplacementRule[]): void {
+  function onStart(
+    sessionId: string,
+    owner: Owner,
+    mode: InputMode,
+    rules: readonly ReplacementRule[],
+    removeJapaneseSpaces: boolean,
+  ): void {
     const old = session;
     if (old !== null) {
       if (old.id === sessionId) return; // duplicate start
@@ -254,6 +282,7 @@ export function createOffscreen(options: OffscreenOptions): Offscreen {
       owner,
       mode,
       rules,
+      removeJapaneseSpaces,
       outbox: Promise.resolve(),
       firstRecognitionId: recognizer.getRecognitionId(),
       currentRecognitionId: recognizer.getRecognitionId(),
@@ -319,7 +348,7 @@ export function createOffscreen(options: OffscreenOptions): Offscreen {
     if (message.type === "start") {
       owners.set(message.sessionId, message.owner);
       if (owners.size > 32) owners.delete(owners.keys().next().value as string);
-      onStart(message.sessionId, message.owner, message.mode, message.rules);
+      onStart(message.sessionId, message.owner, message.mode, message.rules, message.removeJapaneseSpaces ?? true);
     } else if (message.type === "stop") {
       onStop(message.sessionId, owners.get(message.sessionId) ?? null);
     } else {

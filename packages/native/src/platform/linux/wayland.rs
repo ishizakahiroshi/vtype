@@ -13,7 +13,7 @@ use ashpd::desktop::remote_desktop::{DeviceType, KeyState, RemoteDesktop, Select
 use ashpd::desktop::PersistMode;
 
 use super::system;
-use crate::linux_setup::{XK_CONTROL_L, XK_V};
+use crate::linux_setup::{XK_CONTROL_L, XK_SHIFT_L, XK_V};
 use crate::wayland_inject::WaylandRoutes;
 
 const PASTE_RESTORE_DELAY: Duration = Duration::from_millis(300);
@@ -36,8 +36,8 @@ fn save_token(token: &str) {
     }
 }
 
-/// Presses Ctrl+V through the portal.
-async fn portal_ctrl_v() -> ashpd::Result<()> {
+/// Presses Ctrl+V (or Ctrl+Shift+V for a terminal) through the portal.
+async fn portal_paste_chord(with_shift: bool) -> ashpd::Result<()> {
     let portal = RemoteDesktop::new().await?;
     let session = portal.create_session(Default::default()).await?;
     let token = read_token();
@@ -56,12 +56,17 @@ async fn portal_ctrl_v() -> ashpd::Result<()> {
             save_token(new_token);
         }
     }
-    let keys = [
-        (XK_CONTROL_L, KeyState::Pressed),
-        (XK_V, KeyState::Pressed),
-        (XK_V, KeyState::Released),
-        (XK_CONTROL_L, KeyState::Released),
-    ];
+    let mut keys = Vec::with_capacity(6);
+    keys.push((XK_CONTROL_L, KeyState::Pressed));
+    if with_shift {
+        keys.push((XK_SHIFT_L, KeyState::Pressed));
+    }
+    keys.push((XK_V, KeyState::Pressed));
+    keys.push((XK_V, KeyState::Released));
+    if with_shift {
+        keys.push((XK_SHIFT_L, KeyState::Released));
+    }
+    keys.push((XK_CONTROL_L, KeyState::Released));
     for (keysym, state) in keys {
         portal.notify_keyboard_keysym(&session, keysym as i32, state, Default::default()).await?;
     }
@@ -82,14 +87,16 @@ fn ydotool_socket() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
-pub struct Routes;
+pub struct Routes {
+    pub terminal: bool,
+}
 
 impl WaylandRoutes for Routes {
     fn portal_paste(&mut self, text: &str) -> Result<(), String> {
         let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("clipboard: {e}"))?;
         let previous = clipboard.get_text().ok();
         clipboard.set_text(text.to_string()).map_err(|e| format!("clipboard: {e}"))?;
-        let pressed = zbus::block_on(portal_ctrl_v()).map_err(|e| e.to_string());
+        let pressed = zbus::block_on(portal_paste_chord(self.terminal)).map_err(|e| e.to_string());
         thread::sleep(PASTE_RESTORE_DELAY);
         // Pasted: bring back what the clipboard held. Not pasted: the next route may use the
         // clipboard, so the text stays on it.

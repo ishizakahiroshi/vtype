@@ -6,18 +6,23 @@
 
 use std::cell::RefCell;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
+use x11rb::protocol::shape::{self, SK, SO};
 use x11rb::protocol::xproto::{
-    AtomEnum, ConnectionExt as _, Keycode, Keysym, Window, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+    AtomEnum, ClientMessageEvent, ClipOrdering, ConnectionExt as _, EventMask, Keycode, Keysym, Rectangle, Window,
+    KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 use x11rb::CURRENT_TIME;
 
 use crate::config::{InjectMethod, SendKey};
-use crate::linux_setup::{keysym_batches, keysym_for, XK_A, XK_BACKSPACE, XK_C, XK_CONTROL_L, XK_RETURN, XK_TAB, XK_V};
+use crate::linux_setup::{
+    is_speech_chrome_wm_class, is_terminal_wm_class, keysym_batches, keysym_for, XK_A, XK_BACKSPACE, XK_C,
+    XK_CONTROL_L, XK_RETURN, XK_SHIFT_L, XK_TAB, XK_V,
+};
 use crate::platform::{EditKeys, InjectOutcome, PlatformError};
 
 /// How long an app gets to notice a changed keyboard mapping before the keys come.
@@ -129,6 +134,28 @@ impl Keyboard {
             None => self.type_keysyms(&[keysym], spare),
         }
     }
+
+    fn active_window_is_terminal(&self) -> bool {
+        let Ok(Ok(active)) = self.conn.intern_atom(false, b"_NET_ACTIVE_WINDOW").map(|c| c.reply()) else {
+            return false;
+        };
+        window_is_terminal(&self.conn, self.root, active.atom)
+    }
+}
+
+fn window_is_terminal(conn: &RustConnection, root: Window, active_atom: u32) -> bool {
+    let Ok(Ok(prop)) = conn.get_property(false, root, active_atom, AtomEnum::WINDOW, 0, 1).map(|c| c.reply()) else {
+        return false;
+    };
+    let Some(win) = prop.value32().and_then(|mut it| it.next()).filter(|&w| w != 0) else {
+        return false;
+    };
+    let Ok(Ok(class)) = conn.get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256).map(|c| c.reply())
+    else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&class.value);
+    is_terminal_wm_class(&text)
 }
 
 pub fn type_text(text: &str) -> Result<(), PlatformError> {
@@ -166,11 +193,18 @@ pub fn paste_text(text: &str) -> Result<(), PlatformError> {
     let (Some(ctrl), Some(v)) = (kb.keycode_for(XK_CONTROL_L), kb.keycode_for(XK_V)) else {
         return Err(err("no Control or V key on this keyboard"));
     };
+    let shift = kb.active_window_is_terminal().then(|| kb.keycode_for(XK_SHIFT_L)).flatten();
     let mut clipboard = arboard::Clipboard::new().map_err(err)?;
     let previous = clipboard.get_text().ok();
     clipboard.set_text(text.to_string()).map_err(err)?;
     kb.key(ctrl, true)?;
+    if let Some(s) = shift {
+        kb.key(s, true)?;
+    }
     kb.tap(v)?;
+    if let Some(s) = shift {
+        kb.key(s, false)?;
+    }
     kb.key(ctrl, false)?;
     kb.sync()?;
     thread::sleep(PASTE_RESTORE_DELAY);
@@ -178,7 +212,10 @@ pub fn paste_text(text: &str) -> Result<(), PlatformError> {
         Some(old) => {
             let _ = clipboard.set_text(old);
         }
-        None => tracing::info!("the clipboard held no text before; it keeps the pasted text"),
+        // As on Windows: the typed voice text does not linger on the clipboard.
+        None => {
+            let _ = clipboard.clear();
+        }
     }
     Ok(())
 }
@@ -274,6 +311,21 @@ impl Watch {
         let fullscreen = states.value32()?.any(|a| a == self.fullscreen);
         Some(fullscreen)
     }
+
+    fn active_is_terminal(&self) -> bool {
+        window_is_terminal(&self.conn, self.root, self.active)
+    }
+}
+
+/// Whether the active X11 window's `WM_CLASS` matches a known terminal emulator.
+pub fn active_window_is_terminal() -> bool {
+    WATCH.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = open_watch();
+        }
+        slot.as_ref().is_some_and(Watch::active_is_terminal)
+    })
 }
 
 /// Whether the active window asked the window manager for full screen. No answer means no.
@@ -292,4 +344,128 @@ pub fn active_window_is_fullscreen() -> bool {
             None => false,
         }
     })
+}
+
+thread_local! {
+    static SHAPE_CONN: RefCell<Option<RustConnection>> = const { RefCell::new(None) };
+}
+
+fn with_shape_conn<F: FnOnce(&RustConnection) -> Result<(), x11rb::errors::ConnectionError>>(f: F) {
+    SHAPE_CONN.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = x11rb::connect(None).ok().map(|(conn, _)| conn);
+        }
+        if let Some(conn) = slot.as_ref() {
+            if f(conn).is_err() {
+                *slot = None;
+            }
+        }
+    });
+}
+
+/// Applies an X11 SHAPE bounding mask directly to `xid` (in physical pixels) when no compositor
+/// is running. GTK3's `shape_combine_region` does not set X11 SHAPE on modern GTK, leaving
+/// transparent corners black without a compositor.
+pub fn set_window_shape(xid: Window, spans: &[(i32, i32, i32, i32)]) {
+    let rects: Vec<Rectangle> = spans
+        .iter()
+        .filter_map(|&(x, y, w, h)| {
+            Some(Rectangle {
+                x: i16::try_from(x).ok()?,
+                y: i16::try_from(y).ok()?,
+                width: u16::try_from(w).ok()?,
+                height: u16::try_from(h).ok()?,
+            })
+        })
+        .collect();
+    with_shape_conn(|conn| {
+        shape::rectangles(conn, SO::SET, SK::BOUNDING, ClipOrdering::UNSORTED, xid, 0, 0, &rects)?;
+        conn.flush()
+    });
+}
+
+/// Removes an X11 SHAPE bounding mask from `xid` when a compositor is active.
+pub fn clear_window_shape(xid: Window) {
+    with_shape_conn(|conn| {
+        shape::mask(conn, SO::SET, SK::BOUNDING, xid, 0, 0, x11rb::NONE)?;
+        conn.flush()
+    });
+}
+
+/// The currently active X11 top-level window (`_NET_ACTIVE_WINDOW`), if any.
+pub fn active_window() -> Option<Window> {
+    let (conn, screen) = x11rb::connect(None).ok()?;
+    let root = conn.setup().roots[screen].root;
+    let active = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW").ok()?.reply().ok()?.atom;
+    let win = conn.get_property(false, root, active, AtomEnum::WINDOW, 0, 1).ok()?.reply().ok()?.value32()?.next();
+    win.filter(|&w| w != 0)
+}
+
+const OFF_SCREEN_WAIT: Duration = Duration::from_secs(20);
+const OFF_SCREEN_POLL: Duration = Duration::from_millis(50);
+/// ICCCM `IconicState` for `WM_CHANGE_STATE`.
+const ICONIC_STATE: u32 = 3;
+/// EWMH `_NET_WM_STATE_ADD`.
+const NET_WM_STATE_ADD: u32 = 1;
+
+/// Hides vtype's off-screen Chrome speech window on X11 (the Linux counterpart of Windows'
+/// `keep_off_screen_chrome_off_taskbar`). Window managers like Openbox clamp off-screen windows
+/// back onto the monitor, so this removes the window from the taskbar/pager, iconifies it so it
+/// stays off screen while SpeechRecognition keeps running, and restores focus to `restore_focus`.
+pub fn hide_speech_chrome_window(restore_focus: Option<Window>) {
+    let Ok((conn, screen)) = x11rb::connect(None) else {
+        return;
+    };
+    let root = conn.setup().roots[screen].root;
+    let atom = |name: &[u8]| conn.intern_atom(false, name).ok()?.reply().ok().map(|r| r.atom);
+    let (Some(client_list), Some(wm_state), Some(skip_taskbar), Some(skip_pager), Some(change_state), Some(active)) = (
+        atom(b"_NET_CLIENT_LIST"),
+        atom(b"_NET_WM_STATE"),
+        atom(b"_NET_WM_STATE_SKIP_TASKBAR"),
+        atom(b"_NET_WM_STATE_SKIP_PAGER"),
+        atom(b"WM_CHANGE_STATE"),
+        atom(b"_NET_ACTIVE_WINDOW"),
+    ) else {
+        return;
+    };
+
+    let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+    let until = Instant::now() + OFF_SCREEN_WAIT;
+    while Instant::now() < until {
+        let windows: Vec<Window> = conn
+            .get_property(false, root, client_list, AtomEnum::WINDOW, 0, 1024)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|p| p.value32().map(|it| it.collect()))
+            .unwrap_or_default();
+        let mut found = Vec::new();
+        for win in windows {
+            if let Ok(Ok(class)) =
+                conn.get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256).map(|c| c.reply())
+            {
+                let text = String::from_utf8_lossy(&class.value);
+                if is_speech_chrome_wm_class(&text) {
+                    found.push(win);
+                }
+            }
+        }
+        if !found.is_empty() {
+            for &win in &found {
+                let skip =
+                    ClientMessageEvent::new(32, win, wm_state, [NET_WM_STATE_ADD, skip_taskbar, skip_pager, 1, 0]);
+                let _ = conn.send_event(false, root, mask, skip);
+                let iconify = ClientMessageEvent::new(32, win, change_state, [ICONIC_STATE, 0, 0, 0, 0]);
+                let _ = conn.send_event(false, root, mask, iconify);
+            }
+            if let Some(prev) = restore_focus.filter(|w| !found.contains(w)) {
+                let refocus = ClientMessageEvent::new(32, prev, active, [1, CURRENT_TIME, 0, 0, 0]);
+                let _ = conn.send_event(false, root, mask, refocus);
+            }
+            let _ = conn.flush();
+            return;
+        }
+        thread::sleep(OFF_SCREEN_POLL);
+    }
+    tracing::warn!("the hidden Chrome speech window did not show; it may stay visible on X11");
 }

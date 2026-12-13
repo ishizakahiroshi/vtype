@@ -14,13 +14,16 @@ use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
 
+use gtk::glib::translate::ToGlibPtr;
 use gtk::prelude::*;
 use gtk::{cairo, gdk, glib};
 use tiny_skia::Pixmap;
 use tray_icon::menu::{ContextMenu, Menu};
 
 use crate::i18n::t;
-use crate::icon_draw::{draw_floating, draw_kept, draw_rounded_panel, to_premultiplied_bgra};
+use crate::icon_draw::{
+    draw_floating, draw_kept, draw_rounded_panel, opaque_spans, to_premultiplied_bgra, SHAPE_MIN_ALPHA,
+};
 use crate::kept_bubble::{self, Layout, CAPTION_WIDTH, TEXT_LINES};
 use crate::menu::TemplateList;
 use crate::overlay_logic::{
@@ -51,6 +54,51 @@ fn new_popup(width: i32, height: i32) -> gtk::Window {
     window.set_default_size(width, height);
     window.resize(width, height);
     window
+}
+
+type Spans = Vec<(i32, i32, i32, i32)>;
+
+extern "C" {
+    fn gdk_x11_window_get_xid(window: *mut std::ffi::c_void) -> std::os::raw::c_ulong;
+}
+
+fn x11_window_id(window: &gtk::Window) -> Option<u32> {
+    let gdk_window = window.window()?;
+    let ptr: *mut gdk::ffi::GdkWindow = gdk_window.to_glib_none().0;
+    let xid = unsafe { gdk_x11_window_get_xid(ptr.cast()) };
+    u32::try_from(xid).ok().filter(|&id| id != 0)
+}
+
+/// Keeps an X11 SHAPE bounding mask synced with the drawn pixmap when no compositor is running,
+/// so transparent corners are cut out instead of showing as black. Uses X11 SHAPE directly
+/// (GTK3's `shape_combine_region` is ignored on X11) and caches the last spans to avoid
+/// redundant requests on every redraw.
+#[derive(Default)]
+struct ShapeMask {
+    applied: RefCell<Option<Spans>>,
+}
+
+impl ShapeMask {
+    fn sync(&self, window: &gtk::Window, pm: &Pixmap) {
+        let Some(xid) = x11_window_id(window) else {
+            return;
+        };
+        let composited = WidgetExt::screen(window).is_some_and(|s| s.is_composited());
+        if composited {
+            if self.applied.borrow_mut().take().is_some() {
+                super::x11::clear_window_shape(xid);
+            }
+            return;
+        }
+        // X11 SHAPE coordinates are in physical pixels (same as `pm`).
+        let spans = opaque_spans(pm, 1, SHAPE_MIN_ALPHA);
+        let mut applied = self.applied.borrow_mut();
+        if applied.as_ref() == Some(&spans) {
+            return;
+        }
+        super::x11::set_window_shape(xid, &spans);
+        *applied = Some(spans);
+    }
 }
 
 /// Clears the window to transparent and paints the pixmap (drawn at `scale` pixels per point).
@@ -115,6 +163,7 @@ struct IconShared {
     /// Still where it goes by default (never dragged): a new size keeps it in the corner.
     at_default: Cell<bool>,
     wheel: Cell<WheelSteps>,
+    shape: ShapeMask,
 }
 
 thread_local! {
@@ -140,10 +189,13 @@ fn with_icon(f: impl FnOnce(&IconShared)) {
 
 impl IconShared {
     fn draw(&self, cr: &cairo::Context) {
-        let scale = self.window.scale_factor().max(1) as f64;
+        let scale_u32 = self.window.scale_factor().max(1) as u32;
+        let scale = f64::from(scale_u32);
         let px = (f64::from(self.size.get()) * scale).round() as u32;
         let rings = self.ripple.borrow().rings();
-        paint(cr, &draw_floating(px, self.look.get(), self.pointer.get(), self.mode.get(), &rings), scale);
+        let pm = draw_floating(px, self.look.get(), self.pointer.get(), self.mode.get(), &rings);
+        paint(cr, &pm, scale);
+        self.shape.sync(&self.window, &pm);
     }
 
     fn place(&self) {
@@ -399,6 +451,7 @@ impl Overlay {
             percent: Cell::new(SCALE_DEFAULT),
             at_default: Cell::new(true),
             wheel: Cell::new(WheelSteps::default()),
+            shape: ShapeMask::default(),
         });
         ICON.with(|slot| *slot.borrow_mut() = Some(icon.clone()));
 
@@ -425,9 +478,11 @@ impl Overlay {
         let kept = Rc::new(Cell::new(None));
         {
             let (size, kept) = (size.clone(), kept.clone());
+            let shape = ShapeMask::default();
             // The panel first; the labels draw themselves after (Proceed).
             bubble_window.connect_draw(move |w, cr| {
-                let scale = w.scale_factor().max(1) as f64;
+                let scale_u32 = w.scale_factor().max(1) as u32;
+                let scale = f64::from(scale_u32);
                 let panel = match kept.get() {
                     Some(layout) => draw_kept(&layout, scale as f32),
                     None => {
@@ -441,6 +496,7 @@ impl Overlay {
                     }
                 };
                 paint(cr, &panel, scale);
+                shape.sync(w, &panel);
                 glib::Propagation::Proceed
             });
         }

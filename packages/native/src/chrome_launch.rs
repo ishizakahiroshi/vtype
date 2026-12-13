@@ -38,8 +38,9 @@ pub fn profile_dir() -> PathBuf {
 
 /// The page's URL for this launch. `consent=1` tells the page the user already agreed;
 /// `setup=1` tells it to close itself once consent and the microphone are done; `stay=1` tells
-/// it never to close itself.
-pub fn page_url(base: &str, consented: bool, placement: WindowPlacement) -> String {
+/// it never to close itself; `taskbar=0` tells the off-screen page it has no taskbar button, so
+/// getting the focus is not a click on one (`hidden_has_taskbar_button` false).
+pub fn page_url(base: &str, consented: bool, placement: WindowPlacement, hidden_has_taskbar_button: bool) -> String {
     let mut params = Vec::new();
     if consented {
         params.push("consent=1");
@@ -47,6 +48,7 @@ pub fn page_url(base: &str, consented: bool, placement: WindowPlacement) -> Stri
     match placement {
         WindowPlacement::Visible => params.push("setup=1"),
         WindowPlacement::Kept => params.push("stay=1"),
+        WindowPlacement::Hidden if !hidden_has_taskbar_button => params.push("taskbar=0"),
         WindowPlacement::Hidden => {}
     }
     if params.is_empty() {
@@ -244,10 +246,19 @@ mod tests {
 
     #[test]
     fn the_url_says_consent_and_setup() {
-        assert_eq!(page_url(BASE, false, WindowPlacement::Visible), format!("{BASE}?setup=1"));
-        assert_eq!(page_url(BASE, true, WindowPlacement::Visible), format!("{BASE}?consent=1&setup=1"));
-        assert_eq!(page_url(BASE, true, WindowPlacement::Hidden), format!("{BASE}?consent=1"));
-        assert_eq!(page_url(BASE, false, WindowPlacement::Hidden), BASE);
-        assert_eq!(page_url(BASE, true, WindowPlacement::Kept), format!("{BASE}?consent=1&stay=1"));
+        assert_eq!(page_url(BASE, false, WindowPlacement::Visible, true), format!("{BASE}?setup=1"));
+        assert_eq!(page_url(BASE, true, WindowPlacement::Visible, true), format!("{BASE}?consent=1&setup=1"));
+        assert_eq!(page_url(BASE, true, WindowPlacement::Hidden, true), format!("{BASE}?consent=1"));
+        assert_eq!(page_url(BASE, false, WindowPlacement::Hidden, true), BASE);
+        assert_eq!(page_url(BASE, true, WindowPlacement::Kept, true), format!("{BASE}?consent=1&stay=1"));
+    }
+
+    #[test]
+    fn the_url_says_when_the_hidden_page_has_no_taskbar_button() {
+        assert_eq!(page_url(BASE, true, WindowPlacement::Hidden, false), format!("{BASE}?consent=1&taskbar=0"));
+        assert_eq!(page_url(BASE, false, WindowPlacement::Hidden, false), format!("{BASE}?taskbar=0"));
+        // Only the off-screen page is without one; the windows on screen are unchanged.
+        assert_eq!(page_url(BASE, true, WindowPlacement::Visible, false), format!("{BASE}?consent=1&setup=1"));
+        assert_eq!(page_url(BASE, true, WindowPlacement::Kept, false), format!("{BASE}?consent=1&stay=1"));
     }
 }

@@ -120,11 +120,20 @@ for (const code of Object.keys(locales)) {
 // with every copy).
 const dictFiles = (await readdir(join(kuromojiDir, "dict"))).filter((name) => name.endsWith(".dat.gz"));
 if (dictFiles.length === 0) throw new Error(`no dictionary files in ${join(kuromojiDir, "dict")}`);
+// kuromoji's own dependencies that are bundled with it are MIT, whose notice has to travel with
+// every copy too. legalComments cannot carry it (neither source marks a legal comment), so their
+// LICENSE files go next to kuromoji's. A missing one fails the build rather than ship without it.
+const kuromojiRequire = createRequire(join(kuromojiDir, "package.json"));
+const bundledLicenses = [
+  ["async", "LICENSE", "LICENSE-async.txt"],
+  ["doublearray", "LICENSE.txt", "LICENSE-doublearray.txt"],
+].map(([name, file, as]) => [join(dirname(kuromojiRequire.resolve(`${name}/package.json`)), file), as]);
 async function copyDictionary(to) {
   await mkdir(join(to, "dict"), { recursive: true });
   for (const name of dictFiles) await copyFile(join(kuromojiDir, "dict", name), join(to, "dict", name));
   await copyFile(join(kuromojiDir, "LICENSE-2.0.txt"), join(to, "dict", "LICENSE-kuromoji.txt"));
   await copyFile(join(kuromojiDir, "NOTICE.md"), join(to, "dict", "NOTICE.md"));
+  for (const [from, as] of bundledLicenses) await copyFile(from, join(to, "dict", as));
 }
 await copyDictionary(dist);
 

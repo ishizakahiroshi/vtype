@@ -26,6 +26,7 @@ import {
   visibleTargetFields,
 } from "./detect";
 import { startCompositionTracking } from "./insert";
+import type { StartGuard } from "./visibility";
 import { TOGGLE_SITE_ACK, isToggleSite } from "../shared/messages";
 import {
   DEFAULT_MIC_DISPLAY,
@@ -98,6 +99,11 @@ export interface StartOptions {
   storage?: StorageView | null;
   /** The site the dragged mic position is remembered for. Default: this page's origin. */
   origin?: string;
+  /**
+   * Whether a press may start a recording (content/visibility.ts). Default: the browser's
+   * IntersectionObserver v2; tests, which have none, pass their own.
+   */
+  startGuard?: StartGuard;
 }
 
 function extensionRuntime(): ContentRuntime | null {
@@ -124,13 +130,15 @@ export function startContentScript(options: StartOptions = {}): ContentScript {
   const anchor = createAnchor({
     doc,
     ...(options.hoverCapable !== undefined ? { hoverCapable: options.hoverCapable } : {}),
+    ...(options.startGuard !== undefined ? { startGuard: options.startGuard } : {}),
     isStillTarget: (field) => resolveTarget(field) === field,
     observedAttributes: TARGET_DEFINING_ATTRIBUTES,
     // C7e, `click` (default): pressing the thin mic opens the panel and starts or stops the
     // recording. The panel's own mic keeps doing the same through controller.wire.
     onMicPress: () => recorder?.toggle(),
     // C7e, `hover`: opening the panel is itself the start. autoStart stays silent when it
-    // cannot start, because nobody pressed anything.
+    // cannot start, because nobody pressed anything — except when the mic could not be seen:
+    // it waits until the mic has been in view long enough, and says why if that never comes.
     onOpenChange: (open) => {
       if (open && trigger === "hover") recorder?.autoStart();
     },
@@ -163,6 +171,10 @@ export function startContentScript(options: StartOptions = {}): ContentScript {
     anchor,
     runtime: options.runtime !== undefined ? options.runtime : extensionRuntime(),
     ...(options.language !== undefined ? { language: options.language } : {}),
+    // A page can hide a mic (or slide it under the pointer) to get a press the user meant for
+    // something else: a recording starts only from a control the user could really see.
+    mayStart: () => anchor.mayStart(),
+    startWait: () => anchor.startWait(),
   });
   recorder = controller;
 

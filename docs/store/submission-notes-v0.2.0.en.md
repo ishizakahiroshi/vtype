@@ -11,7 +11,9 @@ Changes since v0.1.0:
 
 - Input modes (normal / English / katakana) and a replacement table. Recognised text is turned
   into katakana with a dictionary shipped inside the package, and the "write B for A" pairs the
-  user entered are applied. Both happen inside the browser only
+  user entered are applied. Both happen inside the browser only. The dictionary's folder `dict/`
+  also holds the licenses of what reads it: kuromoji (`LICENSE-kuromoji.txt`, `NOTICE.md`) and
+  the two MIT libraries bundled with it (`LICENSE-async.txt`, `LICENSE-doublearray.txt`)
 - Reporting a problem: "Open the report form" on the settings page opens GitHub's new-issue form
   in a new tab with the version, OS and browser name filled in. Nothing is sent automatically
 
@@ -28,8 +30,9 @@ Entering text into text fields on web pages by voice.
 The text for `offscreen`, `storage` and the content script's `http://*/*` and `https://*/*` is the
 same as in v0.1.0. No permission is added; only the `storage` text gains:
 
-- `storage` now also keeps the input mode (`inputMode`) and the replacement table
-  (`replacements`, in `chrome.storage.local`)
+- `storage` now also keeps the input mode (`inputMode`), the replacement table
+  (`replacements`, in `chrome.storage.local`) and whether unneeded spaces between Japanese words
+  are removed (`removeJapaneseSpaces`, on by default)
 
 ## Data handling
 

@@ -40,6 +40,8 @@ export interface NativeConfig {
   readonly templates?: readonly string[];
   /** Press the send key right after a template went in. */
   readonly templateSendImmediate?: boolean;
+  /** Remove the spaces between Japanese words (Issue #5); older desktop apps leave it out (on). */
+  readonly removeJapaneseSpaces?: boolean;
 }
 
 export type NativeToExtension =
@@ -62,7 +64,13 @@ export type NativeSessionEvent =
 export type ExtensionToNative =
   | { readonly type: "hello"; readonly extensionVersion: string; readonly browser?: string }
   | { readonly type: "state"; readonly mode: InputMode; readonly recording: boolean }
-  | { readonly type: "session"; readonly event: NativeSessionEvent }
+  | {
+      readonly type: "session";
+      readonly event: NativeSessionEvent;
+      /** Source cycle, for diagnosing late results without logging what was said. */
+      readonly recognitionId?: number;
+      readonly isCurrent?: boolean;
+    }
   | { readonly type: "set-native-config"; readonly config: NativeConfig }
   | { readonly type: "get-native-config" }
   | { readonly type: "error"; readonly code: string }
@@ -132,7 +140,8 @@ export function isNativeConfig(v: unknown): v is NativeConfig {
     (r.sendKey === undefined || r.sendKey === "enter" || r.sendKey === "ctrl-enter") &&
     (r.silenceStopSec === undefined || typeof r.silenceStopSec === "number") &&
     (r.templates === undefined || (Array.isArray(r.templates) && r.templates.every((s) => typeof s === "string"))) &&
-    (r.templateSendImmediate === undefined || typeof r.templateSendImmediate === "boolean")
+    (r.templateSendImmediate === undefined || typeof r.templateSendImmediate === "boolean") &&
+    (r.removeJapaneseSpaces === undefined || typeof r.removeJapaneseSpaces === "boolean")
   );
 }
 
@@ -176,7 +185,9 @@ export function isExtensionToNative(m: unknown): m is ExtensionToNative {
     case "state":
       return isInputMode(r.mode) && typeof r.recording === "boolean";
     case "session":
-      return isNativeSessionEvent(r.event);
+      return isNativeSessionEvent(r.event) &&
+        (r.recognitionId === undefined || (Number.isSafeInteger(r.recognitionId) && (r.recognitionId as number) >= 0)) &&
+        (r.isCurrent === undefined || typeof r.isCurrent === "boolean");
     case "set-native-config":
       return isNativeConfig(r.config);
     case "get-native-config":
