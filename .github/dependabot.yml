@@ -1,0 +1,8 @@
+# The workflow actions are pinned to commit SHAs. Dependabot proposes the updates,
+# so a pin and its version comment move together in a reviewed pull request.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: monthly

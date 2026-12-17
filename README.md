@@ -27,7 +27,7 @@ Which one works where:
 | An app outside the browser (a text editor, a chat client, a terminal) | ❌ | ✅ |
 | How you start | Press the mic beside the field | Press the shortcut, or the mic icon |
 | What you need | Chrome 116 or newer | Google Chrome installed (it runs in the background) |
-| Status | On the Chrome Web Store | 0.1.0 on GitHub Releases, npm and Homebrew; Microsoft Store coming |
+| Status | On the Chrome Web Store | On GitHub Releases, npm and Homebrew; Microsoft Store coming |
 
 Neither brings a speech recognizer of its own. Chrome has speech recognition built in (the Web
 Speech API), and vtype borrows it (the desktop app runs Chrome in the background to do so), so
@@ -85,7 +85,7 @@ app in front. **Google Chrome must be installed.**
 
 ### Install
 
-vtype desktop 0.1.0 is out. Pick one way for your system:
+vtype desktop is out. Pick one way for your system:
 
 - **Windows** (x64): `npm i -g @ishizakahiroshi/vtype` if you have Node.js, or the zip from
   [GitHub Releases](https://github.com/ishizakahiroshi/vtype/releases) (unzip it and double-click
@@ -93,7 +93,7 @@ vtype desktop 0.1.0 is out. Pick one way for your system:
 - **macOS** (Apple silicon and Intel): `brew install ishizakahiroshi/tap/vtype` with Homebrew, or
   `npm i -g @ishizakahiroshi/vtype`, or the `macos-universal` tar.gz from GitHub Releases.
 - **Linux** (x64): on Debian and Ubuntu, the `.deb` from GitHub Releases
-  (`sudo apt install ./vtype_0.1.0_amd64.deb`); elsewhere, `npm i -g @ishizakahiroshi/vtype` or the
+  (`sudo apt install ./vtype_*_amd64.deb`); elsewhere, `npm i -g @ishizakahiroshi/vtype` or the
   `linux-x64` tar.gz.
 
 What differs between them:

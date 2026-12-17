@@ -29,7 +29,7 @@ vtype には 2 つの形があります。別々のプログラムで、どち�
 | ブラウザ以外のアプリ（テキストエディター、チャット、ターミナルなど） | ❌ | ✅ |
 | 始め方 | 欄の横のマイクを押す | ショートカットか、マイクアイコンを押す |
 | 必要なもの | Chrome 116 以降 | Google Chrome（裏で動かすため） |
-| 公開状況 | Chrome ウェブストアで公開中 | 0.1.0 を GitHub Releases・npm・Homebrew で公開中。Microsoft Store は準備中 |
+| 公開状況 | Chrome ウェブストアで公開中 | GitHub Releases・npm・Homebrew で公開中。Microsoft Store は準備中 |
 
 どちらも音声認識を自前では持っていません。Chrome には音声認識（Web Speech API）が組み込まれていて、
 vtype はそれを借りています（デスクトップ版は、そのために Chrome を裏で動かします）。そのため API キーも
@@ -88,7 +88,7 @@ vtype デスクトップ版（Windows・macOS・Linux）は、同じ音声認識
 
 ### インストール
 
-vtype デスクトップ版 0.1.0 を公開しました。お使いの OS に合わせて、どれか 1 つの方法で入れてください。
+vtype デスクトップ版を公開しています。お使いの OS に合わせて、どれか 1 つの方法で入れてください。
 
 - **Windows**（x64）: Node.js があれば `npm i -g @ishizakahiroshi/vtype`。または
   [GitHub Releases](https://github.com/ishizakahiroshi/vtype/releases) の zip（展開して `vtype.exe` を
@@ -96,7 +96,7 @@ vtype デスクトップ版 0.1.0 を公開しました。お使いの OS に合
 - **macOS**（Apple シリコンと Intel）: Homebrew で `brew install ishizakahiroshi/tap/vtype`。または
   `npm i -g @ishizakahiroshi/vtype`、GitHub Releases の `macos-universal` の tar.gz。
 - **Linux**（x64）: Debian と Ubuntu では GitHub Releases の `.deb`
-  （`sudo apt install ./vtype_0.1.0_amd64.deb`）。それ以外では `npm i -g @ishizakahiroshi/vtype` か、
+  （`sudo apt install ./vtype_*_amd64.deb`）。それ以外では `npm i -g @ishizakahiroshi/vtype` か、
   `linux-x64` の tar.gz。
 
 入れ方による違い:
