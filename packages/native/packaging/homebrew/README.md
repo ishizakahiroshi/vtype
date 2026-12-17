@@ -3,7 +3,8 @@
 `vtype.rb` is a template. Nothing here publishes it: copying the release's formula into the tap
 is a release step taken by hand. The tap is
 [`ishizakahiroshi/homebrew-tap`](https://github.com/ishizakahiroshi/homebrew-tap), and the formula
-is its `Formula/vtype.rb` (0.1.0 since 2026-09-24).
+is its `Formula/vtype.rb`. When copying, the formula's header comment may be kept as the tap
+has it; the lines below `class Vtype` must match the release's `vtype.rb`.
 
 ## How the formula gets its values
 
