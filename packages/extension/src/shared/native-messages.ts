@@ -22,6 +22,8 @@ export interface NativeConfig {
     readonly scale?: number;
   };
   readonly inject: "auto" | "type" | "paste";
+  /** Line breaks into terminal emulators; older desktop apps leave it out (blocked). */
+  readonly terminalNewlines?: "block" | "allow";
   readonly besideField: {
     readonly enabled: boolean;
     readonly trigger: "focus" | "hover";
@@ -130,6 +132,7 @@ export function isNativeConfig(v: unknown): v is NativeConfig {
     typeof icon.hideOnFullscreen === "boolean" &&
     (icon.scale === undefined || (typeof icon.scale === "number" && Number.isInteger(icon.scale))) &&
     (r.inject === "auto" || r.inject === "type" || r.inject === "paste") &&
+    (r.terminalNewlines === undefined || r.terminalNewlines === "block" || r.terminalNewlines === "allow") &&
     typeof beside.enabled === "boolean" &&
     (beside.trigger === "focus" || beside.trigger === "hover") &&
     (beside.inChrome === undefined || typeof beside.inChrome === "boolean") &&

@@ -57,6 +57,9 @@ pub struct NativeConfig {
     pub hotkey: Option<String>,
     pub icon: IconConfig,
     pub inject: InjectMethod,
+    /// What to do with dictated line breaks when the target is a terminal, where Enter submits
+    /// the command line. Default off: the text is not inserted, so a newline cannot run a command.
+    pub terminal_newlines: TerminalNewlines,
     pub beside_field: BesideFieldConfig,
     /// Extension IDs allowed besides the store build (development builds).
     pub extra_extension_ids: Vec<String>,
@@ -121,6 +124,17 @@ pub enum SendKey {
     CtrlEnter,
 }
 
+/// Whether line breaks may be inserted into terminal emulators, where Enter submits the command.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TerminalNewlines {
+    /// Refuse the whole insertion when it contains a line break.
+    #[default]
+    Block,
+    /// Keep the historical behaviour: line breaks become Enter / pasted newlines in terminals.
+    Allow,
+}
+
 /// "Stop after you finish speaking", in seconds: 0 is off, at most `SILENCE_STOP_MAX`. The same
 /// range as vtype-core's Whisper auto-stop.
 pub const SILENCE_STOP_DEFAULT: u8 = 3;
@@ -142,6 +156,7 @@ impl Default for NativeConfig {
             hotkey: None,
             icon: IconConfig::default(),
             inject: InjectMethod::Auto,
+            terminal_newlines: TerminalNewlines::Block,
             beside_field: BesideFieldConfig::default(),
             extra_extension_ids: Vec::new(),
             consented: false,
@@ -294,6 +309,31 @@ fn backup_path(path: &Path) -> PathBuf {
     (1..=BACKUPS).map(slot).find(|p| !p.exists()).unwrap_or_else(|| slot(BACKUPS))
 }
 
+#[cfg(windows)]
+fn restrict_to_owner(path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use interprocess::os::windows::security_descriptor::AsSecurityDescriptor;
+    use windows_sys::Win32::Security::{
+        SetFileSecurityW, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+
+    let sd = crate::ipc::owner::only_this_user()?;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    if unsafe {
+        SetFileSecurityW(
+            wide.as_ptr(),
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            sd.as_sd().cast_mut(),
+        )
+    } == 0
+    {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 /// Writes through a temporary file so a crash never leaves half a config behind.
 pub fn save(path: &Path, cfg: &NativeConfig) -> io::Result<()> {
     if let Some(dir) = path.parent() {
@@ -302,6 +342,13 @@ pub fn save(path: &Path, cfg: &NativeConfig) -> io::Result<()> {
     let tmp = path.with_extension("json.tmp");
     let text = serde_json::to_string_pretty(cfg).map_err(io::Error::other)?;
     fs::write(&tmp, text)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(windows)]
+    restrict_to_owner(&tmp)?;
     fs::rename(&tmp, path)
 }
 
@@ -324,6 +371,7 @@ mod tests {
         assert!(cfg.icon.hide_on_fullscreen);
         assert_eq!(cfg.icon.x, None);
         assert_eq!(cfg.inject, InjectMethod::Auto);
+        assert_eq!(cfg.terminal_newlines, TerminalNewlines::Block);
         assert!(!cfg.beside_field.enabled);
         assert_eq!(cfg.beside_field.trigger, BesideFieldTrigger::Focus);
         assert!(cfg.beside_field.in_chrome);
@@ -345,6 +393,16 @@ mod tests {
         assert!(!off.remove_japanese_spaces);
         assert_eq!(serde_json::to_value(NativeConfig::default()).unwrap()["removeJapaneseSpaces"], true);
         assert_eq!(serde_json::to_value(&off).unwrap()["removeJapaneseSpaces"], false);
+    }
+
+    #[test]
+    fn terminal_newlines_are_blocked_unless_allowed_and_old_files_read_as_blocked() {
+        let old: NativeConfig = serde_json::from_str(r#"{"inject":"auto"}"#).unwrap();
+        assert_eq!(old.terminal_newlines, TerminalNewlines::Block);
+        let allow: NativeConfig = serde_json::from_str(r#"{"terminalNewlines":"allow"}"#).unwrap();
+        assert_eq!(allow.terminal_newlines, TerminalNewlines::Allow);
+        assert_eq!(serde_json::to_value(NativeConfig::default()).unwrap()["terminalNewlines"], "block");
+        assert_eq!(serde_json::to_value(&allow).unwrap()["terminalNewlines"], "allow");
     }
 
     #[test]
@@ -409,6 +467,17 @@ mod tests {
         cfg.remove_japanese_spaces = false;
         save(&path, &cfg).unwrap();
         assert_eq!(load(&path), (cfg, LoadOutcome::Loaded));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_config_is_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("private");
+        let path = dir.join("config.json");
+        save(&path, &NativeConfig::default()).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         let _ = fs::remove_dir_all(&dir);
     }
 

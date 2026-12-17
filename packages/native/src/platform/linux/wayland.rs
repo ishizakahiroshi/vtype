@@ -91,17 +91,25 @@ pub struct Routes {
     pub terminal: bool,
 }
 
+fn put_unrecorded(clipboard: &mut arboard::Clipboard, text: &str) -> Result<(), String> {
+    use arboard::SetExtLinux;
+    clipboard.set().exclude_from_history().text(text.to_string()).map_err(|e| format!("clipboard: {e}"))
+}
+
 impl WaylandRoutes for Routes {
     fn portal_paste(&mut self, text: &str) -> Result<(), String> {
         let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("clipboard: {e}"))?;
         let previous = clipboard.get_text().ok();
-        clipboard.set_text(text.to_string()).map_err(|e| format!("clipboard: {e}"))?;
+        put_unrecorded(&mut clipboard, text)?;
         let pressed = zbus::block_on(portal_paste_chord(self.terminal)).map_err(|e| e.to_string());
         thread::sleep(PASTE_RESTORE_DELAY);
-        // Pasted: bring back what the clipboard held. Not pasted: the next route may use the
-        // clipboard, so the text stays on it.
-        if let (Ok(()), Some(old)) = (&pressed, previous) {
-            let _ = clipboard.set_text(old);
+        match previous {
+            Some(old) => {
+                let _ = put_unrecorded(&mut clipboard, &old);
+            }
+            None => {
+                let _ = clipboard.clear();
+            }
         }
         pressed
     }

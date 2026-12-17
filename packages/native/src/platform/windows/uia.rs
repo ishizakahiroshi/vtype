@@ -7,6 +7,10 @@
 use std::cell::RefCell;
 
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+use windows::Win32::System::Ole::{
+    SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetElemsize, SafeArrayGetLBound, SafeArrayGetUBound,
+    SafeArrayUnaccessData,
+};
 use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomationElement};
 
 use crate::platform::{FieldInfo, Rect};
@@ -36,6 +40,49 @@ pub fn focused_element() -> Option<IUIAutomationElement> {
     unsafe { uia.GetFocusedElement().ok() }
 }
 
+/// The element's UIA runtime id as opaque bytes. It is not stable across restarts, only stable
+/// enough to tell whether the same element still has the focus during one insertion.
+fn runtime_id(element: &IUIAutomationElement) -> Option<String> {
+    unsafe {
+        let array = element.GetRuntimeId().ok()?;
+        if array.is_null() {
+            return None;
+        }
+        let finish = |value: Option<String>| {
+            let _ = SafeArrayDestroy(array);
+            value
+        };
+        let lower = match SafeArrayGetLBound(array, 1) {
+            Ok(v) => v,
+            Err(_) => return finish(None),
+        };
+        let upper = match SafeArrayGetUBound(array, 1) {
+            Ok(v) => v,
+            Err(_) => return finish(None),
+        };
+        if upper < lower {
+            return finish(None);
+        }
+        let count = (upper - lower + 1) as usize;
+        let len = match count.checked_mul(SafeArrayGetElemsize(array) as usize) {
+            Some(v) => v,
+            None => return finish(None),
+        };
+        let mut data = std::ptr::null_mut();
+        if SafeArrayAccessData(array, &mut data).is_err() || data.is_null() {
+            return finish(None);
+        }
+        let bytes = std::slice::from_raw_parts(data as *const u8, len);
+        let mut hex = String::with_capacity(len * 2);
+        for byte in bytes {
+            use std::fmt::Write;
+            let _ = write!(hex, "{byte:02x}");
+        }
+        let _ = SafeArrayUnaccessData(array);
+        finish(Some(hex))
+    }
+}
+
 pub fn describe(element: &IUIAutomationElement) -> FieldInfo {
     unsafe {
         let is_password = element.CurrentIsPassword().ok().map(|b| b.as_bool());
@@ -48,7 +95,9 @@ pub fn describe(element: &IUIAutomationElement) -> FieldInfo {
         let app_id = element.CurrentProcessId().ok().and_then(|pid| super::system_process_name(pid as u32));
         // The same test as the beside mic's: an editable edit or document control.
         let is_text_field = Some(super::beside::probe(element, false).is_text_field);
-        FieldInfo { is_password, caret_rect, app_id, is_text_field }
+        let focus_key = runtime_id(element);
+        let is_terminal = super::inject::is_terminal_app(app_id.as_deref());
+        FieldInfo { is_password, caret_rect, app_id, is_text_field, focus_key, is_terminal }
     }
 }
 

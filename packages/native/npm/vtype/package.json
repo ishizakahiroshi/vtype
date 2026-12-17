@@ -1,6 +1,6 @@
 {
   "name": "@ishizakahiroshi/vtype",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "vtype desktop: voice input into any app, with Google Chrome's speech recognition",
   "license": "MIT",
   "author": "ishizakahiroshi <ishizakahiroshi.dev@gmail.com>",
@@ -20,9 +20,9 @@
     "node": ">=18"
   },
   "optionalDependencies": {
-    "@ishizakahiroshi/vtype-darwin-arm64": "0.1.0",
-    "@ishizakahiroshi/vtype-darwin-x64": "0.1.0",
-    "@ishizakahiroshi/vtype-linux-x64": "0.1.0",
-    "@ishizakahiroshi/vtype-win32-x64": "0.1.0"
+    "@ishizakahiroshi/vtype-darwin-arm64": "0.2.0",
+    "@ishizakahiroshi/vtype-darwin-x64": "0.2.0",
+    "@ishizakahiroshi/vtype-linux-x64": "0.2.0",
+    "@ishizakahiroshi/vtype-win32-x64": "0.2.0"
   }
 }

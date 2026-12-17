@@ -36,6 +36,10 @@ pub enum PlatformError {
     Unsupported,
     #[error("{0}")]
     Failed(String),
+    /// The focused element changed while text was being inserted; continuing could put the rest
+    /// into a credential prompt or another app.
+    #[error("the focused field changed during input")]
+    FocusChanged,
 }
 
 impl PlatformError {
@@ -163,6 +167,11 @@ pub struct FieldInfo {
     /// `Some(true)` for an editable text field (what the clear button may empty); `None` when the
     /// OS could not say.
     pub is_text_field: Option<bool>,
+    /// Opaque identity of the focused element, when the OS has one stable enough to compare during
+    /// one insertion. Never the element's name or text.
+    pub focus_key: Option<String>,
+    /// The focused element or foreground app is a terminal emulator, as far as the OS tells.
+    pub is_terminal: bool,
 }
 
 /// Whether vtype starts at sign-in (plan C12), for the settings page.
@@ -191,6 +200,16 @@ pub trait Platform: Send + Sync {
     fn set_tray(&self, state: &TrayState);
     fn register_hotkey(&self, spec: &str) -> Result<(), PlatformError>;
     fn inject_text(&self, text: &str, method: InjectMethod) -> Result<InjectOutcome, PlatformError>;
+    /// Type or paste text, asking `should_continue` whether the foreground target is unchanged
+    /// before long or irreversible parts. Platforms that do not override this cannot re-check.
+    fn inject_text_guarded(
+        &self,
+        text: &str,
+        method: InjectMethod,
+        _should_continue: &dyn Fn() -> bool,
+    ) -> Result<InjectOutcome, PlatformError> {
+        self.inject_text(text, method)
+    }
     /// Presses `keys` in the foreground app.
     fn press_keys(&self, _keys: EditKeys) -> Result<(), PlatformError> {
         Err(PlatformError::Failed("pressing keys is not implemented here".into()))

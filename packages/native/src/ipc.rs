@@ -69,7 +69,7 @@ fn connect_checked(endpoint: &str, is_ours: impl Fn(u32) -> bool) -> io::Result<
 
 /// Who owns a process, and a security descriptor that lets only this user in.
 #[cfg(windows)]
-mod owner {
+pub(crate) mod owner {
     use std::ffi::c_void;
     use std::io;
     use std::ptr;

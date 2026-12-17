@@ -4,7 +4,8 @@
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use objc2_foundation::NSLocale;
+use objc2_app_kit::{NSPasteboard, NSPasteboardContentsOptions, NSPasteboardTypeString};
+use objc2_foundation::{NSArray, NSLocale, NSString};
 
 use crate::launch_agent;
 use crate::platform::{Autostart, PlatformError};
@@ -104,8 +105,29 @@ pub fn open_url(url: &str) -> Result<(), PlatformError> {
     open::that(url).map_err(PlatformError::failed)
 }
 
+fn mark_private(board: &NSPasteboard) {
+    let transient = NSString::from_str("org.nspasteboard.TransientType");
+    let concealed = NSString::from_str("org.nspasteboard.ConcealedType");
+    let types = NSArray::from_slice(&[&*transient, &*concealed]);
+    unsafe { board.addTypes_owner(&types, None) };
+}
+
+pub fn mark_clipboard_private() {
+    mark_private(&NSPasteboard::generalPasteboard());
+}
+
+pub fn copy_text_private(text: &str) -> Result<(), PlatformError> {
+    let board = NSPasteboard::generalPasteboard();
+    board.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
+    if !board.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString }) {
+        return Err(PlatformError::Failed("the pasteboard rejected the text".into()));
+    }
+    mark_private(&board);
+    Ok(())
+}
+
 pub fn copy_to_clipboard(text: &str) -> Result<(), PlatformError> {
-    arboard::Clipboard::new().and_then(|mut c| c.set_text(text.to_string())).map_err(PlatformError::failed)
+    copy_text_private(text)
 }
 
 /// e.g. `macOS 15.1`.

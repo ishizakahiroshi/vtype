@@ -99,6 +99,10 @@ export interface SpeechPageOptions {
   closeWindow?: () => void;
   /** Where the window's `focus` / `blur` arrive. Default: `window`. */
   win?: Pick<EventTarget, "addEventListener"> | null;
+  /** In-memory credential embedded by the desktop app's server. Default: its bootstrap global. */
+  sessionKey?: string;
+  /** Consent as the desktop app's server vouched for it. Default: its bootstrap global. */
+  consented?: boolean;
 }
 
 export interface SpeechPage {
@@ -110,14 +114,24 @@ export interface SpeechPage {
   requestMicrophone(): Promise<void>;
 }
 
-/** `ws://host/t/<token>/ws` for a page at `http://host/t/<token>/speech`. */
-export function socketUrl(href: string): string {
+/** `ws://host/.../ws` for a page at `http://host/.../speech`, with its in-memory session key. */
+export function socketUrl(href: string, sessionKey?: string): string {
   const url = new URL(href);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   url.pathname = url.pathname.replace(/[^/]*$/, "ws");
   url.search = "";
+  if (sessionKey !== undefined && sessionKey !== "") url.searchParams.set("session", sessionKey);
   url.hash = "";
   return url.toString();
+}
+
+interface PageBootstrap {
+  sessionKey?: unknown;
+  consented?: unknown;
+}
+
+function bootstrap(): PageBootstrap {
+  return ((globalThis as { __VTYPE_BOOTSTRAP__?: PageBootstrap }).__VTYPE_BOOTSTRAP__ ?? {}) as PageBootstrap;
 }
 
 export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
@@ -132,8 +146,10 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
     options.queryMicrophone ??
     (async () => (await nav!.permissions.query({ name: "microphone" as PermissionName })).state);
 
+  const boot = bootstrap();
+  const sessionKey = options.sessionKey ?? (typeof boot.sessionKey === "string" ? boot.sessionKey : undefined);
   const params = new URL(href).searchParams;
-  let consented = params.get("consent") === "1";
+  let consented = options.consented ?? boot.consented === true;
   const setup = params.get("setup") === "1";
   const stay = params.get("stay") === "1";
   /** The desktop app took the window's taskbar button away (Windows): there is nothing to click. */
@@ -296,7 +312,7 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
   function open(): void {
     let next: SocketLike;
     try {
-      next = connect(socketUrl(href));
+      next = connect(socketUrl(href, sessionKey));
     } catch {
       retry();
       return;

@@ -86,6 +86,29 @@ impl Platform for LinuxPlatform {
         }
     }
 
+    fn inject_text_guarded(
+        &self,
+        text: &str,
+        method: InjectMethod,
+        should_continue: &dyn Fn() -> bool,
+    ) -> Result<InjectOutcome, PlatformError> {
+        if !should_continue() {
+            return Err(PlatformError::FocusChanged);
+        }
+        match self.session {
+            Session::X11 => x11::inject_guarded(text, method, should_continue),
+            Session::Wayland => {
+                // The portal paste is one short chord. ydotool types as one external command and
+                // cannot yet be interrupted mid-text, so it is checked before it starts.
+                let mut routes = wayland::Routes { terminal: self.focus.is_terminal() };
+                let result = crate::wayland_inject::inject_wayland_guarded(text, &mut routes, should_continue);
+                self.note("wayland_inject", result.trail);
+                result.outcome
+            }
+            Session::Unknown => Err(PlatformError::Unsupported),
+        }
+    }
+
     fn press_keys(&self, keys: super::EditKeys) -> Result<(), PlatformError> {
         // Wayland does not let an app press keys in another one (typing there has its own fallback).
         match self.session {

@@ -138,6 +138,7 @@ fn build_items(
 /// clipboard back. The clipboard is emptied first, so "nothing selected" is not mistaken for the
 /// text that was already on it. Like pasting, only text is put back: an image on the clipboard is
 /// lost.
+#[cfg(not(windows))]
 pub fn copy_selection_with(
     press_copy: impl FnOnce() -> Result<(), crate::platform::PlatformError>,
 ) -> Result<Option<String>, crate::platform::PlatformError> {
