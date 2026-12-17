@@ -5,8 +5,10 @@
 //!
 //! Safety (parent plan S6):
 //! - it listens on 127.0.0.1 only, never on every interface;
-//! - every path carries a token made fresh at each start (`/t/<token>/…`). A wrong token, a missing
-//!   one and a missing file all get the same 404, so the token cannot be guessed piece by piece;
+//! - Chrome is launched at a single-use, short-lived `/b/<nonce>/…` address. The page is served
+//!   there once, with a fresh in-memory session key embedded in the HTML; WebSocket and settings API
+//!   requests must show that key. The key never goes into the URL, so browser history/session files
+//!   only keep a nonce that has already been spent;
 //! - the WebSocket is accepted only from the page itself: `Origin` must be exactly
 //!   `http://127.0.0.1:<port>`, so a web site open in some browser cannot connect.
 //!
@@ -18,7 +20,7 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -148,7 +150,6 @@ const CONFIG_WAIT: Duration = Duration::from_secs(2);
 
 pub struct SpeechHost {
     port: u16,
-    token: String,
 }
 
 impl SpeechHost {
@@ -162,9 +163,9 @@ impl SpeechHost {
         format!("http://127.0.0.1:{}", self.port)
     }
 
-    /// What Chrome opens.
+    /// The speech page's logical address. `launch_url` turns it into the one-use address Chrome opens.
     pub fn page_url(&self) -> String {
-        format!("{}/t/{}/speech", self.origin(), self.token)
+        format!("{}/speech", self.origin())
     }
 }
 
@@ -175,8 +176,8 @@ pub fn start(tx: Sender<Event>) -> Result<SpeechHost> {
 
 fn start_on(ports: &[u16], tx: Sender<Event>) -> Result<SpeechHost> {
     let (listener, port) = bind(ports)?;
-    let host = SpeechHost { port, token: new_token()? };
-    let token = host.token.clone();
+    let host = SpeechHost { port };
+    let channel_key = new_token()?;
     let origin = host.origin();
     let active_conns = Arc::new(AtomicUsize::new(0));
     let unchecked = Arc::new(Mutex::new(Unchecked::default()));
@@ -188,14 +189,14 @@ fn start_on(ports: &[u16], tx: Sender<Event>) -> Result<SpeechHost> {
                     let Some(entry) = add_unchecked(&unchecked, &stream) else { continue };
                     #[cfg(test)]
                     let hold = tests::take_hold(port);
-                    let (tx, token, origin) = (tx.clone(), token.clone(), origin.clone());
+                    let (tx, origin, channel_key) = (tx.clone(), origin.clone(), channel_key.clone());
                     let active = active_conns.clone();
                     thread::spawn(move || {
                         #[cfg(test)]
                         if let Some(hold) = hold {
                             let _ = hold.recv();
                         }
-                        if let Err(e) = serve(stream, entry, &active, port, &token, &origin, tx) {
+                        if let Err(e) = serve(stream, entry, &active, port, &origin, &channel_key, tx) {
                             tracing::debug!(error = %e, "speech page connection ended");
                         }
                     });
@@ -318,35 +319,142 @@ fn not_found(stream: &mut TcpStream) -> io::Result<()> {
 
 /// How long a launch address stays valid.
 const LAUNCH_TTL: Duration = Duration::from_secs(30);
-/// Launch addresses handed out and not yet used (with when they expire).
-static LAUNCH_NONCES: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
 
-/// The address to give the browser's command line for `url` (`.../t/<token>/<rest>`): a
-/// single-use, short-lived address (`/b/<nonce>/<rest>`) that redirects to `url`.
-/// Anything else is returned unchanged.
-pub fn launch_url(url: &str) -> String {
-    let Some((origin, rest)) = url.split_once("/t/") else { return url.to_string() };
-    let Some((_, tail)) = rest.split_once('/') else { return url.to_string() };
-    let Ok(nonce) = new_token() else { return url.to_string() };
-    let now = Instant::now();
-    let mut live = LAUNCH_NONCES.lock().unwrap_or_else(|e| e.into_inner());
-    live.retain(|(_, until)| *until > now);
-    live.push((nonce.clone(), now + LAUNCH_TTL));
-    format!("{origin}/b/{nonce}/{tail}")
+struct LaunchNonce {
+    name: String,
+    consented: bool,
+    until: Instant,
 }
 
-/// Uses up a launch address. True once, and only before it expires.
-fn take_launch_nonce(nonce: &str) -> bool {
+/// Launch addresses handed out and not yet used. Each is bound to the page it was made for.
+static LAUNCH_NONCES: Mutex<Vec<(String, LaunchNonce)>> = Mutex::new(Vec::new());
+
+struct PageSession {
+    key: String,
+    name: String,
+}
+
+/// Pages served from a spent launch nonce. The key is embedded in the HTML response, not the URL.
+static PAGE_SESSIONS: LazyLock<Mutex<HashMap<String, PageSession>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn query_has(query: Option<&str>, wanted: &str) -> bool {
+    query.unwrap_or_default().split('&').any(|part| part == wanted)
+}
+
+/// The logical page (`speech` or `settings`) in an internal URL, and its query.
+fn logical_page(url: &str) -> Option<(&'static str, Option<&str>, &str)> {
+    for name in ["speech", "settings"] {
+        let marker = format!("/{name}");
+        if let Some(i) = url.find(&marker) {
+            let rest = &url[i + marker.len()..];
+            if rest.is_empty() {
+                return Some((name, None, ""));
+            }
+            if let Some(hash) = rest.strip_prefix('#') {
+                return Some((name, None, if hash.is_empty() { "" } else { rest }));
+            }
+            if let Some(query_hash) = rest.strip_prefix('?') {
+                let (query, hash) = match query_hash.split_once('#') {
+                    Some((q, _)) => (q, &rest[1 + q.len()..]),
+                    None => (query_hash, ""),
+                };
+                return Some((name, Some(query), hash));
+            }
+        }
+    }
+    None
+}
+
+/// The address to give the browser's command line for a logical page URL: a single-use,
+/// short-lived `/b/<nonce>/<page>` address. Anything else is returned unchanged.
+pub fn launch_url(url: &str) -> String {
+    let Some((name, query, hash)) = logical_page(url) else { return url.to_string() };
+    let Some((origin, _)) = url.split_once(&format!("/{name}")) else { return url.to_string() };
+    let Ok(nonce) = new_token() else { return url.to_string() };
+    let now = Instant::now();
+    let consented = query.is_some_and(|q| q.split('&').any(|part| part == "consent=1"));
+    let mut live = LAUNCH_NONCES.lock().unwrap_or_else(|e| e.into_inner());
+    live.retain(|(_, launch)| launch.until > now);
+    live.push((nonce.clone(), LaunchNonce { name: name.into(), consented, until: now + LAUNCH_TTL }));
+    let query = query.map(|q| format!("?{q}")).unwrap_or_default();
+    format!("{origin}/b/{nonce}/{name}{query}{hash}")
+}
+
+/// Uses up a launch address for its own page. Some(consented) once, and only before it expires.
+fn take_launch_nonce(nonce: &str, name: &str) -> Option<bool> {
     let now = Instant::now();
     let mut live = LAUNCH_NONCES.lock().unwrap_or_else(|e| e.into_inner());
-    live.retain(|(_, until)| *until > now);
-    match live.iter().position(|(n, _)| n == nonce) {
-        Some(i) => {
-            live.swap_remove(i);
-            true
-        }
-        None => false,
+    live.retain(|(_, launch)| launch.until > now);
+    let i = live.iter().position(|(n, launch)| n == nonce && launch.name == name)?;
+    let (_, launch) = live.swap_remove(i);
+    Some(launch.consented)
+}
+
+fn session(nonce: &str) -> Option<(String, String)> {
+    let sessions = PAGE_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+    sessions.get(nonce).map(|s| (s.key.clone(), s.name.clone()))
+}
+
+fn query_session(head: &Head, nonce: &str) -> bool {
+    let Some((key, _)) = session(nonce) else { return false };
+    query_has(head.query.as_deref(), &format!("session={key}"))
+}
+
+fn header_session(head: &Head, nonce: &str) -> bool {
+    let Some((key, _)) = session(nonce) else { return false };
+    head.headers.get("x-vtype-session").is_some_and(|v| v == &key)
+}
+
+fn bootstrap_html(name: &str, session_key: &str, channel_key: &str, consented: bool) -> Option<Vec<u8>> {
+    let file = if name == "speech" { "speech.html" } else { "settings.html" };
+    let (_, body) = asset(file)?;
+    let html = String::from_utf8_lossy(body);
+    let boot = serde_json::json!({
+        "sessionKey": session_key,
+        "settingsChannel": channel_key,
+        "consented": consented,
+    });
+    let inject = format!("<script>window.__VTYPE_BOOTSTRAP__={boot};</script>");
+    let html = match html.find("<script src=") {
+        Some(i) => format!("{}{inject}{}", &html[..i], &html[i..]),
+        None => html.replace("</body>", &format!("{inject}</body>")),
+    };
+    Some(html.into_bytes())
+}
+
+/// Linux exposes the owner uid of a TCP socket in `/proc/net/tcp`. That is not a general peer
+/// credential mechanism, but it is enough to keep another Unix user from spending a launch nonce
+/// they read from Chrome's command line. On other desktops this check is not available; the
+/// single-use nonce and in-memory session key still apply there.
+#[cfg(target_os = "linux")]
+fn same_user_connection(stream: &TcpStream) -> bool {
+    fn hex_port(field: &str) -> Option<u16> {
+        field.rsplit_once(':').and_then(|(_, port)| u16::from_str_radix(port, 16).ok())
     }
+    fn own_uid() -> Option<u32> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        status.lines().find(|line| line.starts_with("Uid:"))?.split_whitespace().nth(1)?.parse().ok()
+    }
+    let (Ok(local), Ok(peer)) = (stream.local_addr(), stream.peer_addr()) else { return false };
+    let Ok(table) = std::fs::read_to_string("/proc/net/tcp") else { return false };
+    let uid = table.lines().skip(1).find_map(|line| {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() > 7 && hex_port(cols[1]) == Some(local.port()) && hex_port(cols[2]) == Some(peer.port()) {
+            cols[7].parse::<u32>().ok()
+        } else {
+            None
+        }
+    });
+    match (uid, own_uid()) {
+        (Some(peer), Some(own)) => peer == own,
+        // Fail closed for the sensitive loopback server when Linux cannot say who connected.
+        _ => false,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn same_user_connection(_stream: &TcpStream) -> bool {
+    true
 }
 
 fn serve(
@@ -354,66 +462,79 @@ fn serve(
     unchecked: UncheckedEntry,
     active: &Arc<AtomicUsize>,
     port: u16,
-    token: &str,
     origin: &str,
+    channel_key: &str,
     tx: Sender<Event>,
 ) -> io::Result<()> {
+    if !same_user_connection(&stream) {
+        return refuse(&mut stream, "403 Forbidden", b"forbidden");
+    }
     unchecked.waiting();
     let Some(head) = read_head(&mut stream, Instant::now() + HEAD_TIMEOUT)? else { return Ok(()) };
     let host_hdr = head.headers.get("host").map(String::as_str);
     if !valid_host(host_hdr, port) {
         return refuse(&mut stream, "403 Forbidden", b"forbidden");
     }
-    if let Some(rest) = head.path.strip_prefix("/b/") {
-        let Some((nonce, name)) = rest.split_once('/') else { return not_found(&mut stream) };
-        if head.method != "GET" || name.contains("..") || !take_launch_nonce(nonce) {
-            return not_found(&mut stream);
-        }
-        let query = head.query.as_deref().map(|q| format!("?{q}")).unwrap_or_default();
-        let reply = format!(
-            "HTTP/1.1 302 Found\r\nLocation: /t/{token}/{name}{query}\r\nContent-Length: 0\r\n\
-             Cache-Control: no-store\r\nConnection: close\r\n\r\n"
-        );
-        stream.write_all(reply.as_bytes())?;
-        return stream.flush();
-    }
-    // Everything that is not this start's token gets the same answer.
-    let Some(name) =
-        head.path.strip_prefix("/t/").and_then(|p| p.strip_prefix(token)).and_then(|p| p.strip_prefix('/'))
-    else {
+    let Some(rest) = head.path.strip_prefix("/b/") else { return not_found(&mut stream) };
+    let Some((nonce, name)) = rest.split_once('/') else { return not_found(&mut stream) };
+    if name.contains("..") {
         return not_found(&mut stream);
-    };
-    // It showed the token: from here it counts among the pages' own connections.
+    }
+
+    // The launch nonce is spent only by the page it was made for. The answer is the page itself,
+    // served at the launch address rather than a redirect: browser history then contains only a
+    // nonce that cannot be used again, while the session key stays in the page's memory.
+    if (name == "speech" || name == "settings") && head.method == "GET" {
+        let Some(consented) = take_launch_nonce(nonce, name) else { return not_found(&mut stream) };
+        let Ok(key) = new_token() else { return unavailable(&mut stream) };
+        PAGE_SESSIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(nonce.to_string(), PageSession { key: key.clone(), name: name.into() });
+        let Some(body) = bootstrap_html(name, &key, channel_key, consented) else { return not_found(&mut stream) };
+        drop(unchecked);
+        let Some(_place) = take_place(active) else { return unavailable(&mut stream) };
+        return respond(&mut stream, "200 OK", "text/html; charset=utf-8", &body);
+    }
+
+    // Everything below belongs to a page already served at this nonce. The nonce in the URL is not
+    // a credential after the first GET: sensitive endpoints need the session key embedded in that
+    // page; static assets are public but are not served without a live page session.
+    let Some((_key, _session_name)) = session(nonce) else { return not_found(&mut stream) };
     drop(unchecked);
     let Some(_place) = take_place(active) else {
         tracing::warn!("speech page connection refused: max connections reached");
         return unavailable(&mut stream);
     };
-    if name == "api/config" {
-        return serve_config(stream, head, origin, tx);
-    }
-    if name == "api/open" {
-        return serve_open(stream, head, origin, tx);
-    }
-    if name == "api/autostart" {
-        return serve_autostart(stream, head, origin, tx);
-    }
-    if head.method != "GET" || name.contains("..") {
-        return not_found(&mut stream);
-    }
     if name == "ws" {
+        if !query_session(&head, nonce) {
+            return respond(&mut stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden");
+        }
         return serve_socket(stream, head, origin, tx);
     }
-    if name == "api/about" {
-        let body = serde_json::to_vec(&serde_json::json!({ "version": env!("CARGO_PKG_VERSION") }))
-            .map_err(io::Error::other)?;
-        return respond(&mut stream, "200 OK", "application/json; charset=utf-8", &body);
+    if name.starts_with("api/") {
+        if !header_session(&head, nonce) {
+            return respond(&mut stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden");
+        }
+        if name == "api/config" {
+            return serve_config(stream, head, origin, tx);
+        }
+        if name == "api/open" {
+            return serve_open(stream, head, origin, tx);
+        }
+        if name == "api/autostart" {
+            return serve_autostart(stream, head, origin, tx);
+        }
+        if name == "api/about" && head.method == "GET" {
+            let body = serde_json::to_vec(&serde_json::json!({ "version": env!("CARGO_PKG_VERSION") }))
+                .map_err(io::Error::other)?;
+            return respond(&mut stream, "200 OK", "application/json; charset=utf-8", &body);
+        }
+        return not_found(&mut stream);
     }
-    let name = match name {
-        "speech" => "speech.html",
-        "settings" => "settings.html",
-        other => other,
-    };
+    if head.method != "GET" || name == "speech" || name == "settings" {
+        return not_found(&mut stream);
+    }
     match asset(name) {
         Some((content_type, body)) => respond(&mut stream, "200 OK", content_type, body),
         None => not_found(&mut stream),
@@ -646,6 +767,38 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(5)).expect("an event")
     }
 
+    /// Serves a page through the launch flow as Chrome uses it. Returns (nonce, session key, HTML).
+    fn bootstrapped(h: &SpeechHost, page: &str) -> (String, String, String) {
+        let logical = if page == "speech" { h.page_url() } else { format!("{}/{page}", h.origin()) };
+        let launch = launch_url(&logical);
+        let path = launch.strip_prefix(&h.origin()).unwrap().to_string();
+        let nonce = path.strip_prefix("/b/").and_then(|r| r.split('/').next()).unwrap().to_string();
+        let (head, body) = get(h, &path);
+        assert!(head.starts_with("HTTP/1.1 200"), "{page}: {head}");
+        let html = String::from_utf8(body).unwrap();
+        let start = html.find("window.__VTYPE_BOOTSTRAP__=").expect("bootstrap") + "window.__VTYPE_BOOTSTRAP__=".len();
+        let end = html[start..].find(";</script>").map(|i| start + i).unwrap();
+        let boot: Value = serde_json::from_str(&html[start..end]).unwrap();
+        (nonce, boot["sessionKey"].as_str().unwrap().to_string(), html)
+    }
+
+    fn ws_path(nonce: &str, key: &str) -> String {
+        format!("/b/{nonce}/ws?session={key}")
+    }
+
+    fn api_path(nonce: &str, name: &str) -> String {
+        format!("/b/{nonce}/api/{name}")
+    }
+
+    fn get_auth(h: &SpeechHost, path: &str, key: &str) -> (String, Vec<u8>) {
+        let mut s = TcpStream::connect(addr(h)).unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Vtype-Session: {key}\r\n\r\n").unwrap();
+        let mut all = Vec::new();
+        s.read_to_end(&mut all).unwrap();
+        let end = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        (String::from_utf8_lossy(&all[..end]).into_owned(), all[end + 4..].to_vec())
+    }
+
     #[test]
     fn listens_on_loopback_only() {
         let (h, _rx) = host();
@@ -663,15 +816,14 @@ mod tests {
     }
 
     #[test]
-    fn serves_the_page_with_the_right_token() {
+    fn serves_the_page_once_at_a_launch_address_with_an_in_memory_session_key() {
         let (h, _rx) = host();
-        let (head, body) = get(&h, &format!("/t/{}/speech", h.token));
-        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-        assert!(head.contains("text/html; charset=utf-8"));
-        assert!(head.contains("Cache-Control: no-store"));
-        assert!(head.contains("X-Content-Type-Options: nosniff"));
-        assert!(String::from_utf8_lossy(&body).contains("speech.js"));
-        let (head, body) = get(&h, &format!("/t/{}/dict/base.dat.gz?x=1", h.token));
+        let (nonce, key, html) = bootstrapped(&h, "speech");
+        assert_eq!(key.len(), 32);
+        assert!(html.contains("speech.js"));
+        assert!(html.contains("__VTYPE_BOOTSTRAP__"));
+        assert!(!html.contains(&nonce), "the page does not depend on the spent nonce");
+        let (head, body) = get(&h, &format!("/b/{nonce}/dict/base.dat.gz?x=1"));
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         assert!(!body.is_empty());
     }
@@ -684,10 +836,9 @@ mod tests {
             format!("/t/{wrong}/speech"),
             "/speech".to_string(),
             "/".to_string(),
-            format!("/t/{}", h.token),
-            format!("/t/{}/../x", h.token),
-            format!("/t/{}/nothing.js", h.token),
-            format!("/t/{}x/speech", h.token),
+            format!("/b/{wrong}/speech"),
+            format!("/b/{wrong}/../x"),
+            format!("/b/{wrong}/nothing.js"),
         ] {
             let (head, body) = get(&h, &path);
             assert!(head.starts_with("HTTP/1.1 404"), "{path}: {head}");
@@ -696,15 +847,19 @@ mod tests {
     }
 
     #[test]
-    fn a_launch_address_works_once() {
+    fn a_launch_address_works_once_and_does_not_redirect_to_a_live_token() {
         let (h, _rx) = host();
         let page = format!("{}?consent=1", h.page_url());
         let launch = launch_url(&page);
-        assert!(!launch.contains(&h.token), "{launch}");
+        assert!(launch.contains("/b/"), "{launch}");
         let path = launch.strip_prefix(&h.origin()).unwrap();
-        let (head, _) = get(&h, path);
-        assert!(head.starts_with("HTTP/1.1 302"), "{head}");
-        assert!(head.contains(&format!("Location: /t/{}/speech?consent=1", h.token)), "{head}");
+        let (head, body) = get(&h, path);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let html = String::from_utf8_lossy(&body);
+        assert!(html.contains("\"consented\":true"), "{html}");
+        let key_start = html.find("\"sessionKey\":\"").map(|i| i + 15).unwrap();
+        let key = &html[key_start..key_start + 32];
+        assert!(!launch.contains(key), "the session key is not in the URL");
         let (head, _) = get(&h, path);
         assert!(head.starts_with("HTTP/1.1 404"), "{head}");
         let (head, _) = get(&h, "/b/not-issued/speech");
@@ -723,7 +878,8 @@ mod tests {
     #[test]
     fn the_page_socket_relays_both_ways() {
         let (h, rx) = host();
-        let mut ws = socket(&h, &format!("/t/{}/ws", h.token), &h.origin()).unwrap();
+        let (nonce, key, _) = bootstrapped(&h, "speech");
+        let mut ws = socket(&h, &ws_path(&nonce, &key), &h.origin()).unwrap();
         let (conn, out) = match next(&rx) {
             Event::Request { conn, req: Request::HostHello { origin }, out } => {
                 assert_eq!(origin, h.origin());
@@ -791,15 +947,23 @@ mod tests {
         (String::from_utf8_lossy(&all[..end]).into_owned(), all[end + 4..].to_vec())
     }
 
-    fn post(h: &SpeechHost, token: &str, origin: &str, content_type: &str, body: &str) -> (String, Vec<u8>) {
-        post_to(h, &format!("/t/{token}/api/config"), origin, content_type, body)
+    fn post_to(h: &SpeechHost, path: &str, origin: &str, content_type: &str, body: &str) -> (String, Vec<u8>) {
+        post_key(h, path, origin, content_type, body, None)
     }
 
-    fn post_to(h: &SpeechHost, path: &str, origin: &str, content_type: &str, body: &str) -> (String, Vec<u8>) {
+    fn post_key(
+        h: &SpeechHost,
+        path: &str,
+        origin: &str,
+        content_type: &str,
+        body: &str,
+        key: Option<&str>,
+    ) -> (String, Vec<u8>) {
+        let auth = key.map(|k| format!("X-Vtype-Session: {k}\r\n")).unwrap_or_default();
         raw(
             h,
             &format!(
-                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {origin}\r\n\
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {origin}\r\n{auth}\
                  Content-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             ),
@@ -811,7 +975,9 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let h = start_on(&[0], tx).unwrap();
         let core = settings_core(rx);
-        let (head, body) = get(&h, &format!("/t/{}/api/config", h.token));
+        let (nonce, key, _) = bootstrapped(&h, "settings");
+        let path = api_path(&nonce, "config");
+        let (head, body) = get_auth(&h, &path, &key);
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         assert!(head.contains("application/json"));
         let got: crate::config::NativeConfig = serde_json::from_slice(&body).unwrap();
@@ -819,26 +985,30 @@ mod tests {
 
         let change = crate::config::NativeConfig { hotkey: Some("Ctrl+Alt+V".into()), ..Default::default() };
         let (head, body) =
-            post(&h, &h.token, &h.origin(), "application/json", &serde_json::to_string(&change).unwrap());
+            post_key(&h, &path, &h.origin(), "application/json", &serde_json::to_string(&change).unwrap(), Some(&key));
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         let applied: crate::config::NativeConfig = serde_json::from_slice(&body).unwrap();
         assert_eq!(applied.hotkey.as_deref(), Some("Ctrl+Alt+V"));
-        drop(h);
         assert_eq!(core.join().unwrap(), vec![change]);
     }
 
     #[test]
     fn a_change_from_elsewhere_or_not_json_or_too_big_is_refused() {
         let (h, rx) = host();
+        let (nonce, key, _) = bootstrapped(&h, "settings");
+        let path = api_path(&nonce, "config");
         let json = serde_json::to_string(&crate::config::NativeConfig::default()).unwrap();
-        let (head, _) = post(&h, &h.token, "https://example.com", "application/json", &json);
+        let (head, _) = post_key(&h, &path, "https://example.com", "application/json", &json, Some(&key));
         assert!(head.starts_with("HTTP/1.1 403"), "{head}");
-        let (head, _) = post(&h, &h.token, &h.origin(), "text/plain", &json);
+        let (head, _) = post_key(&h, &path, &h.origin(), "text/plain", &json, Some(&key));
         assert!(head.starts_with("HTTP/1.1 415"), "{head}");
         let big = format!("{{\"hotkey\":\"{}\"}}", "x".repeat(CONFIG_LIMIT));
-        let (head, _) = post(&h, &h.token, &h.origin(), "application/json", &big);
+        let (head, _) = post_key(&h, &path, &h.origin(), "application/json", &big, Some(&key));
         assert!(head.starts_with("HTTP/1.1 413"), "{head}");
-        let (head, _) = post(&h, &"0".repeat(32), &h.origin(), "application/json", &json);
+        let wrong = "0".repeat(32);
+        let (head, _) = post_key(&h, &path, &h.origin(), "application/json", &json, Some(&wrong));
+        assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+        let (head, _) = post_to(&h, &api_path(&wrong, "config"), &h.origin(), "application/json", &json);
         assert!(head.starts_with("HTTP/1.1 404"), "{head}");
         // None of them reached the daemon.
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
@@ -847,7 +1017,8 @@ mod tests {
     #[test]
     fn the_settings_page_reads_the_version() {
         let (h, _rx) = host();
-        let (head, body) = get(&h, &format!("/t/{}/api/about", h.token));
+        let (nonce, key, _) = bootstrapped(&h, "settings");
+        let (head, body) = get_auth(&h, &api_path(&nonce, "about"), &key);
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         let about: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(about["version"], env!("CARGO_PKG_VERSION"));
@@ -867,17 +1038,19 @@ mod tests {
             }
             asked
         });
-        let path = format!("/t/{}/api/open", h.token);
-        let (head, _) = post_to(&h, &path, &h.origin(), "application/json", r#"{"link":"source"}"#);
+        let (nonce, key, _) = bootstrapped(&h, "settings");
+        let path = api_path(&nonce, "open");
+        let (head, _) = post_key(&h, &path, &h.origin(), "application/json", r#"{"link":"source"}"#, Some(&key));
         assert!(head.starts_with("HTTP/1.1 204"), "{head}");
         // A URL is not a link name; a foreign page may not ask.
-        let (head, _) = post_to(&h, &path, &h.origin(), "application/json", r#"{"link":"https://example.com"}"#);
+        let (head, _) =
+            post_key(&h, &path, &h.origin(), "application/json", r#"{"link":"https://example.com"}"#, Some(&key));
         assert!(head.starts_with("HTTP/1.1 400"), "{head}");
-        let (head, _) = post_to(&h, &path, "https://example.com", "application/json", r#"{"link":"source"}"#);
+        let (head, _) =
+            post_key(&h, &path, "https://example.com", "application/json", r#"{"link":"source"}"#, Some(&key));
         assert!(head.starts_with("HTTP/1.1 403"), "{head}");
-        let (head, _) = get(&h, &path);
+        let (head, _) = get_auth(&h, &path, &key);
         assert!(head.starts_with("HTTP/1.1 404"), "{head}");
-        drop(h);
         assert_eq!(core.join().unwrap(), vec![Request::OpenLink { link: AboutLink::Source }]);
     }
 
@@ -906,21 +1079,22 @@ mod tests {
             }
             asked
         });
-        let path = format!("/t/{}/api/autostart", h.token);
-        let (head, body) = get(&h, &path);
+        let (nonce, key, _) = bootstrapped(&h, "settings");
+        let path = api_path(&nonce, "autostart");
+        let (head, body) = get_auth(&h, &path, &key);
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"enabled": false, "canChange": true}));
-        let (head, body) = post_to(&h, &path, &h.origin(), "application/json", r#"{"enabled":true}"#);
+        let (head, body) = post_key(&h, &path, &h.origin(), "application/json", r#"{"enabled":true}"#, Some(&key));
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"enabled": true, "canChange": true}));
-        let (head, _) = post_to(&h, &path, &h.origin(), "application/json", r#"{"enabled":false}"#);
+        let (head, _) = post_key(&h, &path, &h.origin(), "application/json", r#"{"enabled":false}"#, Some(&key));
         assert!(head.starts_with("HTTP/1.1 503"), "{head}");
         // Not a switch, or not from the settings page: the daemon is not asked.
-        let (head, _) = post_to(&h, &path, &h.origin(), "application/json", r#"{"enabled":"yes"}"#);
+        let (head, _) = post_key(&h, &path, &h.origin(), "application/json", r#"{"enabled":"yes"}"#, Some(&key));
         assert!(head.starts_with("HTTP/1.1 400"), "{head}");
-        let (head, _) = post_to(&h, &path, "https://example.com", "application/json", r#"{"enabled":true}"#);
+        let (head, _) =
+            post_key(&h, &path, "https://example.com", "application/json", r#"{"enabled":true}"#, Some(&key));
         assert!(head.starts_with("HTTP/1.1 403"), "{head}");
-        drop(h);
         let asked = core.join().unwrap();
         assert_eq!(
             asked,
@@ -935,16 +1109,18 @@ mod tests {
     #[test]
     fn a_foreign_origin_is_refused() {
         let (h, rx) = host();
-        let err = socket(&h, &format!("/t/{}/ws", h.token), "https://example.com").unwrap_err();
+        let (nonce, key, _) = bootstrapped(&h, "speech");
+        let err = socket(&h, &ws_path(&nonce, &key), "https://example.com").unwrap_err();
         assert!(matches!(err, tungstenite::Error::Http(ref r) if r.status() == 403), "{err:?}");
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
     }
 
     #[test]
-    fn a_wrong_token_socket_is_refused() {
+    fn a_wrong_session_socket_is_refused() {
         let (h, rx) = host();
-        let err = socket(&h, &format!("/t/{}/ws", "0".repeat(32)), &h.origin()).unwrap_err();
-        assert!(matches!(err, tungstenite::Error::Http(ref r) if r.status() == 404), "{err:?}");
+        let (nonce, _key, _) = bootstrapped(&h, "speech");
+        let err = socket(&h, &ws_path(&nonce, "0".repeat(32).as_str()), &h.origin()).unwrap_err();
+        assert!(matches!(err, tungstenite::Error::Http(ref r) if r.status() == 403), "{err:?}");
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
     }
 
@@ -974,13 +1150,15 @@ mod tests {
     #[test]
     fn a_settings_body_sent_a_byte_at_a_time_is_cut_off_at_the_deadline() {
         let (h, _rx) = host();
+        let (nonce, key, _) = bootstrapped(&h, "settings");
         let mut s = TcpStream::connect(addr(&h)).unwrap();
         write!(
             s,
-            "POST /t/{}/api/config HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {}\r\n\
+            "POST /b/{}/api/config HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {}\r\nX-Vtype-Session: {}\r\n\
              Content-Type: application/json\r\nContent-Length: 1000\r\n\r\n{{",
-            h.token,
-            h.origin()
+            nonce,
+            h.origin(),
+            key
         )
         .unwrap();
         let held = trickle_until_dropped(s, Duration::from_secs(1), HEAD_TIMEOUT + Duration::from_secs(4));
@@ -991,8 +1169,12 @@ mod tests {
     fn the_rest_of_a_refused_request_is_not_waited_for_byte_by_byte() {
         let (h, _rx) = host();
         let mut s = TcpStream::connect(addr(&h)).unwrap();
-        write!(s, "POST /t/{}/api/config HTTP/1.1\r\nHost: example.com\r\nContent-Length: 100000\r\n\r\n", h.token)
-            .unwrap();
+        write!(
+            s,
+            "POST /b/{}/api/config HTTP/1.1\r\nHost: example.com\r\nContent-Length: 100000\r\n\r\n",
+            "0".repeat(32)
+        )
+        .unwrap();
         let mut answer = Vec::new();
         s.read_to_end(&mut answer).unwrap();
         assert!(answer.starts_with(b"HTTP/1.1 403"), "{}", String::from_utf8_lossy(&answer));
@@ -1011,10 +1193,9 @@ mod tests {
     fn connections_that_never_send_a_request_do_not_lock_the_pages_out() {
         let (h, rx) = host();
         let idle = silent_connections(&h, MAX_UNCHECKED_CONNECTIONS);
-        let (head, _) = get(&h, &format!("/t/{}/speech", h.token));
-        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let (nonce, key, _) = bootstrapped(&h, "speech");
         let idle_too = silent_connections(&h, MAX_UNCHECKED_CONNECTIONS);
-        let ws = socket(&h, &format!("/t/{}/ws", h.token), &h.origin());
+        let ws = socket(&h, &ws_path(&nonce, &key), &h.origin());
         assert!(ws.is_ok(), "{:?}", ws.err());
         assert!(matches!(next(&rx), Event::Request { req: Request::HostHello { .. }, .. }));
         drop((idle, idle_too));
@@ -1077,8 +1258,10 @@ mod tests {
         // The page connects and sends its request, but its thread has not started to read it yet
         // (it is held back here, the way a busy machine may hold it).
         let release = hold_next(&h);
+        let launch = launch_url(&h.page_url());
+        let page_path = launch.strip_prefix(&h.origin()).unwrap().to_string();
         let mut page = TcpStream::connect(addr(&h)).unwrap();
-        write!(page, "GET /t/{}/speech HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", h.token).unwrap();
+        write!(page, "GET {page_path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
         // Meanwhile a program connects again and again and sends nothing: far more connections
         // than the limit, in bursts, each burst's threads already waiting for a request.
         let mut flood = Vec::new();
@@ -1103,7 +1286,8 @@ mod tests {
     #[test]
     fn an_open_page_socket_is_not_pushed_out_by_new_connections() {
         let (h, rx) = host();
-        let mut ws = socket(&h, &format!("/t/{}/ws", h.token), &h.origin()).unwrap();
+        let (nonce, key, _) = bootstrapped(&h, "speech");
+        let mut ws = socket(&h, &ws_path(&nonce, &key), &h.origin()).unwrap();
         assert!(matches!(next(&rx), Event::Request { req: Request::HostHello { .. }, .. }));
         let idle = silent_connections(&h, 2 * MAX_UNCHECKED_CONNECTIONS);
         ws.send(Message::text(json!({"type":"hello"}).to_string())).unwrap();
@@ -1114,7 +1298,9 @@ mod tests {
     #[test]
     fn a_dns_rebinding_host_header_is_refused() {
         let (h, rx) = host();
-        let (head, _) = raw(&h, &format!("GET /t/{}/speech HTTP/1.1\r\nHost: evil.attacker.com\r\n\r\n", h.token));
+        let launch = launch_url(&h.page_url());
+        let path = launch.strip_prefix(&h.origin()).unwrap();
+        let (head, _) = raw(&h, &format!("GET {path} HTTP/1.1\r\nHost: evil.attacker.com\r\n\r\n"));
         assert!(head.starts_with("HTTP/1.1 403"), "{head}");
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
     }

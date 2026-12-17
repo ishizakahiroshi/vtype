@@ -75,6 +75,9 @@ pub fn focused_field() -> FieldInfo {
         let role = attribute(&focused, "AXRole").and_then(|v| v.downcast::<CFString>().ok()).map(|s| s.to_string());
         let is_password = match (&subrole, &role) {
             (Some(s), _) if s == SECURE_TEXT_FIELD => Some(true),
+            // A text field whose secure subrole cannot be read may still be a custom-rendered
+            // password field (Electron/Qt). Unknown must not turn into "safe".
+            (None, Some(r)) if r == "AXTextField" => None,
             (None, None) => None,
             _ => Some(false),
         };
@@ -91,6 +94,31 @@ pub fn focused_field() -> FieldInfo {
             _ => None,
         };
         let is_text_field = role.as_deref().map(|r| super::beside::TEXT_ROLES.contains(&r));
-        FieldInfo { is_password, caret_rect, app_id: bundle_id(&focused), is_text_field }
+        let app_id = bundle_id(&focused);
+        // There is no documented process-wide AX element id. App, role and bounds are only a
+        // heuristic identity, but they catch a credential prompt or another field taking focus;
+        // a false positive stops insertion, which is safe.
+        let focus_key = match (app_id.as_deref(), role.as_deref(), caret_rect) {
+            (Some(app), Some(role), Some(rect)) => Some(format!(
+                "{app}\0{}\0{}\0{}\0{}\0{}\0{}",
+                subrole.as_deref().unwrap_or(""),
+                role,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height
+            )),
+            _ => None,
+        };
+        let is_terminal = matches!(
+            app_id.as_deref(),
+            Some("com.apple.Terminal")
+                | Some("com.googlecode.iterm2")
+                | Some("dev.wezterm.wezterm")
+                | Some("com.github.wez.wezterm")
+                | Some("org.alacritty")
+                | Some("net.kovidgoyal.kitty")
+        );
+        FieldInfo { is_password, caret_rect, app_id, is_text_field, focus_key, is_terminal }
     }
 }

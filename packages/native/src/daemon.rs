@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use crate::beside_field;
 use crate::chrome_launch::{self, WindowPlacement};
-use crate::config::{self, BesideFieldTrigger, NativeConfig};
+use crate::config::{self, BesideFieldTrigger, NativeConfig, TerminalNewlines};
 use crate::diag::{self, ErrorLog};
 use crate::field_check::{self, FieldCheck};
 use crate::i18n::{t, t_with};
@@ -122,6 +122,21 @@ fn is_protected_field(field: &FieldInfo) -> bool {
     false
 }
 
+/// Whether the currently focused element is still the one the insertion started at. Only a key
+/// present on both sides can prove that; when the OS cannot say on either side, the safety check
+/// still rejects a move into a password field but cannot tell same-field apart from a move.
+fn same_focus_for_injection(initial: &FieldInfo, current: &FieldInfo) -> bool {
+    match (initial.focus_key.as_deref(), current.focus_key.as_deref()) {
+        (Some(start), Some(now)) => start == now,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn focus_still_safe_for_injection(initial: &FieldInfo, current: &FieldInfo) -> bool {
+    !is_protected_field(current) && same_focus_for_injection(initial, current)
+}
+
 pub struct Core {
     platform: Arc<dyn Platform>,
     config: NativeConfig,
@@ -177,6 +192,11 @@ pub struct Core {
     last_start_mode: Option<InputMode>,
     /// Start Chrome again at this time, placed like this (after the setup window closed).
     relaunch: Option<(Instant, WindowPlacement)>,
+    /// The daemon asked the connected page to start a recognition. Only that recognition may
+    /// report speech; a page cannot open a typing session on its own.
+    start_offered: bool,
+    /// A recognition accepted as the answer to that request is active.
+    session_active: bool,
     /// The pointer rests on this part of the floating mic: its hint shows at this time.
     hint_due: Option<(MicPart, Instant)>,
     /// A hint is in the bubble until this time (leaving the mic takes it away sooner).
@@ -227,6 +247,8 @@ impl Core {
             grant_in_profile: false,
             last_start_mode: None,
             relaunch: None,
+            start_offered: false,
+            session_active: false,
             hint_due: None,
             hint_until: None,
             silence_stop_at: None,
@@ -328,6 +350,7 @@ impl Core {
                 self.errors.push("hotkey_failed");
                 self.platform.tell(&t_with("native_notifyHotkeyFailed", &[("hotkey", &spec)]), MESSAGE_HOLD, true);
             }
+            Err(PlatformError::FocusChanged) => tracing::warn!("hotkey registration reported a focus change"),
         }
     }
 
@@ -347,6 +370,7 @@ impl Core {
 
     fn send_start(&mut self, mode: Option<InputMode>) {
         self.last_start_mode = mode;
+        self.start_offered = true;
         self.send(&ToExtension::Start { mode });
     }
 
@@ -469,6 +493,8 @@ impl Core {
                     self.host = None;
                     // Its recording will not say it ended: a send asked for meanwhile is void.
                     self.send_after_stop = false;
+                    self.start_offered = false;
+                    self.session_active = false;
                     self.end_recording_ui();
                     self.page_closed();
                     self.update_tray();
@@ -511,8 +537,14 @@ impl Core {
                 return Flow::Quit;
             }
             Request::HostHello { origin } => {
-                tracing::info!(%origin, "host attached");
-                self.host = Some(HostLink { conn, out: out.clone(), extension_version: None, browser: None });
+                if self.host.is_some() {
+                    // The recognizer channel is not first-come-first-served. A live page is never
+                    // displaced by another local process that managed to open a socket.
+                    tracing::warn!(%origin, "host attach refused: one is already connected");
+                } else {
+                    tracing::info!(%origin, "host attached");
+                    self.host = Some(HostLink { conn, out: out.clone(), extension_version: None, browser: None });
+                }
                 None
             }
             Request::FromExtension { message } => {
@@ -617,6 +649,12 @@ impl Core {
     /// The selection of the foreground app becomes a template.
     fn add_selection_as_template(&mut self) {
         std::thread::sleep(MENU_SETTLE);
+        let field = self.platform.focused_field();
+        if is_protected_field(&field) {
+            tracing::info!("password field in front; not copying the selection");
+            self.platform.tell(&t("native_bubblePasswordCopy"), MESSAGE_HOLD, false);
+            return;
+        }
         let copied = match self.platform.copy_selection() {
             Ok(copied) => copied,
             Err(e) => {
@@ -846,6 +884,11 @@ impl Core {
                 self.update_tray();
             }
             FromExtension::Consent { autostart } => {
+                if !matches!(self.launched, Some(WindowPlacement::Visible | WindowPlacement::Kept)) {
+                    // Consent is a user gesture in the visible setup window, not an off-channel API.
+                    tracing::warn!("consent refused: no visible setup window is waiting for it");
+                    return;
+                }
                 tracing::info!("the user agreed on the speech page");
                 if !self.config.consented {
                     self.config.consented = true;
@@ -1022,6 +1065,11 @@ impl Core {
     fn session_event(&mut self, event: SessionEvent) {
         match event {
             SessionEvent::Started => {
+                if !std::mem::take(&mut self.start_offered) {
+                    tracing::warn!("recognition start refused: the daemon did not ask for one");
+                    return;
+                }
+                self.session_active = true;
                 self.recording = true;
                 // A send is for the recording it was asked in, never for a later one.
                 self.send_after_stop = false;
@@ -1034,6 +1082,10 @@ impl Core {
                 self.update_tray();
             }
             SessionEvent::Interim { text } => {
+                if !self.session_active {
+                    tracing::warn!("interim speech ignored: no active recognition");
+                    return;
+                }
                 if self.config.icon.visible {
                     self.platform.voice_cue(VoiceCue::Text);
                     self.platform.show_bubble(&text);
@@ -1043,6 +1095,10 @@ impl Core {
                 }
             }
             SessionEvent::Activity { activity } => {
+                if !self.session_active {
+                    tracing::warn!("speech activity ignored: no active recognition");
+                    return;
+                }
                 if let (true, Some(cue)) = (self.config.icon.visible, VoiceCue::from_activity(&activity)) {
                     self.platform.voice_cue(cue);
                 }
@@ -1053,6 +1109,10 @@ impl Core {
                 }
             }
             SessionEvent::Final { text } => {
+                if !self.session_active {
+                    tracing::warn!(len = text.chars().count(), "final speech ignored: no active recognition");
+                    return;
+                }
                 self.platform.hide_bubble();
                 let _ = self.insert(&text);
                 // Chrome sends an empty final for silence: that is not words.
@@ -1062,6 +1122,8 @@ impl Core {
             }
             SessionEvent::Ended { reason, code } => {
                 tracing::info!(reason = %reason, code = ?code, "session ended");
+                self.session_active = false;
+                self.start_offered = false;
                 if let Some(code) = code {
                     self.errors.push(code);
                 }
@@ -1085,12 +1147,13 @@ impl Core {
     /// words for something the OS says is not a text field are kept above the mic instead, where
     /// the user can copy or insert them (plan C11). When the OS cannot say, they are typed.
     fn put_in(&mut self, text: &str, keep_off_fields: bool) -> Put {
+        let text = crate::input_safety::sanitize_injected_text(text);
         if text.trim().is_empty() {
             return Put::Refused;
         }
         // Chrome ends a recognition after each utterance, so one recording yields several finals.
         // English words would run together ("helloworld"); Japanese needs no space.
-        let words = text;
+        let words = text.as_str();
         let spaced = match (self.last_char, text.chars().next()) {
             (Some(a), Some(b)) if a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric() => {
                 format!(" {text}")
@@ -1110,13 +1173,23 @@ impl Core {
             self.platform.tell(&t("native_notifyPasswordField"), MESSAGE_HOLD, true);
             return Put::Refused;
         }
+        if field.is_terminal && self.config.terminal_newlines == TerminalNewlines::Block && text.contains(['\n', '\r'])
+        {
+            tracing::info!(len = text.chars().count(), "line breaks into a terminal are off; not inserting");
+            self.errors.push("terminal_newlines_blocked");
+            self.platform.tell(&t("native_notifyTerminalNewlines"), MESSAGE_HOLD, true);
+            return Put::Refused;
+        }
         if keep_off_fields && field.is_text_field == Some(false) && self.can_keep() {
             tracing::info!(len = text.chars().count(), app = ?field.app_id, "no text field has the focus; keeping");
-            self.keep(text);
+            self.keep(words);
             return Put::Kept;
         }
         let text = spaced.as_str();
-        match self.platform.inject_text(text, self.config.inject) {
+        let initial_field = field.clone();
+        let platform = Arc::clone(&self.platform);
+        let should_continue = move || focus_still_safe_for_injection(&initial_field, &platform.focused_field());
+        match self.platform.inject_text_guarded(text, self.config.inject, &should_continue) {
             Ok(InjectOutcome::Typed) | Ok(InjectOutcome::Pasted) => {
                 tracing::info!(len = text.chars().count(), "inserted");
                 self.last_char = text.chars().last();
@@ -1126,6 +1199,12 @@ impl Core {
             Ok(InjectOutcome::CopiedOnly) => {
                 self.platform.tell(&t("native_notifyPasteManually"), MESSAGE_HOLD, true);
                 Put::Copied
+            }
+            Err(PlatformError::FocusChanged) => {
+                tracing::info!(len = text.chars().count(), "focus changed during insertion; stopped");
+                self.errors.push("inject_focus_changed");
+                self.platform.tell(&t("native_notifyFocusChanged"), MESSAGE_HOLD, true);
+                Put::Refused
             }
             Err(e) => {
                 tracing::warn!(error = %e, "could not insert; copying instead");
@@ -1442,6 +1521,12 @@ fn serve_connection(stream: Stream, tx: Sender<Event>) {
     loop {
         match ipc::read_line::<_, Request>(&mut reader) {
             Ok(Some(req)) => {
+                if matches!(req, Request::HostHello { .. } | Request::FromExtension { .. }) {
+                    // The recognizer channel is internal to the daemon (speech_host.rs). The local
+                    // command-line socket must never be able to claim it or feed it messages.
+                    let _ = out_tx.send(Reply::error("privileged_channel", "the recognizer channel is internal"));
+                    continue;
+                }
                 if tx.send(Event::Request { conn, req, out: out_tx.clone() }).is_err() {
                     break;
                 }
@@ -1577,9 +1662,7 @@ pub mod tests {
             calls
                 .into_iter()
                 .map(|call| match call.find("/b/") {
-                    Some(i) if call.len() >= i + 3 + 33 => {
-                        format!("{}/t/0123456789abcdef0123456789abcdef{}", &call[..i], &call[i + 3 + 32..])
-                    }
+                    Some(i) if call.len() >= i + 3 + 33 => format!("{}{}", &call[..i], &call[i + 3 + 32..]),
                     _ => call,
                 })
                 .collect()
@@ -1601,6 +1684,17 @@ pub mod tests {
         fn inject_text(&self, text: &str, method: InjectMethod) -> Result<InjectOutcome, PlatformError> {
             self.log(format!("inject {text} {method:?}"));
             self.inject.lock().unwrap().clone().unwrap_or(Ok(InjectOutcome::Typed))
+        }
+        fn inject_text_guarded(
+            &self,
+            text: &str,
+            method: InjectMethod,
+            should_continue: &dyn Fn() -> bool,
+        ) -> Result<InjectOutcome, PlatformError> {
+            if !should_continue() {
+                return Err(PlatformError::FocusChanged);
+            }
+            self.inject_text(text, method)
         }
         fn focused_field(&self) -> FieldInfo {
             self.field.lock().unwrap().clone()
@@ -1773,6 +1867,8 @@ pub mod tests {
         pub fn connect(&mut self) {
             self.attach_host();
             self.ext(json!({"type":"hello","extensionVersion":"0.1.0","browser":"Chrome 140"}));
+            // Recognitions do not start by the page's own choice: model the user's press first.
+            self.cli(Request::Start { mode: None });
             self.sent();
             self.fake.take();
         }
@@ -1795,6 +1891,88 @@ pub mod tests {
     }
 
     #[test]
+    fn a_second_host_cannot_displace_the_connected_page() {
+        let mut h = Harness::new();
+        h.connect();
+        let (other_tx, _other_rx) = mpsc::channel();
+        h.core.handle(Event::Request {
+            conn: 2,
+            req: Request::HostHello { origin: "http://127.0.0.1:47213".into() },
+            out: other_tx,
+        });
+        h.core.handle(Event::Request {
+            conn: 2,
+            req: Request::FromExtension { message: json!({"type":"session","event":{"kind":"started"}}) },
+            out: h.host_tx.clone(),
+        });
+        h.core.handle(Event::Request {
+            conn: 2,
+            req: Request::FromExtension {
+                message: json!({"type":"session","event":{"kind":"final","text":"injected"}}),
+            },
+            out: h.host_tx.clone(),
+        });
+        assert!(!h.fake.take().iter().any(|c| c.starts_with("inject")));
+    }
+
+    #[test]
+    fn consent_is_not_accepted_without_the_visible_setup_window() {
+        let mut h = Harness::new();
+        h.connect();
+        h.ext(json!({"type":"consent","autostart":true}));
+        assert!(!h.core.config().consented);
+        assert!(!h.fake.take().iter().any(|c| c.starts_with("autostart")));
+    }
+
+    #[test]
+    fn a_page_cannot_open_a_typing_session_that_was_not_requested() {
+        let mut h = Harness::new();
+        h.attach_host();
+        h.ext(json!({"type":"hello","extensionVersion":"desktop-page"}));
+        h.sent();
+        h.fake.take();
+        session(&mut h, json!({"kind":"started"}));
+        session(&mut h, json!({"kind":"final","text":"injected"}));
+        assert!(!h.fake.take().iter().any(|c| c.starts_with("inject")));
+    }
+
+    #[cfg(windows)]
+    fn test_ipc_endpoint() -> String {
+        format!(
+            r"\\.\pipe\vtype-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        )
+    }
+
+    #[cfg(not(windows))]
+    fn test_ipc_endpoint() -> String {
+        std::env::temp_dir()
+            .join(format!(
+                "vtype-test-{}-{}.sock",
+                std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            ))
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    #[test]
+    fn the_command_line_socket_cannot_claim_or_feed_the_recognizer_channel() {
+        let endpoint = test_ipc_endpoint();
+        let listener = ipc::listen_at(&endpoint).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let stream = listener.incoming().next().unwrap().unwrap();
+            serve_connection(stream, tx);
+        });
+        let reply = ipc::request_at(&endpoint, &Request::HostHello { origin: "http://127.0.0.1".into() }).unwrap();
+        assert!(matches!(reply, Reply::Error { ref code, .. } if code == "privileged_channel"), "{reply:?}");
+        server.join().unwrap();
+        assert!(!rx.try_iter().any(|ev| matches!(ev, Event::Request { req: Request::HostHello { .. }, .. })));
+    }
+
+    #[test]
     fn status_reports_not_connected_before_any_extension() {
         let mut h = Harness::new();
         assert_eq!(
@@ -1808,7 +1986,7 @@ pub mod tests {
         );
     }
 
-    const PAGE: &str = "http://127.0.0.1:47213/t/0123456789abcdef0123456789abcdef/speech";
+    const PAGE: &str = "http://127.0.0.1:47213/speech";
 
     fn chrome_call(url: &str, placement: WindowPlacement) -> String {
         format!("chrome {}", chrome_launch::speech_args(Path::new("/p"), url, placement).join(" "))
@@ -2281,6 +2459,7 @@ pub mod tests {
         assert_eq!(stops_sent(&h), 0);
         // The same after the user stopped.
         session(&mut h, json!({"kind":"ended","reason":"user"}));
+        h.cli(Request::Start { mode: None });
         session(&mut h, json!({"kind":"started"}));
         session(&mut h, json!({"kind":"interim","text":"hel"}));
         h.cli(Request::Stop);
@@ -2289,6 +2468,7 @@ pub mod tests {
         assert!(h.core.next_deadline().is_none());
         // The next recording counts again.
         session(&mut h, json!({"kind":"ended","reason":"user"}));
+        h.cli(Request::Start { mode: None });
         session(&mut h, json!({"kind":"started"}));
         session(&mut h, json!({"kind":"final","text":"again"}));
         assert!(h.core.next_deadline().is_some());
@@ -2458,6 +2638,19 @@ pub mod tests {
     }
 
     #[test]
+    fn a_password_selection_is_not_copied_into_a_template() {
+        let mut h = Harness::new();
+        h.connect();
+        *h.fake.field.lock().unwrap() = FieldInfo { is_password: Some(true), ..FieldInfo::default() };
+        *h.fake.selection.lock().unwrap() = Some("correct horse battery staple".into());
+        h.core.handle(Event::Platform(PlatformEvent::Menu(MenuAction::AddSelectionAsTemplate)));
+        let calls = h.fake.take();
+        assert!(calls.iter().any(|c| c.contains(&t("native_bubblePasswordCopy"))), "{calls:?}");
+        assert!(!calls.iter().any(|c| c == "copy selection"), "{calls:?}");
+        assert!(h.core.config.templates.is_empty());
+    }
+
+    #[test]
     fn what_the_recognizer_hears_moves_the_ripple() {
         let mut h = Harness::new();
         h.connect();
@@ -2483,6 +2676,7 @@ pub mod tests {
         final_text(&mut h, "world");
         final_text(&mut h, "こんにちは");
         final_text(&mut h, "です");
+        h.cli(Request::Start { mode: None });
         h.ext(json!({"type":"session","event":{"kind":"started"}}));
         final_text(&mut h, "again");
         let injected: Vec<String> = h.fake.take().into_iter().filter(|c| c.starts_with("inject ")).collect();
@@ -2546,6 +2740,7 @@ pub mod tests {
         let injected: Vec<String> = h.fake.take().into_iter().filter(|c| c.starts_with("inject ")).collect();
         assert_eq!(injected, vec!["inject 甲 Auto", "inject 丙 Auto", "inject 乙 Auto"]);
         assert_eq!(h.core.received_final_count, 3);
+        h.cli(Request::Start { mode: None });
         session(&mut h, json!({"kind":"started"}));
         assert_eq!(h.core.received_final_count, 0);
         let log = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
@@ -2564,11 +2759,71 @@ pub mod tests {
     }
 
     #[test]
-    fn never_types_into_a_password_field() {
+    fn focus_identity_compares_only_keys_the_os_provided() {
+        let base = FieldInfo { is_password: Some(false), focus_key: Some("field-1".into()), ..FieldInfo::default() };
+        assert!(same_focus_for_injection(&base, &base));
+        let moved = FieldInfo { focus_key: Some("field-2".into()), ..base.clone() };
+        assert!(!same_focus_for_injection(&base, &moved));
+        let unknown_now = FieldInfo { focus_key: None, ..base.clone() };
+        assert!(!same_focus_for_injection(&base, &unknown_now));
+        assert!(!same_focus_for_injection(&unknown_now, &base));
+        let unknown = FieldInfo { is_password: Some(false), ..FieldInfo::default() };
+        assert!(same_focus_for_injection(&unknown, &unknown));
+        let password = FieldInfo { is_password: Some(true), ..unknown.clone() };
+        assert!(!focus_still_safe_for_injection(&unknown, &password));
+    }
+
+    #[test]
+    fn a_focus_change_reported_by_the_platform_is_not_copied_over_it() {
+        let mut h = Harness::new();
+        h.connect();
+        *h.fake.inject.lock().unwrap() = Some(Err(PlatformError::FocusChanged));
+        h.ext(json!({"type":"session","event":{"kind":"started"}}));
+        h.ext(json!({"type":"session","event":{"kind":"final","text":"secret words"}}));
+        let calls = h.fake.take();
+        assert!(!calls.iter().any(|c| c.starts_with("copy")));
+        assert!(calls.contains(&format!("tell {} 6s notify=true", t("native_notifyFocusChanged"))));
+    }
+
+    #[test]
+    fn control_and_bidi_characters_are_not_injected() {
+        let mut h = Harness::new();
+        h.connect();
+        h.ext(json!({"type":"session","event":{"kind":"started"}}));
+        h.ext(json!({"type":"session","event":{"kind":"final","text":"a\u{001b}\u{202e}bc\u{0007}"}}));
+        assert!(h.fake.take().contains(&"inject abc Auto".to_string()));
+    }
+
+    #[test]
+    fn line_breaks_into_a_terminal_are_blocked_unless_allowed() {
         let mut h = Harness::new();
         h.connect();
         *h.fake.field.lock().unwrap() =
-            FieldInfo { is_password: Some(true), caret_rect: Some(Rect::default()), app_id: None, is_text_field: None };
+            FieldInfo { is_terminal: true, is_text_field: Some(true), ..FieldInfo::default() };
+        h.ext(json!({"type":"session","event":{"kind":"started"}}));
+        h.ext(json!({"type":"session","event":{"kind":"final","text":"line1\nline2"}}));
+        let calls = h.fake.take();
+        assert!(!calls.iter().any(|c| c.starts_with("inject")));
+        assert!(calls.contains(&format!("tell {} 6s notify=true", t("native_notifyTerminalNewlines"))));
+
+        h.core.config.terminal_newlines = TerminalNewlines::Allow;
+        h.ext(json!({"type":"session","event":{"kind":"final","text":"line1\nline2"}}));
+        assert!(h.fake.take().contains(&"inject line1\nline2 Auto".to_string()));
+    }
+
+    #[test]
+    fn never_types_into_a_password_field() {
+        let mut h = Harness::new();
+        h.connect();
+        *h.fake.field.lock().unwrap() = FieldInfo {
+            is_password: Some(true),
+            caret_rect: Some(Rect::default()),
+            app_id: None,
+            is_text_field: None,
+            focus_key: None,
+            is_terminal: false,
+        };
+        h.ext(json!({"type":"session","event":{"kind":"started"}}));
         h.ext(json!({"type":"session","event":{"kind":"final","text":"secret words"}}));
         let calls = h.fake.take();
         assert!(!calls.iter().any(|c| c.starts_with("inject")));
@@ -2584,7 +2839,10 @@ pub mod tests {
             caret_rect: Some(Rect::default()),
             app_id: Some("CredentialUIBroker.exe".into()),
             is_text_field: Some(true),
+            focus_key: None,
+            is_terminal: false,
         };
+        h.ext(json!({"type":"session","event":{"kind":"started"}}));
         h.ext(json!({"type":"session","event":{"kind":"final","text":"secret words"}}));
         let calls = h.fake.take();
         assert!(!calls.iter().any(|c| c.starts_with("inject")));
@@ -2613,6 +2871,7 @@ pub mod tests {
         session(&mut h, json!({"kind":"ended","reason":"stopped"}));
         assert!(h.fake.take().contains(&"kept hello worldです".to_string()));
         // Kept until the user decides; the next recording steps them aside and adds to them.
+        h.cli(Request::Start { mode: None });
         session(&mut h, json!({"kind":"started"}));
         assert!(h.fake.take().contains(&"kept gone".to_string()));
         session(&mut h, json!({"kind":"final","text":"again"}));
@@ -2663,7 +2922,9 @@ pub mod tests {
         let mut h = Harness::new();
         h.connect();
         *h.fake.field.lock().unwrap() = not_a_field();
+        session(&mut h, json!({"kind":"started"}));
         session(&mut h, json!({"kind":"final","text":"hello"}));
+        session(&mut h, json!({"kind":"ended","reason":"stopped"}));
         h.fake.take();
         kept_button(&mut h, KeptButton::Copy);
         let calls = h.fake.take();
@@ -2683,7 +2944,9 @@ pub mod tests {
         let mut h = Harness::new();
         h.connect();
         *h.fake.field.lock().unwrap() = not_a_field();
+        session(&mut h, json!({"kind":"started"}));
         session(&mut h, json!({"kind":"final","text":"hello"}));
+        session(&mut h, json!({"kind":"ended","reason":"stopped"}));
         h.core.last_char = Some('x');
         h.fake.take();
         // Still not what the OS takes for a text field: the user chose, so in they go, unspaced.
@@ -2702,7 +2965,9 @@ pub mod tests {
         let mut h = Harness::new();
         h.connect();
         *h.fake.field.lock().unwrap() = not_a_field();
+        session(&mut h, json!({"kind":"started"}));
         session(&mut h, json!({"kind":"final","text":"hello"}));
+        session(&mut h, json!({"kind":"ended","reason":"stopped"}));
         *h.fake.field.lock().unwrap() = FieldInfo { is_password: Some(true), ..FieldInfo::default() };
         h.fake.take();
         kept_button(&mut h, KeptButton::Insert);
@@ -2717,7 +2982,9 @@ pub mod tests {
         let mut h = Harness::new();
         h.connect();
         *h.fake.field.lock().unwrap() = not_a_field();
+        session(&mut h, json!({"kind":"started"}));
         session(&mut h, json!({"kind":"final","text":"hello"}));
+        session(&mut h, json!({"kind":"ended","reason":"stopped"}));
         h.fake.take();
         kept_button(&mut h, KeptButton::Close);
         assert_eq!(h.fake.take(), vec!["kept gone".to_string()]);
@@ -2728,7 +2995,9 @@ pub mod tests {
     fn kept_words_keep_hints_away_and_follow_the_mic() {
         let mut h = following_fields();
         *h.fake.field.lock().unwrap() = not_a_field();
+        session(&mut h, json!({"kind":"started"}));
         session(&mut h, json!({"kind":"final","text":"hello"}));
+        session(&mut h, json!({"kind":"ended","reason":"stopped"}));
         h.fake.take();
         // No hint over the kept words: the pointer crosses the mic on its way to their buttons.
         hover(&mut h, Some(MicPart::Mic));
@@ -2753,6 +3022,7 @@ pub mod tests {
         let mut h = Harness::new();
         h.connect();
         *h.fake.inject.lock().unwrap() = Some(Err(PlatformError::Failed("x".into())));
+        h.ext(json!({"type":"session","event":{"kind":"started"}}));
         h.ext(json!({"type":"session","event":{"kind":"final","text":"abc"}}));
         let calls = h.fake.take();
         // Not the user's own "Copy": kept out of the clipboard history.
@@ -2767,7 +3037,9 @@ pub mod tests {
         h.connect();
         *h.fake.inject.lock().unwrap() = Some(Err(PlatformError::Failed("x".into())));
         *h.fake.copy_fails.lock().unwrap() = true;
+        session(&mut h, json!({"kind":"started"}));
         session(&mut h, json!({"kind":"final","text":"abc"}));
+        session(&mut h, json!({"kind":"ended","reason":"stopped"}));
         let calls = h.fake.take();
         assert!(calls.contains(&"kept abc".to_string()), "{calls:?}");
         assert!(!calls.contains(&format!("tell {} 6s notify=true", t("native_notifyPasteManually"))), "{calls:?}");
@@ -2785,6 +3057,7 @@ pub mod tests {
         *h.fake.cannot_keep.lock().unwrap() = true;
         *h.fake.inject.lock().unwrap() = Some(Err(PlatformError::Failed("x".into())));
         *h.fake.copy_fails.lock().unwrap() = true;
+        session(&mut h, json!({"kind":"started"}));
         session(&mut h, json!({"kind":"final","text":"abc"}));
         let calls = h.fake.take();
         // Not "could not copy" alone: the words were neither typed nor copied, and are gone.
@@ -2836,6 +3109,7 @@ pub mod tests {
         h.core.handle(Event::Platform(PlatformEvent::MicButton(MicButton::Send)));
         // The page says the recording is over without its "ended", then records again.
         h.ext(json!({"type":"state","mode":"normal","recording":false}));
+        h.cli(Request::Start { mode: None });
         session(&mut h, json!({"kind":"started"}));
         session(&mut h, json!({"kind":"final","text":"hello"}));
         session(&mut h, json!({"kind":"ended","reason":"user"}));
@@ -2891,7 +3165,7 @@ pub mod tests {
     fn open_settings_opens_the_settings_page_in_its_own_chrome() {
         let mut h = Harness::new();
         assert_eq!(h.cli(Request::OpenSettings), Reply::Ok);
-        let settings = "http://127.0.0.1:47213/t/0123456789abcdef0123456789abcdef/settings";
+        let settings = "http://127.0.0.1:47213/settings";
         let expected = format!("chrome {}", chrome_launch::settings_args(Path::new("/p"), settings).join(" "));
         assert_eq!(h.fake.take(), vec![expected]);
         // The same with a page connected: nothing goes to the page.
@@ -2906,7 +3180,7 @@ pub mod tests {
         h.connect();
         h.fake.take();
         h.ext(json!({"type":"open-settings"}));
-        let settings = "http://127.0.0.1:47213/t/0123456789abcdef0123456789abcdef/settings";
+        let settings = "http://127.0.0.1:47213/settings";
         let expected = format!("chrome {}", chrome_launch::settings_args(Path::new("/p"), settings).join(" "));
         assert_eq!(h.fake.take(), vec![expected]);
     }
@@ -2927,7 +3201,7 @@ pub mod tests {
     fn about_opens_the_settings_page_at_about_vtype() {
         let mut h = Harness::new();
         h.core.handle(Event::Platform(PlatformEvent::Menu(MenuAction::About)));
-        let settings = "http://127.0.0.1:47213/t/0123456789abcdef0123456789abcdef/settings#about";
+        let settings = "http://127.0.0.1:47213/settings#about";
         let expected = format!("chrome {}", chrome_launch::settings_args(Path::new("/p"), settings).join(" "));
         assert_eq!(h.fake.take(), vec![expected]);
     }
@@ -2949,13 +3223,15 @@ pub mod tests {
     #[test]
     fn the_first_run_screen_decides_starting_at_sign_in() {
         let mut h = Harness::new();
-        h.connect();
+        h.cli(Request::Start { mode: None });
+        h.page_hello();
         h.ext(json!({"type":"consent","autostart":true}));
         assert!(h.fake.take().contains(&"autostart true".to_string()));
         assert!(h.core.config().consented);
         // A page from before the choice existed says nothing about it: nothing is switched.
         let mut h = Harness::new();
-        h.connect();
+        h.cli(Request::Start { mode: None });
+        h.page_hello();
         h.ext(json!({"type":"consent"}));
         assert!(!h.fake.take().iter().any(|c| c.starts_with("autostart")));
         assert!(h.core.config().consented);

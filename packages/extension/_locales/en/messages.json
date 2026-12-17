@@ -383,6 +383,10 @@
     "message": "Nothing was selected. Select some text and try again.",
     "description": "Desktop app: nothing was selected in the front app to save as a template"
   },
+  "native_bubblePasswordCopy": {
+    "message": "A password field is in front, so the selection was not copied.",
+    "description": "Desktop app: the selected text was not copied as a template because a password field is in front"
+  },
   "native_bubbleClearNotField": {
     "message": "The cursor is not in a text field, so nothing was cleared.",
     "description": "Desktop app: the clear button did nothing because the focus is not in a text field (or is in a password field)"
@@ -421,6 +425,14 @@
   "native_notifyPasswordField": {
     "message": "A password field is in front, so vtype did not type anything.",
     "description": "Desktop app: notification when recognized text was not typed because a password field is in front"
+  },
+  "native_notifyFocusChanged": {
+    "message": "The focused field changed, so vtype stopped typing.",
+    "description": "Desktop app: notification when vtype stopped inserting recognized text because the focus moved while it was typing"
+  },
+  "native_notifyTerminalNewlines": {
+    "message": "Line breaks into terminals are off, so vtype did not type them. You can allow them in settings.",
+    "description": "Desktop app: notification when recognized text was not inserted into a terminal because it contained a line break and terminal newlines are blocked"
   },
   "native_notifyWordsLost": {
     "message": "vtype could neither type nor copy what you said. Please say it again.",
@@ -629,6 +641,22 @@
   "optionsNativeInjectPaste": {
     "message": "Always paste it (the clipboard is put back)",
     "description": "Options page: always paste the text (the clipboard is restored afterwards)"
+  },
+  "settings_terminalNewlines": {
+    "message": "Line breaks into terminals",
+    "description": "Desktop app settings page: label of whether text containing line breaks may be inserted into terminal emulators"
+  },
+  "settings_terminalNewlinesBlock": {
+    "message": "Do not insert them",
+    "description": "Desktop app settings page: choice that refuses text containing line breaks in terminal emulators"
+  },
+  "settings_terminalNewlinesAllow": {
+    "message": "Allow them",
+    "description": "Desktop app settings page: choice that allows line breaks in terminal emulators"
+  },
+  "settings_terminalNewlinesHint": {
+    "message": "In a terminal, a line break can submit the command line. Keep this off unless you need multi-line input there.",
+    "description": "Desktop app settings page: hint under the terminal line break choice"
   },
   "optionsNativeSendKey": {
     "message": "Key the send button presses",

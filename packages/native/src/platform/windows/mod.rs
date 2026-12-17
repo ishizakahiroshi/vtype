@@ -3,6 +3,7 @@
 //! called directly from the daemon's worker thread.
 
 mod beside;
+pub(crate) mod clipboard;
 mod inject;
 mod overlay;
 mod startup_task;
@@ -91,12 +92,21 @@ impl Platform for WindowsPlatform {
         inject::inject(text, method)
     }
 
+    fn inject_text_guarded(
+        &self,
+        text: &str,
+        method: InjectMethod,
+        should_continue: &dyn Fn() -> bool,
+    ) -> Result<InjectOutcome, PlatformError> {
+        inject::inject_guarded(text, method, should_continue)
+    }
+
     fn press_keys(&self, keys: super::EditKeys) -> Result<(), PlatformError> {
         inject::press_keys(keys)
     }
 
     fn copy_selection(&self) -> Result<Option<String>, PlatformError> {
-        super::desktop::copy_selection_with(inject::press_copy)
+        clipboard::copy_selection_with_snapshot(inject::press_copy)
     }
 
     fn show_templates(&self, list: &crate::menu::TemplateList) {

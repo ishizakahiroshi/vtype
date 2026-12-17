@@ -78,6 +78,21 @@ impl Platform for MacPlatform {
         inject::inject(text, method)
     }
 
+    fn inject_text_guarded(
+        &self,
+        text: &str,
+        method: InjectMethod,
+        should_continue: &dyn Fn() -> bool,
+    ) -> Result<InjectOutcome, PlatformError> {
+        if !ax::trusted(false) {
+            if system::first_accessibility_notice() {
+                self.tell(&t("native_notifyAccessibility"), MESSAGE_HOLD, true);
+            }
+            return Err(PlatformError::Failed("vtype is not allowed to use Accessibility".into()));
+        }
+        inject::inject_guarded(text, method, should_continue)
+    }
+
     fn press_keys(&self, keys: super::EditKeys) -> Result<(), PlatformError> {
         if !ax::trusted(false) {
             return Err(PlatformError::Failed("vtype is not allowed to use Accessibility".into()));

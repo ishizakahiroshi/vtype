@@ -38,10 +38,12 @@ function fakeApp(initial: unknown = CONFIG, startup: Autostart = { enabled: true
   const calls: Call[] = [];
   const opened: unknown[] = [];
   const switched: unknown[] = [];
+  const sessionHeaders: Array<string | undefined> = [];
   const os = { autostart: { ...startup } };
   let failing = false;
   let autostartFailing = false;
-  const fetch = async (url: string, init?: { method?: string; body?: string }) => {
+  const fetch = async (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
+    sessionHeaders.push(init?.headers?.["X-Vtype-Session"]);
     const method = init?.method ?? "GET";
     const body = init?.body === undefined ? undefined : (JSON.parse(init.body) as unknown);
     if (url === ABOUT_API) return { ok: !failing, json: async () => ({ version: "9.8.7" }) };
@@ -65,6 +67,7 @@ function fakeApp(initial: unknown = CONFIG, startup: Autostart = { enabled: true
     calls,
     opened,
     switched,
+    sessionHeaders,
     os,
     fail: () => {
       failing = true;
@@ -122,6 +125,32 @@ describe("apiUrl", () => {
   it("sits next to the page, under the same token", () => {
     expect(apiUrl(PAGE)).toBe(API);
     expect(apiUrl(`${PAGE}?x=1#y`)).toBe(API);
+  });
+});
+
+describe("the desktop settings page credentials", () => {
+  it("sends the in-memory session key on every API request", async () => {
+    const app = fakeApp();
+    await initSettingsPage({ href: PAGE, fetch: app.fetch, language: "en", sessionKey: "session-key" }).loaded;
+    expect(app.sessionHeaders.length).toBeGreaterThan(0);
+    expect(app.sessionHeaders.every((key) => key === "session-key")).toBe(true);
+  });
+
+  it("ignores a settings-window draft that does not carry this start's channel key", async () => {
+    const app = fakeApp();
+    const channel = channels();
+    const ch1 = channel();
+    const second = secondWindow();
+    let openedId = "";
+    ch1.addEventListener("message", (e: any) => {
+      if (e.data?.type === "opened") openedId = e.data.id;
+    });
+    await initSettingsPage({ doc: second, href: PAGE, fetch: app.fetch, language: "en", channel: channel(), openedAt: 2, channelKey: "right-key" }).loaded;
+    await flush();
+    ch1.postMessage({ type: "draft", to: openedId, key: "wrong-key", draft: { native: { "nc-hotkey": "Ctrl+Shift+F9" } } });
+    ch1.postMessage({ type: "draft", to: openedId, key: "right-key", draft: { native: { "nc-hotkey": "Ctrl+Alt+F9" } } });
+    await flush();
+    expect((second.getElementById("nc-hotkey") as HTMLInputElement).value).toBe("Ctrl+Alt+F9");
   });
 });
 
@@ -267,6 +296,7 @@ describe("the desktop settings page", () => {
       // A config without scale (an older desktop app) is 100 %.
       icon: { ...CONFIG.icon, scale: 100 },
       inject: "paste",
+      terminalNewlines: "block",
       sendKey: "ctrl-enter",
       silenceStopSec: 0,
       // A config without inChrome (an older desktop app) shows the Chrome switch on.
@@ -285,6 +315,20 @@ describe("the desktop settings page", () => {
     await flush();
     expect((posts(app)[0]!.body as typeof CONFIG).besideField).toEqual({ enabled: true, trigger: "focus", inChrome: false });
     expect($<HTMLInputElement>("nc-beside-chrome").checked).toBe(false);
+  });
+
+  it("shows terminal line breaks blocked for an older config and saves allowing them", async () => {
+    const app = fakeApp();
+    await initSettingsPage({ href: PAGE, fetch: app.fetch, language: "en" }).loaded;
+    const select = $<HTMLSelectElement>("nc-terminal-newlines");
+    expect(select.value).toBe("block");
+    expect($("nc-terminal-newlines-label").textContent).toBe(translate("settings_terminalNewlines", "en"));
+    expect($("nc-terminal-newlines-hint").textContent).toBe(translate("settings_terminalNewlinesHint", "en"));
+    select.value = "allow";
+    $("nc-form").dispatchEvent(new Event("submit", { cancelable: true }));
+    await flush();
+    expect(app.calls.at(-1)!.body).toMatchObject({ terminalNewlines: "allow" });
+    expect(select.value).toBe("allow");
   });
 
   it("offers off and 1-10 s to stop after speaking, shows the saved one and saves the chosen one", async () => {

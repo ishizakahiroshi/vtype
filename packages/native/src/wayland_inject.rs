@@ -27,7 +27,21 @@ pub struct WaylandResult {
 }
 
 pub fn inject_wayland(text: &str, routes: &mut dyn WaylandRoutes) -> WaylandResult {
+    inject_wayland_guarded(text, routes, &|| true)
+}
+
+pub fn inject_wayland_guarded(
+    text: &str,
+    routes: &mut dyn WaylandRoutes,
+    should_continue: &dyn Fn() -> bool,
+) -> WaylandResult {
     let mut trail: Vec<String> = Vec::new();
+    if !should_continue() {
+        return WaylandResult {
+            outcome: Err(PlatformError::FocusChanged),
+            trail: "focus changed before typing".into(),
+        };
+    }
     match routes.portal_paste(text) {
         Ok(()) => {
             trail.push("portal: ok".into());
@@ -36,6 +50,10 @@ pub fn inject_wayland(text: &str, routes: &mut dyn WaylandRoutes) -> WaylandResu
         Err(e) => trail.push(format!("portal: {e}")),
     }
     if text.is_ascii() {
+        if !should_continue() {
+            trail.push("focus changed before ydotool".into());
+            return WaylandResult { outcome: Err(PlatformError::FocusChanged), trail: trail.join("; ") };
+        }
         match routes.ydotool_type(text) {
             Ok(()) => {
                 trail.push("ydotool: ok".into());
@@ -45,6 +63,10 @@ pub fn inject_wayland(text: &str, routes: &mut dyn WaylandRoutes) -> WaylandResu
         }
     } else {
         trail.push("ydotool: skipped (not ASCII)".into());
+    }
+    if !should_continue() {
+        trail.push("focus changed before clipboard".into());
+        return WaylandResult { outcome: Err(PlatformError::FocusChanged), trail: trail.join("; ") };
     }
     let outcome = match routes.copy(text) {
         Ok(()) => {
@@ -118,6 +140,20 @@ mod tests {
         assert_eq!(f.calls, vec!["portal", "copy"]);
         assert_eq!(r.trail, "portal: no portal; ydotool: skipped (not ASCII); clipboard: ok");
         assert!(!r.trail.contains("こんにちは"));
+    }
+
+    #[test]
+    fn stops_before_typing_when_the_focus_check_fails() {
+        let mut f = Fake { portal: Some("refused".into()), ..Fake::default() };
+        let checks = std::cell::Cell::new(0);
+        let r = inject_wayland_guarded("hello", &mut f, &|| {
+            let n = checks.get() + 1;
+            checks.set(n);
+            n == 1
+        });
+        assert_eq!(r.outcome, Err(PlatformError::FocusChanged));
+        assert_eq!(f.calls, vec!["portal"]);
+        assert!(r.trail.contains("focus changed before ydotool"));
     }
 
     #[test]

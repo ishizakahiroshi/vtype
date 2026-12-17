@@ -12,6 +12,7 @@ mod field_check;
 mod hotkey;
 mod i18n;
 mod icon_draw;
+mod input_safety;
 mod install;
 mod ipc;
 mod kept_bubble;

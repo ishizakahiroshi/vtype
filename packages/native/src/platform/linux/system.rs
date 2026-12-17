@@ -105,7 +105,10 @@ pub fn open_url(url: &str) -> Result<(), PlatformError> {
 }
 
 pub fn copy_to_clipboard(text: &str) -> Result<(), PlatformError> {
-    arboard::Clipboard::new().and_then(|mut c| c.set_text(text.to_string())).map_err(PlatformError::failed)
+    use arboard::SetExtLinux;
+    arboard::Clipboard::new()
+        .and_then(|mut c| c.set().exclude_from_history().text(text.to_string()))
+        .map_err(PlatformError::failed)
 }
 
 /// `PRETTY_NAME` from os-release, e.g. `Ubuntu 24.04.1 LTS`.
