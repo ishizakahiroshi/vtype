@@ -5,7 +5,8 @@ name: native release
 # third-party licence notices, SHA256SUMS.txt and a Homebrew formula with the checksum filled in.
 #
 # A `native-v*` tag attaches all of it to a *draft* GitHub Release; publishing that draft, the
-# Store submission, npm and the Homebrew tap stay manual steps (see packages/native/README.md).
+# Store submission and the Homebrew tap stay manual steps (see packages/native/README.md).
+# Publishing the draft also publishes the npm packages (npm-publish.yml).
 # The five npm packages are packed here too, after the release job and from the same zip and
 # tar.gz, and kept as the run's `npm-packages` artifact (not attached to the release): packed on
 # Windows, the macOS and Linux binaries would lose their executable bit (packages/native/npm).

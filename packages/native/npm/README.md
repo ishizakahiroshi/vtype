@@ -17,7 +17,14 @@ folder `vtype-<os>-<cpu>/bin/`) and runs it with the same arguments and exit cod
 These folders are not part of the pnpm workspace (`pnpm-workspace.yaml` lists only
 `packages/*`), and the `bin/` folders stay empty in git. The packages are on npm from 0.1.0.
 
-## Publishing (by hand, per release)
+## Publishing
+
+Publishing the `native-v<ver>` GitHub Release publishes the packages:
+`.github/workflows/npm-publish.yml` takes the ones the tag's run packed, checks that they were
+made from the released archives, and publishes them with npm trusted publishing (no npm token is
+stored). Each of the five packages names that workflow as its trusted publisher on npmjs.com.
+Running the workflow by hand with a tag (`gh workflow run npm-publish.yml -f tag=native-v<ver>`)
+is a dry run. The steps below are what it does, and still work by hand if it cannot run.
 
 The release workflow (`.github/workflows/native-release.yml`) packs all five on Linux, after its
 release job and from the same zip and tar.gz files it attaches to the GitHub Release, and keeps them
@@ -40,7 +47,8 @@ platform packages list none), so the macOS and Linux binaries would not start af
    ```
 
    Artifacts expire (after 90 days by default), so publish soon after the release.
-3. Publish the platform packages first, then the launcher:
+3. Publish the platform packages first, then the launcher (by hand this needs an npm login with
+   two-factor approval for each package):
 
    ```sh
    for p in vtype-win32-x64 vtype-darwin-arm64 vtype-darwin-x64 vtype-linux-x64 vtype; do
