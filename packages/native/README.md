@@ -70,6 +70,7 @@ Nothing is published automatically. The steps, in order:
 
    The Store signs it. The only restricted capability is `runFullTrust` (a desktop program).
 5. Homebrew: see `packaging/homebrew/README.md`.
-6. npm: see `npm/README.md`.
+6. npm: publishing the release in step 3 publishes the five packages
+   (`.github/workflows/npm-publish.yml`). Check them as `npm/README.md` says.
 
 The binaries are not signed (no Apple Developer Program; the Store signs the MSIX).

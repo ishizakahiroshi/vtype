@@ -1,0 +1,106 @@
+name: npm publish
+
+# Publishes the five npm packages of the desktop app (packages/native/npm) when a `native-v*`
+# GitHub Release is published, with npm trusted publishing: GitHub's OIDC token shows npm that
+# this workflow of this repository is the one publishing, so no npm token is stored anywhere.
+# The packages are the ones the tag's `native release` run packed on Linux (its `npm-packages`
+# artifact); they are not packed again here. Pressing "Publish release" on the draft is the
+# go-ahead, so the draft is still checked first (packages/native/README.md).
+#
+# Each package has to name this file as its trusted publisher on npmjs.com (Settings → Trusted
+# Publisher → GitHub Actions: this repository, workflow `npm-publish.yml`, no environment).
+#
+# Running it by hand (workflow_dispatch) with a tag is a dry run: it downloads and checks the
+# packages and runs `npm publish --dry-run`, and publishes nothing. A version that is already on
+# npm is skipped, so running it again after a partial failure publishes only what is missing.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'A native-v* tag whose packages to check (a dry run: nothing is published)'
+        required: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish:
+    name: npm publish
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'native-v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    env:
+      TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+      PUBLISH: ${{ github.event_name == 'release' && 'yes' || 'no' }}
+    steps:
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+
+      # Trusted publishing needs npm 11.5.1 or later.
+      - name: Check npm
+        run: |
+          v=$(npm --version)
+          echo "npm ${v}"
+          node -e '
+            const [a, b, c] = process.argv[1].split(".").map(Number);
+            process.exit(a > 11 || (a === 11 && (b > 5 || (b === 5 && c >= 1))) ? 0 : 1);' "$v" \
+            || { echo "::error::npm ${v} is older than 11.5.1, which trusted publishing needs"; exit 1; }
+
+      - name: Find the tag's release run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case "$TAG" in
+            native-v[0-9]*) ;;
+            *) echo "::error::${TAG} is not a native-v tag"; exit 1 ;;
+          esac
+          run=$(gh run list -R "$GITHUB_REPOSITORY" --workflow native-release.yml --branch "$TAG" \
+            --event push --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          [ -n "$run" ] || { echo "::error::no successful native release run for ${TAG}"; exit 1; }
+          echo "native release run ${run}"
+          echo "VERSION=${TAG#native-v}" >> "$GITHUB_ENV"
+          echo "RUN=${run}" >> "$GITHUB_ENV"
+
+      # The three archives the packages were made from (the zip and both tar.gz) must be the
+      # ones the release lists in its SHA256SUMS.txt.
+      - name: Download and check the packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n npm-packages -D npm-packages
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS.txt -D npm-packages
+          cd npm-packages
+          ls -l
+          n=$(grep -Fxf SOURCE-SHA256SUMS.txt SHA256SUMS.txt | wc -l)
+          [ "$n" -eq 3 ] || { echo "::error::only ${n} of the 3 source archives match the release"; exit 1; }
+          for p in vtype-win32-x64 vtype-darwin-arm64 vtype-darwin-x64 vtype-linux-x64 vtype; do
+            [ -f "ishizakahiroshi-${p}-${VERSION}.tgz" ] || { echo "::error::ishizakahiroshi-${p}-${VERSION}.tgz is missing"; exit 1; }
+          done
+
+      # The platform packages first, so the launcher's optionalDependencies are there when it is.
+      - name: Publish
+        working-directory: npm-packages
+        run: |
+          for p in vtype-win32-x64 vtype-darwin-arm64 vtype-darwin-x64 vtype-linux-x64 vtype; do
+            if npm view "@ishizakahiroshi/${p}@${VERSION}" version > /dev/null 2>&1; then
+              echo "@ishizakahiroshi/${p}@${VERSION} is already on npm; skipped"
+              continue
+            fi
+            if [ "$PUBLISH" = yes ]; then
+              npm publish "ishizakahiroshi-${p}-${VERSION}.tgz" --access public
+            else
+              npm publish "ishizakahiroshi-${p}-${VERSION}.tgz" --access public --dry-run
+            fi
+          done
