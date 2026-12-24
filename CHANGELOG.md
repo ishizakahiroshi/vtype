@@ -148,8 +148,9 @@ from it. Releasing turns `## [Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD` and op
   longer lost when the settings are opened a second time.
 - Desktop app after 0.2.0: on the settings page, saving one thing no longer empties the others. The
   mode, the mic's size and the templates are saved as soon as they are changed, and that used to
-  undo everything typed or ticked that still waited for its own Save button. What was typed also
-  stays when saving fails, and so do replacement lines that could not be read.
+  undo everything typed or ticked that still waited for its own Save button. A replacement table
+  or a template that was typed also stays when saving it fails, and so do replacement lines that
+  could not be read.
 - vtype's own pages (settings, microphone permission, and the desktop app's) say which language they
   are in, and their text boxes have a name, so a screen reader reads them with the right voice and
   says what each box is for.
