@@ -8,6 +8,19 @@ fn project_dirs() -> Option<ProjectDirs> {
     ProjectDirs::from("com", "ishizakahiroshi", "vtype")
 }
 
+/// Fails when the OS gives no home folder. The daemon asks first: with the fallback below it
+/// would keep the settings, the socket and its Chrome profile wherever it was started, which may
+/// be a folder others can write to.
+pub fn require_home() -> anyhow::Result<()> {
+    home_or_error(project_dirs().as_ref())
+}
+
+fn home_or_error<T>(dirs: Option<&T>) -> anyhow::Result<()> {
+    dirs.map(|_| ()).ok_or_else(|| {
+        anyhow::anyhow!("no home folder was found for this user, so there is no place for vtype's files")
+    })
+}
+
 /// Directory of `config.json`. Falls back to the current directory when the OS gives no home.
 pub fn config_dir() -> PathBuf {
     project_dirs().map(|d| d.config_dir().to_path_buf()).unwrap_or_else(|| PathBuf::from("."))
@@ -80,6 +93,12 @@ pub fn ipc_endpoint() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn without_a_home_folder_there_is_an_error() {
+        assert!(home_or_error(None::<&()>).unwrap_err().to_string().contains("home folder"));
+        assert!(home_or_error(Some(&())).is_ok());
+    }
 
     #[test]
     fn endpoint_per_os() {

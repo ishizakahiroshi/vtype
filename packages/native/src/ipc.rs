@@ -1,7 +1,7 @@
 //! The local endpoint the daemon listens on: a named pipe on Windows, a Unix socket elsewhere.
 //! Every message is one JSON object on one line.
 
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,6 +14,9 @@ use crate::protocol::{Reply, Request};
 
 /// How long the command line waits for a daemon it just started (child plan C3).
 pub const DAEMON_START_WAIT: Duration = Duration::from_secs(3);
+/// The longest message read from the endpoint, in bytes: well over the largest settings (see
+/// speech_host.rs's `CONFIG_LIMIT`).
+const MAX_LINE: usize = 8 * 1024 * 1024;
 
 pub fn listen_at(endpoint: &str) -> io::Result<Listener> {
     let name = endpoint.to_fs_name::<GenericFilePath>()?;
@@ -174,19 +177,23 @@ pub fn write_line<W: Write, T: Serialize>(w: &mut W, value: &T) -> io::Result<()
     w.flush()
 }
 
-/// Reads one line and parses it. `Ok(None)` at end of input.
+/// Reads one line and parses it. `Ok(None)` at end of input. A line over `MAX_LINE` is an error
+/// of its own (`InvalidInput`): what follows is the rest of it, so the connection is of no more use.
 pub fn read_line<R: BufRead, T: DeserializeOwned>(r: &mut R) -> io::Result<Option<T>> {
-    let mut line = String::new();
+    let mut line = Vec::new();
     loop {
         line.clear();
-        if r.read_line(&mut line)? == 0 {
+        if r.by_ref().take(MAX_LINE as u64 + 1).read_until(b'\n', &mut line)? == 0 {
             return Ok(None);
         }
-        if !line.trim().is_empty() {
+        if line.len() > MAX_LINE {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the message is too long"));
+        }
+        if !line.trim_ascii().is_empty() {
             break;
         }
     }
-    serde_json::from_str(line.trim_end()).map(Some).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    serde_json::from_slice(&line).map(Some).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 /// Sends one request and waits for its reply.
@@ -365,6 +372,15 @@ mod tests {
         let endpoint = test_endpoint("first");
         let _listener = listen_at(&endpoint).unwrap();
         assert!(listen_at(&endpoint).is_err());
+    }
+
+    #[test]
+    fn a_line_that_does_not_end_is_given_up() {
+        // More than any request; without a line break it would be collected until memory runs out.
+        let mut endless = BufReader::new(io::repeat(b'x').take(3 * MAX_LINE as u64));
+        let err = read_line::<_, Request>(&mut endless).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(endless.into_inner().limit() > MAX_LINE as u64, "read on after giving up");
     }
 
     #[test]

@@ -1564,6 +1564,7 @@ pub fn run() -> Result<()> {
     if crate::platform::windows::leave_own_console() {
         return Ok(());
     }
+    crate::paths::require_home()?;
     crate::log::init_file("daemon");
     let endpoint = crate::paths::ipc_endpoint();
     if ipc::daemon_answers(&endpoint) {
