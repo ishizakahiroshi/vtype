@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use super::{FieldInfo, IconState, InjectOutcome, Platform, PlatformError, PlatformEvent, TrayState, MESSAGE_LINES};
 use crate::config::InjectMethod;
-use crate::linux_setup::{current_session, resolve_x11_text_field, Session};
+use crate::linux_setup::{current_session, resolve_x11_field, Session};
 
 pub struct LinuxPlatform {
     shared: Arc<ui::Shared>,
@@ -135,9 +135,9 @@ impl Platform for LinuxPlatform {
     }
 
     fn focused_field(&self) -> FieldInfo {
-        let mut field = self.focus.field();
+        let field = self.focus.field();
         if self.session == Session::X11 {
-            field.is_text_field = resolve_x11_text_field(field.is_text_field, x11::active_window_is_terminal());
+            return resolve_x11_field(field, x11::active_window_is_terminal());
         }
         field
     }

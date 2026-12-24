@@ -133,6 +133,9 @@ from it. Releasing turns `## [Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD` and op
   Words that were pasted are no longer reported as "press Ctrl+V to paste it" when only putting
   the old content back failed, and a clipboard format that its program lists but does not hand over
   no longer stops the paste.
+- Desktop app after 0.2.0, on Linux (X11): "Line breaks into terminals" now also covers terminals
+  that do not say through the accessibility service that they are one (kitty, Alacritty, xterm and
+  others). Until now a line break still ran the command line there.
 
 ## [0.1.0] - 2026-09-22
 
