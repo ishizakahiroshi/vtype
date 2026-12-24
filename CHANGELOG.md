@@ -143,9 +143,9 @@ from it. Releasing turns `## [Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD` and op
   goes in, such as a chat box starting its second line. vtype took the taller field for another
   one. Moving to another field still stops it. When the words are left on the clipboard, the
   message names ⌘+V instead of Ctrl+V.
-- Desktop app after 0.2.0: reloading the settings window says how to open the settings again,
-  instead of "not found", and an unsaved choice for "Line breaks into terminals" is no longer lost
-  when the settings are opened a second time.
+- Desktop app after 0.2.0: reloading the settings window or the first-run window says how to open
+  it again, instead of "not found", and an unsaved choice for "Line breaks into terminals" is no
+  longer lost when the settings are opened a second time.
 - Desktop app after 0.2.0: on the settings page, saving one thing no longer empties the others. The
   mode, the mic's size and the templates are saved as soon as they are changed, and that used to
   undo everything typed or ticked that still waited for its own Save button. What was typed also

@@ -426,6 +426,10 @@
     "message": "This page opens only once. Close this window and choose \"Open settings\" in vtype's menu.",
     "description": "Desktop app: shown in the settings window instead of the page when the user reloads it. The words in quotes are native_trayOpenSettings"
   },
+  "native_speechPageOpensOnce": {
+    "message": "This page opens only once. Close this window, then press the shortcut or the mic again.",
+    "description": "Desktop app: shown in the first-run window (consent and microphone) instead of the page when the user reloads it. Pressing again opens that window anew"
+  },
   "native_notifyPasswordField": {
     "message": "A password field is in front, so vtype did not type anything.",
     "description": "Desktop app: notification when recognized text was not typed because a password field is in front"

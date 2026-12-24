@@ -502,8 +502,8 @@ fn serve(
     // nonce that cannot be used again, while the session key stays in the page's memory.
     if (name == "speech" || name == "settings") && head.method == "GET" {
         let Some(consented) = take_launch_nonce(nonce, name) else {
-            // Usually the settings window reloaded by its user.
-            let text = t("native_pageOpensOnce");
+            // Usually the window reloaded by its user: the settings, or the first-run window.
+            let text = if name == "settings" { t("native_pageOpensOnce") } else { t("native_speechPageOpensOnce") };
             return respond(&mut stream, "404 Not Found", "text/plain; charset=utf-8", text.as_bytes());
         };
         let Ok(key) = new_token() else { return unavailable(&mut stream) };
@@ -893,6 +893,21 @@ mod tests {
         assert_ne!(t("native_pageOpensOnce"), "native_pageOpensOnce");
         // An address that never was one gets the same answer: it does not tell the two apart.
         let (head, never) = get(&h, &format!("/b/{}/settings", "0".repeat(32)));
+        assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+        assert_eq!(never, spent);
+    }
+
+    #[test]
+    fn a_reloaded_first_run_page_says_how_to_get_it_again() {
+        let (h, _rx) = host();
+        let (nonce, _key, _) = bootstrapped(&h, "speech");
+        let (head, spent) = get(&h, &format!("/b/{nonce}/speech"));
+        assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+        // The settings have no consent button, so their way back would lead nowhere.
+        assert_ne!(String::from_utf8(spent.clone()).unwrap(), t("native_pageOpensOnce"));
+        assert_eq!(String::from_utf8(spent.clone()).unwrap(), t("native_speechPageOpensOnce"));
+        assert_ne!(t("native_speechPageOpensOnce"), "native_speechPageOpensOnce");
+        let (head, never) = get(&h, &format!("/b/{}/speech", "0".repeat(32)));
         assert!(head.starts_with("HTTP/1.1 404"), "{head}");
         assert_eq!(never, spent);
     }

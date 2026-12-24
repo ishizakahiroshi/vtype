@@ -426,6 +426,10 @@
     "message": "このページは 1 回しか開けません。この窓を閉じて、vtype のメニューの「設定を開く」を選んでください。",
     "description": "Desktop app: shown in the settings window instead of the page when the user reloads it. The words in quotes are native_trayOpenSettings"
   },
+  "native_speechPageOpensOnce": {
+    "message": "このページは 1 回しか開けません。この窓を閉じて、ショートカットかマイクのアイコンをもう一度押してください。",
+    "description": "Desktop app: shown in the first-run window (consent and microphone) instead of the page when the user reloads it. Pressing again opens that window anew"
+  },
   "native_notifyPasswordField": {
     "message": "パスワード欄が前面にあるため、入力しませんでした。",
     "description": "Desktop app: notification when recognized text was not typed because a password field is in front"
