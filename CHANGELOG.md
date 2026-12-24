@@ -125,6 +125,9 @@ from it. Releasing turns `## [Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD` and op
 - Desktop app after 0.2.0, on Linux: the page server on 127.0.0.1 now looks at who opened a
   connection, so another user of the same computer cannot open the speech page in Chrome's place.
   The check was there but looked at vtype's own end of the connection.
+- Desktop app after 0.2.0: the settings page can save again once the templates add up to more than
+  64 KB (three long Japanese ones were enough). Before, every change on the page failed from then
+  on, not only the templates.
 
 ## [0.1.0] - 2026-09-22
 

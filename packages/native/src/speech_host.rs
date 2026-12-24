@@ -143,8 +143,11 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(5);
 const REFUSE_DRAIN: Duration = Duration::from_millis(500);
 /// How often the WebSocket loop looks for replies while it waits for the page.
 const POLL: Duration = Duration::from_millis(100);
-/// The largest settings body accepted (the replacement table is at most 200 short entries).
-const CONFIG_LIMIT: usize = 64 * 1024;
+/// The largest settings body accepted. The settings page always sends all of the settings, so
+/// this has to hold every template there can be (`config::MAX_TEMPLATES` of
+/// `config::MAX_TEMPLATE_CHARS`, 3.2 MB at four bytes a character) and the replacement table.
+/// Only a page that showed its session key gets as far as sending a body.
+const CONFIG_LIMIT: usize = 8 * 1024 * 1024;
 /// How long a settings request waits for the daemon.
 const CONFIG_WAIT: Duration = Duration::from_secs(2);
 
@@ -303,7 +306,7 @@ fn refuse(stream: &mut TcpStream, status: &str, text: &[u8]) -> io::Result<()> {
     let _ = stream.shutdown(std::net::Shutdown::Write);
     let until = Instant::now() + REFUSE_DRAIN;
     let mut buf = [0u8; 8192];
-    let mut left = 4 * CONFIG_LIMIT;
+    let mut left = 2 * CONFIG_LIMIT;
     while left > 0 {
         match read_by(stream, &mut buf, until) {
             Ok(0) | Err(_) => break,
@@ -1020,6 +1023,24 @@ mod tests {
         let applied: crate::config::NativeConfig = serde_json::from_slice(&body).unwrap();
         assert_eq!(applied.hotkey.as_deref(), Some("Ctrl+Alt+V"));
         assert_eq!(core.join().unwrap(), vec![change]);
+    }
+
+    #[test]
+    fn settings_with_as_many_and_as_long_templates_as_allowed_are_saved() {
+        use crate::config::{NativeConfig, MAX_TEMPLATES, MAX_TEMPLATE_CHARS};
+        let (tx, rx) = mpsc::channel();
+        let h = start_on(&[0], tx).unwrap();
+        let core = settings_core(rx);
+        let (nonce, key, _) = bootstrapped(&h, "settings");
+        // Four bytes a character in UTF-8, the most there is; each template is a different one.
+        let templates: Vec<String> =
+            (0..MAX_TEMPLATES).map(|i| format!("{i:03}{}", "🎤".repeat(MAX_TEMPLATE_CHARS - 3))).collect();
+        let full = NativeConfig { templates, ..Default::default() };
+        let body = serde_json::to_string(&full).unwrap();
+        let path = api_path(&nonce, "config");
+        let (head, _) = post_key(&h, &path, &h.origin(), "application/json", &body, Some(&key));
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(core.join().unwrap(), vec![full]);
     }
 
     #[test]
