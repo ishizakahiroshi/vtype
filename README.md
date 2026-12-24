@@ -94,7 +94,8 @@ vtype desktop is out. Pick one way for your system:
   `npm i -g @ishizakahiroshi/vtype`, or the `macos-universal` tar.gz from GitHub Releases.
 - **Linux** (x64): on Debian and Ubuntu, the `.deb` from GitHub Releases
   (`sudo apt install ./vtype_*_amd64.deb`); elsewhere, `npm i -g @ishizakahiroshi/vtype` or the
-  `linux-x64` tar.gz.
+  `linux-x64` tar.gz. All of them need glibc 2.39 or newer, which Ubuntu 24.04 and Debian 13 have
+  and Ubuntu 22.04 and Debian 12 do not.
 
 What differs between them:
 
@@ -134,7 +135,7 @@ please tell me in an [issue](https://github.com/ishizakahiroshi/vtype/issues).
    (`./vtype` in the unpacked folder for the tar.gz). From the `.deb`: it starts at your next
    sign-in, or run `vtype`. Starting it again while it runs opens the settings page.
 2. Press the shortcut (or the mic icon). A small Chrome window opens once: read what vtype sends
-   where, press **Agree and start**, and allow the microphone. The window then closes itself, and
+   where and press **Agree and start** (if Chrome asks for the microphone, allow it). The window then closes itself, and
    from then on Chrome runs off screen.
 3. The same window has **Start vtype when you sign in**, ticked to begin with. Leave it ticked and
    vtype starts with the OS from then on; clear it and it does not (the Store and `.deb` packages

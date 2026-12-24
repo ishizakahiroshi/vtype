@@ -97,7 +97,8 @@ vtype デスクトップ版を公開しています。お使いの OS に合わ�
   `npm i -g @ishizakahiroshi/vtype`、GitHub Releases の `macos-universal` の tar.gz。
 - **Linux**（x64）: Debian と Ubuntu では GitHub Releases の `.deb`
   （`sudo apt install ./vtype_*_amd64.deb`）。それ以外では `npm i -g @ishizakahiroshi/vtype` か、
-  `linux-x64` の tar.gz。
+  `linux-x64` の tar.gz。どれも glibc 2.39 以上が要ります（Ubuntu 24.04 と Debian 13 は満たし、
+  Ubuntu 22.04 と Debian 12 は満たしません）。
 
 入れ方による違い:
 
@@ -138,7 +139,7 @@ Linux 版は、コードを読んでのバグの確認と、自動のビルド�
    次のサインインで起動します（または `vtype` を実行）。動いている間にもう一度起動すると、
    設定ページが開きます。
 2. ショートカット（またはマイクアイコン）を押します。小さな Chrome の窓が 1 回だけ開くので、
-   vtype が何をどこへ送るかを読んで **同意して始める** を押し、マイクを許可します。窓は自動で閉じ、
+   vtype が何をどこへ送るかを読んで **同意して始める** を押します（Chrome がマイクの許可を求めたら許可します）。窓は自動で閉じ、
    以後 Chrome は画面の外で動きます。
 3. 同じ窓に **サインインしたら vtype を起動する** があり、最初はチェックが入っています。そのままに
    すると以後 vtype は OS と一緒に起動し、外すと起動しません（Store 版と `.deb` 版は最初から OS と
