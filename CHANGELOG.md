@@ -138,7 +138,9 @@ from it. Releasing turns `## [Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD` and op
   others). Until now a line break still ran the command line there.
 - Desktop app after 0.2.0, on macOS: typing no longer stops halfway in a field that grows as text
   goes in, such as a chat box starting its second line. vtype took the taller field for another
-  one.
+  one. When the words are left on the clipboard, the message names ⌘+V instead of Ctrl+V.
+- Desktop app after 0.2.0: reloading the settings window says how to open the settings again,
+  instead of "not found".
 
 ## [0.1.0] - 2026-09-22
 

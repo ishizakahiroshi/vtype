@@ -32,6 +32,7 @@ use tungstenite::{Message, WebSocket};
 
 use crate::about::AboutLink;
 use crate::daemon::{Event, NEXT_CONN};
+use crate::i18n::t;
 use crate::protocol::{Reply, Request};
 use crate::speech_assets::asset;
 
@@ -500,7 +501,11 @@ fn serve(
     // served at the launch address rather than a redirect: browser history then contains only a
     // nonce that cannot be used again, while the session key stays in the page's memory.
     if (name == "speech" || name == "settings") && head.method == "GET" {
-        let Some(consented) = take_launch_nonce(nonce, name) else { return not_found(&mut stream) };
+        let Some(consented) = take_launch_nonce(nonce, name) else {
+            // Usually the settings window reloaded by its user.
+            let text = t("native_pageOpensOnce");
+            return respond(&mut stream, "404 Not Found", "text/plain; charset=utf-8", text.as_bytes());
+        };
         let Ok(key) = new_token() else { return unavailable(&mut stream) };
         PAGE_SESSIONS
             .lock()
@@ -869,7 +874,6 @@ mod tests {
             format!("/t/{wrong}/speech"),
             "/speech".to_string(),
             "/".to_string(),
-            format!("/b/{wrong}/speech"),
             format!("/b/{wrong}/../x"),
             format!("/b/{wrong}/nothing.js"),
         ] {
@@ -877,6 +881,20 @@ mod tests {
             assert!(head.starts_with("HTTP/1.1 404"), "{path}: {head}");
             assert_eq!(body, b"not found", "{path}");
         }
+    }
+
+    #[test]
+    fn a_reloaded_settings_page_says_how_to_open_the_settings_again() {
+        let (h, _rx) = host();
+        let (nonce, _key, _) = bootstrapped(&h, "settings");
+        let (head, spent) = get(&h, &format!("/b/{nonce}/settings"));
+        assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+        assert_eq!(String::from_utf8(spent.clone()).unwrap(), t("native_pageOpensOnce"));
+        assert_ne!(t("native_pageOpensOnce"), "native_pageOpensOnce");
+        // An address that never was one gets the same answer: it does not tell the two apart.
+        let (head, never) = get(&h, &format!("/b/{}/settings", "0".repeat(32)));
+        assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+        assert_eq!(never, spent);
     }
 
     #[test]

@@ -108,6 +108,12 @@ enum Put {
     Copied,
 }
 
+/// What the user is told when the words are on the clipboard, with this system's paste shortcut.
+fn paste_manually() -> String {
+    let key = if cfg!(target_os = "macos") { "⌘+V" } else { "Ctrl+V" };
+    t_with("native_notifyPasteManually", &[("key", key)])
+}
+
 /// Whether `field` is a password field or a security credential dialog that must not receive text.
 fn is_protected_field(field: &FieldInfo) -> bool {
     if field.is_password == Some(true) {
@@ -1197,7 +1203,7 @@ impl Core {
                 Put::In
             }
             Ok(InjectOutcome::CopiedOnly) => {
-                self.platform.tell(&t("native_notifyPasteManually"), MESSAGE_HOLD, true);
+                self.platform.tell(&paste_manually(), MESSAGE_HOLD, true);
                 Put::Copied
             }
             Err(PlatformError::FocusChanged) => {
@@ -1210,7 +1216,7 @@ impl Core {
                 tracing::warn!(error = %e, "could not insert; copying instead");
                 self.errors.push("inject_failed");
                 if self.platform.copy_unrecorded(text).is_ok() {
-                    self.platform.tell(&t("native_notifyPasteManually"), MESSAGE_HOLD, true);
+                    self.platform.tell(&paste_manually(), MESSAGE_HOLD, true);
                     return Put::Copied;
                 }
                 // Neither typed nor copied: the words must not vanish without a word.
@@ -3028,7 +3034,7 @@ pub mod tests {
         // Not the user's own "Copy": kept out of the clipboard history.
         assert!(calls.contains(&"copy unrecorded 3".to_string()), "{calls:?}");
         assert!(!calls.contains(&"copy 3".to_string()), "{calls:?}");
-        assert!(calls.contains(&format!("tell {} 6s notify=true", t("native_notifyPasteManually"))));
+        assert!(calls.contains(&format!("tell {} 6s notify=true", paste_manually())));
     }
 
     #[test]
@@ -3042,7 +3048,7 @@ pub mod tests {
         session(&mut h, json!({"kind":"ended","reason":"stopped"}));
         let calls = h.fake.take();
         assert!(calls.contains(&"kept abc".to_string()), "{calls:?}");
-        assert!(!calls.contains(&format!("tell {} 6s notify=true", t("native_notifyPasteManually"))), "{calls:?}");
+        assert!(!calls.contains(&format!("tell {} 6s notify=true", paste_manually())), "{calls:?}");
         assert_eq!(h.core.kept, "abc");
         // "Insert" failing the same way does not throw the kept words away.
         kept_button(&mut h, KeptButton::Insert);
@@ -3063,7 +3069,7 @@ pub mod tests {
         // Not "could not copy" alone: the words were neither typed nor copied, and are gone.
         assert!(calls.contains(&format!("tell {} 6s notify=true", t("native_notifyWordsLost"))), "{calls:?}");
         assert_ne!(t("native_notifyWordsLost"), "native_notifyWordsLost");
-        assert!(!calls.contains(&format!("tell {} 6s notify=true", t("native_notifyPasteManually"))), "{calls:?}");
+        assert!(!calls.contains(&format!("tell {} 6s notify=true", paste_manually())), "{calls:?}");
         assert!(!calls.iter().any(|c| c.starts_with("kept")), "{calls:?}");
     }
 
