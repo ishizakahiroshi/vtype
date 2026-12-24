@@ -15,7 +15,7 @@ clap = { version = "4.6.7", features = ["derive"] }
 directories = "6.0.0"
 interprocess = "2.4.4"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde_json = "1.0.157"
 thiserror = "2.0.20"
 tiny-skia = "0.12.0"
 tracing = "0.1.44"
@@ -33,7 +33,7 @@ open = "5.4.4"
 tray-icon = "0.25.1"
 
 [build-dependencies]
-serde_json = "1.0.151"
+serde_json = "1.0.157"
 # vtype.exe's icon and version details (plan C13). Used by build.rs on Windows builds only;
 # nothing of it goes into the program.
 winresource = "0.1.31"
