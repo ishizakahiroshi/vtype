@@ -128,6 +128,11 @@ from it. Releasing turns `## [Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD` and op
 - Desktop app after 0.2.0: the settings page can save again once the templates add up to more than
   64 KB (three long Japanese ones were enough). Before, every change on the page failed from then
   on, not only the templates.
+- Desktop app after 0.2.0, on Windows: what was on the clipboard before a paste goes back marked to
+  stay out of the clipboard history (Win+V) and the cloud clipboard, as the privacy policy says.
+  Words that were pasted are no longer reported as "press Ctrl+V to paste it" when only putting
+  the old content back failed, and a clipboard format that its program lists but does not hand over
+  no longer stops the paste.
 
 ## [0.1.0] - 2026-09-22
 

@@ -150,17 +150,23 @@ fn set_clipboard_exclusion(format_name: &str) -> bool {
     true
 }
 
-fn mark_clipboard_unrecorded() {
-    if unsafe { OpenClipboard(std::ptr::null_mut()) } == 0 {
-        return;
-    }
+/// Marks what is on the clipboard, which this thread holds open, to be kept out of the Windows
+/// clipboard history (Win+V) and the cloud clipboard.
+pub(super) fn mark_unrecorded() {
     for name in
         ["ExcludeClipboardContentFromMonitorProcessing", "CanUploadToCloudClipboard", "CanIncludeInClipboardHistory"]
     {
         if !set_clipboard_exclusion(name) {
-            tracing::warn!(format = name, "could not mark the restored clipboard image");
+            tracing::warn!(format = name, "could not mark the restored clipboard content");
         }
     }
+}
+
+fn mark_clipboard_unrecorded() {
+    if unsafe { OpenClipboard(std::ptr::null_mut()) } == 0 {
+        return;
+    }
+    mark_unrecorded();
     unsafe { CloseClipboard() };
 }
 
@@ -353,13 +359,20 @@ fn paste_with(
     }
     let previous = clipboard.previous();
     clipboard.put_unrecorded(text)?;
+    // The old content not going back (another program keeps the clipboard open) does not change
+    // what became of the words: reported as a failure, they would be offered to be pasted again.
+    let put_back = |clipboard: &mut _, previous| {
+        if let Err(e) = PasteClipboard::put_back_unrecorded(clipboard, previous) {
+            tracing::warn!(error = %e, "could not put the old clipboard content back");
+        }
+    };
     if !should_continue() {
-        clipboard.put_back_unrecorded(previous)?;
+        put_back(clipboard, previous);
         return Err(PlatformError::FocusChanged);
     }
     let pressed = press_paste();
     thread::sleep(PASTE_RESTORE_DELAY);
-    clipboard.put_back_unrecorded(previous)?;
+    put_back(clipboard, previous);
     if pressed {
         Ok(())
     } else {
@@ -508,6 +521,12 @@ mod tests {
     struct FakeClipboard {
         held: Option<PreviousClipboard>,
         log: Vec<String>,
+        /// Another program keeps the clipboard open when the old content is to go back.
+        restore_fails: bool,
+    }
+
+    fn fake_clipboard(held: Option<PreviousClipboard>) -> FakeClipboard {
+        FakeClipboard { held, log: vec![], restore_fails: false }
     }
 
     impl PasteClipboard for FakeClipboard {
@@ -525,13 +544,16 @@ mod tests {
                 PreviousClipboard::Empty => "back empty".into(),
                 PreviousClipboard::Snapshot(_) => "back snapshot".into(),
             });
+            if self.restore_fails {
+                return Err(PlatformError::Failed("the clipboard is busy".into()));
+            }
             Ok(())
         }
     }
 
     #[test]
     fn pasting_keeps_the_words_and_the_restored_text_out_of_the_clipboard_history() {
-        let mut clipboard = FakeClipboard { held: Some(PreviousClipboard::Text("copied before".into())), log: vec![] };
+        let mut clipboard = fake_clipboard(Some(PreviousClipboard::Text("copied before".into())));
         let mut pressed = false;
         let outcome = paste_with(
             &mut clipboard,
@@ -546,14 +568,14 @@ mod tests {
         assert!(pressed);
         assert_eq!(clipboard.log, ["unrecorded dictated words", "back unrecorded copied before"]);
         // Nothing was there: cleared afterwards, even when Ctrl+V was blocked.
-        let mut clipboard = FakeClipboard { held: None, log: vec![] };
+        let mut clipboard = fake_clipboard(None);
         assert!(paste_with(&mut clipboard, "abc", || false, &|| true).is_err());
         assert_eq!(clipboard.log, ["unrecorded abc", "back empty"]);
     }
 
     #[test]
     fn paste_restores_the_clipboard_when_the_focus_check_fails_before_the_shortcut() {
-        let mut clipboard = FakeClipboard { held: Some(PreviousClipboard::Text("copied before".into())), log: vec![] };
+        let mut clipboard = fake_clipboard(Some(PreviousClipboard::Text("copied before".into())));
         let checks = std::cell::Cell::new(0);
         let outcome =
             paste_with(&mut clipboard, "dictated words", || panic!("must not paste after the focus changed"), &|| {
@@ -563,6 +585,22 @@ mod tests {
             });
         assert_eq!(outcome, Err(PlatformError::FocusChanged));
         assert_eq!(clipboard.log, ["unrecorded dictated words", "back unrecorded copied before"]);
+    }
+
+    #[test]
+    fn pasted_words_count_as_pasted_even_when_the_old_content_cannot_go_back() {
+        // Reported as a failure, the words would be offered on the clipboard and pasted twice.
+        let mut clipboard = FakeClipboard { restore_fails: true, ..fake_clipboard(None) };
+        assert_eq!(paste_with(&mut clipboard, "dictated words", || true, &|| true), Ok(()));
+        assert_eq!(clipboard.log, ["unrecorded dictated words", "back empty"]);
+        // A focus that moved stays that, not a failure to paste.
+        let mut clipboard = FakeClipboard { restore_fails: true, ..fake_clipboard(None) };
+        let checks = std::cell::Cell::new(0);
+        let outcome = paste_with(&mut clipboard, "abc", || panic!("must not paste"), &|| {
+            checks.set(checks.get() + 1);
+            checks.get() == 1
+        });
+        assert_eq!(outcome, Err(PlatformError::FocusChanged));
     }
 
     #[test]
