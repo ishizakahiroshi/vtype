@@ -142,6 +142,9 @@ from it. Releasing turns `## [Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD` and op
 - Desktop app after 0.2.0: reloading the settings window says how to open the settings again,
   instead of "not found", and an unsaved choice for "Line breaks into terminals" is no longer lost
   when the settings are opened a second time.
+- vtype's own pages (settings, microphone permission, and the desktop app's) say which language they
+  are in, and their text boxes have a name, so a screen reader reads them with the right voice and
+  says what each box is for.
 
 ## [0.1.0] - 2026-09-22
 

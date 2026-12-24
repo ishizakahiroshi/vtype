@@ -26,7 +26,7 @@
 
 import { isInputMode, type InputMode } from "vtype-core";
 import { renderAbout, type AboutLink } from "../shared/about";
-import { translator } from "../shared/i18n";
+import { pageLang, translator } from "../shared/i18n";
 import { isNativeConfig, type NativeConfig } from "../shared/native-messages";
 import { formatReplacementText, parseReplacementText } from "../shared/replacement-text";
 
@@ -195,6 +195,7 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     return found instanceof type ? found : null;
   };
 
+  doc.documentElement.lang = pageLang(options.language ?? globalThis.navigator?.language);
   doc.title = t("optionsTitle");
   setText("title", t("optionsTitle"));
   setText("mode-legend", t("optionsModeLegend"));
@@ -294,6 +295,7 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
         area.className = "tpl-edit";
         area.rows = Math.min(8, Math.max(2, text.split("\n").length));
         area.value = text;
+        area.setAttribute("aria-label", t("settings_templatesEdit"));
         li.append(area);
         actions.append(
           button(
