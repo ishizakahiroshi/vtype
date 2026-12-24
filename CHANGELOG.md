@@ -136,6 +136,9 @@ from it. Releasing turns `## [Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD` and op
 - Desktop app after 0.2.0, on Linux (X11): "Line breaks into terminals" now also covers terminals
   that do not say through the accessibility service that they are one (kitty, Alacritty, xterm and
   others). Until now a line break still ran the command line there.
+- Desktop app after 0.2.0, on Linux (Wayland) where `ydotool` types: the words no longer appear in
+  the list of running programs, which every user of the computer can read, and a backslash in a
+  template is typed as it is (`C:\new` used to come out with a line break).
 - Desktop app after 0.2.0, on macOS: typing no longer stops halfway in a field that grows as text
   goes in, such as a chat box starting its second line. vtype took the taller field for another
   one. When the words are left on the clipboard, the message names ⌘+V instead of Ctrl+V.

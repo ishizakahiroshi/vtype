@@ -12,7 +12,29 @@
 // On other systems this is built only for its tests.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
 use crate::platform::{InjectOutcome, PlatformError};
+
+/// Has `ydotool` type `text`, which it reads from its standard input. As an argument the text
+/// would be in the process list for every user of the machine to read, ydotool would turn a
+/// backslash in it into a control (`C:\new` into a line break), and a leading `-` into an option.
+pub fn ydotool_type(ydotool: &Path, text: &str) -> Result<(), String> {
+    let mut child =
+        Command::new(ydotool).args(["type", "--file", "-"]).stdin(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    // Dropped after the write, which ends the text.
+    let written = child.stdin.take().map(|mut stdin| stdin.write_all(text.as_bytes()));
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!("exited with {status}"));
+    }
+    match written {
+        Some(Ok(())) => Ok(()),
+        _ => Err("did not take the text".into()),
+    }
+}
 
 pub trait WaylandRoutes {
     fn portal_paste(&mut self, text: &str) -> Result<(), String>;
@@ -113,6 +135,20 @@ mod tests {
             self.calls.push("copy");
             result(&self.copy)
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ydotool_gets_the_text_on_its_standard_input_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("vtype-test-ydotool-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tool, seen) = (dir.join("ydotool"), dir.join("seen"));
+        std::fs::write(&tool, format!("#!/bin/sh\n{{ echo \"$*\"; cat; }} > '{}'\n", seen.display())).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ydotool_type(&tool, r"-C:\new words").unwrap();
+        assert_eq!(std::fs::read_to_string(&seen).unwrap(), "type --file -\n-C:\\new words");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
