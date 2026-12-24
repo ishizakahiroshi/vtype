@@ -23,6 +23,7 @@ use crate::config::{self, BesideFieldTrigger, NativeConfig, TerminalNewlines};
 use crate::diag::{self, ErrorLog};
 use crate::field_check::{self, FieldCheck};
 use crate::i18n::{t, t_with};
+use crate::input_safety::keeps_top_or_bottom;
 use crate::ipc;
 use crate::menu;
 use crate::overlay_logic;
@@ -131,9 +132,14 @@ fn is_protected_field(field: &FieldInfo) -> bool {
 /// Whether the currently focused element is still the one the insertion started at. Only a key
 /// present on both sides can prove that; when the OS cannot say on either side, the safety check
 /// still rejects a move into a password field but cannot tell same-field apart from a move.
+/// Where the key is not an id of its own, the place has to fit too.
 fn same_focus_for_injection(initial: &FieldInfo, current: &FieldInfo) -> bool {
     match (initial.focus_key.as_deref(), current.focus_key.as_deref()) {
-        (Some(start), Some(now)) => start == now,
+        (Some(start), Some(now)) if start == now => match (initial.focus_bounds, current.focus_bounds) {
+            (Some(start), Some(now)) => keeps_top_or_bottom(start, now),
+            (None, None) => true,
+            _ => false,
+        },
         (None, None) => true,
         _ => false,
     }
@@ -1631,6 +1637,7 @@ pub fn run() -> Result<()> {
 pub mod tests {
     use super::*;
     use crate::config::InjectMethod;
+    use crate::input_safety::focus_key_without_id;
     use crate::platform::{Autostart, FieldInfo};
     use serde_json::json;
     use std::path::Path;
@@ -2781,6 +2788,34 @@ pub mod tests {
     }
 
     #[test]
+    fn without_an_id_a_field_may_grow_but_the_one_below_it_is_another() {
+        // As macOS reports a field.
+        let field = |y, height| {
+            let bounds = Rect { x: 100, y, width: 600, height };
+            FieldInfo {
+                is_password: None,
+                caret_rect: Some(bounds),
+                focus_key: Some(focus_key_without_id("com.example.mail", "", "AXTextField", bounds)),
+                focus_bounds: Some(bounds),
+                ..FieldInfo::default()
+            }
+        };
+        let start = field(800, 24);
+        assert!(focus_still_safe_for_injection(&start, &start));
+        // A second line: the box at the bottom of a chat grows upwards, elsewhere downwards.
+        assert!(focus_still_safe_for_injection(&start, &field(776, 48)));
+        assert!(focus_still_safe_for_injection(&start, &field(800, 48)));
+        // The place and the size are rounded apart, which moves a bottom edge that stayed by one.
+        assert!(focus_still_safe_for_injection(&start, &field(776, 47)));
+        // The next field of a form, right below or above, of the same or another height.
+        for (y, height) in [(840, 24), (824, 24), (776, 24), (760, 24), (840, 200)] {
+            assert!(!focus_still_safe_for_injection(&start, &field(y, height)), "{y} {height}");
+        }
+        // Where it is cannot be told any more.
+        assert!(!focus_still_safe_for_injection(&start, &FieldInfo { focus_bounds: None, ..start.clone() }));
+    }
+
+    #[test]
     fn a_focus_change_reported_by_the_platform_is_not_copied_over_it() {
         let mut h = Harness::new();
         h.connect();
@@ -2828,6 +2863,7 @@ pub mod tests {
             app_id: None,
             is_text_field: None,
             focus_key: None,
+            focus_bounds: None,
             is_terminal: false,
         };
         h.ext(json!({"type":"session","event":{"kind":"started"}}));
@@ -2847,6 +2883,7 @@ pub mod tests {
             app_id: Some("CredentialUIBroker.exe".into()),
             is_text_field: Some(true),
             focus_key: None,
+            focus_bounds: None,
             is_terminal: false,
         };
         h.ext(json!({"type":"session","event":{"kind":"started"}}));

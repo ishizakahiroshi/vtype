@@ -96,8 +96,8 @@ pub fn focused_field() -> FieldInfo {
         };
         let is_text_field = role.as_deref().map(|r| super::beside::TEXT_ROLES.contains(&r));
         let app_id = bundle_id(&focused);
-        // There is no documented process-wide AX element id; see `focus_key_without_id`. A field
-        // taken for another one stops insertion, which is safe.
+        // There is no documented process-wide AX element id; see `focus_key_without_id` and
+        // `FieldInfo::focus_bounds`. A field taken for another one stops insertion, which is safe.
         let focus_key = match (app_id.as_deref(), role.as_deref(), caret_rect) {
             (Some(app), Some(role), Some(rect)) => {
                 Some(focus_key_without_id(app, subrole.as_deref().unwrap_or(""), role, rect))
@@ -113,6 +113,6 @@ pub fn focused_field() -> FieldInfo {
                 | Some("org.alacritty")
                 | Some("net.kovidgoyal.kitty")
         );
-        FieldInfo { is_password, caret_rect, app_id, is_text_field, focus_key, is_terminal }
+        FieldInfo { is_password, caret_rect, app_id, is_text_field, focus_key, focus_bounds: caret_rect, is_terminal }
     }
 }

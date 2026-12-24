@@ -141,7 +141,8 @@ from it. Releasing turns `## [Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD` and op
   template is typed as it is (`C:\new` used to come out with a line break).
 - Desktop app after 0.2.0, on macOS: typing no longer stops halfway in a field that grows as text
   goes in, such as a chat box starting its second line. vtype took the taller field for another
-  one. When the words are left on the clipboard, the message names ⌘+V instead of Ctrl+V.
+  one. Moving to another field still stops it. When the words are left on the clipboard, the
+  message names ⌘+V instead of Ctrl+V.
 - Desktop app after 0.2.0: reloading the settings window says how to open the settings again,
   instead of "not found", and an unsaved choice for "Line breaks into terminals" is no longer lost
   when the settings are opened a second time.

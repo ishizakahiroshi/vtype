@@ -28,10 +28,19 @@ fn keep_in_injected_text(c: char) -> bool {
 
 /// The identity of a focused element where the system has no id for it (macOS): its app, what it
 /// is, and its left and right edges. Not its top and bottom: the text being typed makes many
-/// fields taller, upwards or downwards, and typing must not stop halfway because of that.
+/// fields taller, and typing must not stop halfway because of that. Fields one above the other
+/// therefore share a key; `keeps_top_or_bottom` tells them apart.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn focus_key_without_id(app: &str, subrole: &str, role: &str, bounds: Rect) -> String {
     format!("{app}\0{subrole}\0{role}\0{}\0{}", bounds.x, bounds.width)
+}
+
+/// Whether `now` can be the field that was at `start`: one that grows with its text does so
+/// downwards or upwards, so its top or its bottom stays, while the next field of a form has
+/// neither. One point of play, because a place and a size rounded apart can move an edge by one.
+pub fn keeps_top_or_bottom(start: Rect, now: Rect) -> bool {
+    let near = |a: i32, b: i32| a.abs_diff(b) <= 1;
+    near(start.y, now.y) || near(start.y.saturating_add(start.height), now.y.saturating_add(now.height))
 }
 
 #[cfg(test)]
@@ -39,7 +48,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_field_that_grows_with_its_text_is_still_the_same_field() {
+    fn the_key_of_a_field_that_grows_with_its_text_stays() {
         let key = |role, subrole, x, y, width, height| {
             focus_key_without_id("com.example.chat", subrole, role, Rect { x, y, width, height })
         };

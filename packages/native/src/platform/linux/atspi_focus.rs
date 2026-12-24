@@ -72,6 +72,7 @@ impl Tracker {
             app_id: None,
             is_text_field: f.is_text_field,
             focus_key,
+            focus_bounds: None,
             is_terminal: f.is_terminal,
         }
     }
