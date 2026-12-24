@@ -683,6 +683,18 @@ describe("one settings window at a time", () => {
     expect(app.calls.filter((c) => c.method === "POST")).toEqual([]);
   });
 
+  it("a changed choice for line breaks into terminals alone is handed over too", async () => {
+    const app = fakeApp();
+    const channel = channels();
+    await initSettingsPage({ href: PAGE, fetch: app.fetch, language: "en", channel: channel(), openedAt: 1, close: () => undefined })
+      .loaded;
+    $<HTMLSelectElement>("nc-terminal-newlines").value = "allow";
+    const second = secondWindow();
+    await initSettingsPage({ doc: second, href: PAGE, fetch: app.fetch, language: "en", channel: channel(), openedAt: 2 }).loaded;
+    await settle();
+    expect((second.getElementById("nc-terminal-newlines") as HTMLSelectElement).value).toBe("allow");
+  });
+
   it("a changed Chrome switch of the mic beside fields alone is handed over too", async () => {
     const app = fakeApp();
     const channel = channels();

@@ -140,7 +140,8 @@ from it. Releasing turns `## [Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD` and op
   goes in, such as a chat box starting its second line. vtype took the taller field for another
   one. When the words are left on the clipboard, the message names ⌘+V instead of Ctrl+V.
 - Desktop app after 0.2.0: reloading the settings window says how to open the settings again,
-  instead of "not found".
+  instead of "not found", and an unsaved choice for "Line breaks into terminals" is no longer lost
+  when the settings are opened a second time.
 
 ## [0.1.0] - 2026-09-22
 

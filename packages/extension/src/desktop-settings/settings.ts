@@ -689,6 +689,7 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
       form.icon.visible !== config.icon.visible ||
       form.icon.hideOnFullscreen !== config.icon.hideOnFullscreen ||
       form.inject !== config.inject ||
+      form.terminalNewlines !== (config.terminalNewlines ?? "block") ||
       form.sendKey !== (config.sendKey ?? "enter") ||
       form.silenceStopSec !== (config.silenceStopSec ?? SILENCE_STOP_DEFAULT) ||
       form.besideField.enabled !== config.besideField.enabled ||
