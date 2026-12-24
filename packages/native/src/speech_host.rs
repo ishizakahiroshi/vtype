@@ -422,30 +422,42 @@ fn bootstrap_html(name: &str, session_key: &str, channel_key: &str, consented: b
     Some(html.into_bytes())
 }
 
+/// The owner uid of the socket at `local` that is connected to `remote`, in the text of
+/// `/proc/net/tcp`.
+#[cfg(any(target_os = "linux", test))]
+fn tcp_owner_uid(table: &str, local: std::net::SocketAddr, remote: std::net::SocketAddr) -> Option<u32> {
+    /// `0100007F:B86D`: the address as the kernel keeps it in memory (network byte order), and
+    /// the port as a number.
+    fn address(field: &str) -> Option<std::net::SocketAddr> {
+        let (ip, port) = field.split_once(':')?;
+        let ip = u32::from_str_radix(ip, 16).ok()?.to_ne_bytes();
+        Some((Ipv4Addr::from(ip), u16::from_str_radix(port, 16).ok()?).into())
+    }
+    table.lines().skip(1).find_map(|line| {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() > 7 && address(cols[1]) == Some(local) && address(cols[2]) == Some(remote) {
+            cols[7].parse::<u32>().ok()
+        } else {
+            None
+        }
+    })
+}
+
 /// Linux exposes the owner uid of a TCP socket in `/proc/net/tcp`. That is not a general peer
 /// credential mechanism, but it is enough to keep another Unix user from spending a launch nonce
 /// they read from Chrome's command line. On other desktops this check is not available; the
 /// single-use nonce and in-memory session key still apply there.
 #[cfg(target_os = "linux")]
 fn same_user_connection(stream: &TcpStream) -> bool {
-    fn hex_port(field: &str) -> Option<u16> {
-        field.rsplit_once(':').and_then(|(_, port)| u16::from_str_radix(port, 16).ok())
-    }
     fn own_uid() -> Option<u32> {
         let status = std::fs::read_to_string("/proc/self/status").ok()?;
         status.lines().find(|line| line.starts_with("Uid:"))?.split_whitespace().nth(1)?.parse().ok()
     }
     let (Ok(local), Ok(peer)) = (stream.local_addr(), stream.peer_addr()) else { return false };
     let Ok(table) = std::fs::read_to_string("/proc/net/tcp") else { return false };
-    let uid = table.lines().skip(1).find_map(|line| {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() > 7 && hex_port(cols[1]) == Some(local.port()) && hex_port(cols[2]) == Some(peer.port()) {
-            cols[7].parse::<u32>().ok()
-        } else {
-            None
-        }
-    });
-    match (uid, own_uid()) {
+    // The client's end: a connection over loopback is listed twice, and the row that starts with
+    // this server's address is the server's own socket, which always belongs to this user.
+    match (tcp_owner_uid(&table, peer, local), own_uid()) {
         (Some(peer), Some(own)) => peer == own,
         // Fail closed for the sensitive loopback server when Linux cannot say who connected.
         _ => false,
@@ -797,6 +809,24 @@ mod tests {
         s.read_to_end(&mut all).unwrap();
         let end = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         (String::from_utf8_lossy(&all[..end]).into_owned(), all[end + 4..].to_vec())
+    }
+
+    #[test]
+    fn the_owner_of_a_connection_is_the_one_at_the_clients_end() {
+        // A daemon of uid 1000 on 127.0.0.1:47213 and a client of uid 1001 on port 54321. Both
+        // ends of a loopback connection are in the table; the listening socket is as well.
+        let table = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:B86D 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 101 1 0 100 0 0 10 0
+   1: 0100007F:B86D 0100007F:D431 01 00000000:00000000 00:00000000 00000000  1000        0 102 1 0 20 4 30 10 -1
+   2: 0200007F:D431 0100007F:B86D 01 00000000:00000000 00:00000000 00000000  1000        0 104 1 0 20 4 30 10 -1
+   3: 0100007F:D431 0100007F:B86D 01 00000000:00000000 00:00000000 00000000  1001        0 103 1 0 20 4 30 10 -1
+";
+        let server = SocketAddr::from((Ipv4Addr::LOCALHOST, 47213));
+        let client = SocketAddr::from((Ipv4Addr::LOCALHOST, 54321));
+        assert_eq!(tcp_owner_uid(table, client, server), Some(1001));
+        assert_eq!(tcp_owner_uid(table, server, client), Some(1000));
+        assert_eq!(tcp_owner_uid(table, SocketAddr::from((Ipv4Addr::LOCALHOST, 54322)), server), None);
     }
 
     #[test]

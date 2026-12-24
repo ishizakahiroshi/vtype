@@ -122,6 +122,9 @@ from it. Releasing turns `## [Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD` and op
   says why and nothing starts. With the `hover` setting, a mic that only just appeared starts
   once it has been in view long enough. Stopping a recording is not affected. The faint look of
   the mic at rest now comes from its colours instead of transparency.
+- Desktop app after 0.2.0, on Linux: the page server on 127.0.0.1 now looks at who opened a
+  connection, so another user of the same computer cannot open the speech page in Chrome's place.
+  The check was there but looked at vtype's own end of the connection.
 
 ## [0.1.0] - 2026-09-22
 
