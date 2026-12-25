@@ -13,8 +13,8 @@ vtype comes in two forms. They are separate programs, and each works without the
   field at the caret while you are still speaking. A search box, a contact form, a rich-text
   message body: if you can type in it, this works in it.
 - **[vtype desktop](#desktop)** for Windows, macOS and Linux, on
-  [GitHub Releases](https://github.com/ishizakahiroshi/vtype/releases), npm and Homebrew (a
-  Microsoft Store version is coming).
+  [GitHub Releases](https://github.com/ishizakahiroshi/vtype/releases), npm and Homebrew, and for
+  Windows also on the [Microsoft Store](https://apps.microsoft.com/detail/9PJSKZSMRV57).
   **It works in any app on your computer, browsers included.** Press a shortcut in any app (a
   text editor, a chat client, a terminal) and what you say is typed there.
 
@@ -27,7 +27,7 @@ Which one works where:
 | An app outside the browser (a text editor, a chat client, a terminal) | ❌ | ✅ |
 | How you start | Press the mic beside the field | Press the shortcut, or the mic icon |
 | What you need | Chrome 116 or newer | Google Chrome installed (it runs in the background) |
-| Status | On the Chrome Web Store | On GitHub Releases, npm and Homebrew; Microsoft Store coming |
+| Status | On the Chrome Web Store | On GitHub Releases, npm, Homebrew and the Microsoft Store (Windows) |
 
 Neither brings a speech recognizer of its own. Chrome has speech recognition built in (the Web
 Speech API), and vtype borrows it (the desktop app runs Chrome in the background to do so), so
@@ -87,9 +87,10 @@ app in front. **Google Chrome must be installed.**
 
 vtype desktop is out. Pick one way for your system:
 
-- **Windows** (x64): `npm i -g @ishizakahiroshi/vtype` if you have Node.js, or the zip from
+- **Windows** (x64): the [Microsoft Store](https://apps.microsoft.com/detail/9PJSKZSMRV57), or
+  `npm i -g @ishizakahiroshi/vtype` if you have Node.js, or the zip from
   [GitHub Releases](https://github.com/ishizakahiroshi/vtype/releases) (unzip it and double-click
-  `vtype.exe`; it runs from wherever you put it). A Microsoft Store version is coming.
+  `vtype.exe`; it runs from wherever you put it). The Store version can be older than the others.
 - **macOS** (Apple silicon and Intel): `brew install ishizakahiroshi/tap/vtype` with Homebrew, or
   `npm i -g @ishizakahiroshi/vtype`, or the `macos-universal` tar.gz from GitHub Releases.
 - **Linux** (x64): on Debian and Ubuntu, the `.deb` from GitHub Releases
@@ -98,11 +99,13 @@ vtype desktop is out. Pick one way for your system:
 
 What differs between them:
 
-- The binaries are not signed: Windows SmartScreen and macOS may ask you to confirm the first time.
+- The binaries are not signed, except in the Store version: Windows SmartScreen and macOS may ask
+  you to confirm the first time.
 - The `.deb` starts vtype at sign-in for every user (each user can switch that off); with the
   others, the first-run screen asks (see below).
-- Nothing updates itself yet. Quit vtype first (**Quit vtype** in the tray menu), then run the npm
-  command again, run `brew upgrade vtype`, or download the new release.
+- The Store version gets its updates from the Microsoft Store. The others do not update themselves
+  yet: quit vtype first (**Quit vtype** in the tray menu), then run the npm command again, run
+  `brew upgrade vtype`, or download the new release.
 
 How the packages are made is in [`packages/native/README.md`](packages/native/README.md).
 
@@ -129,7 +132,7 @@ please tell me in an [issue](https://github.com/ishizakahiroshi/vtype/issues).
 
 ### The first time
 
-1. Start vtype. From the Microsoft Store (once it is out): open it from the Start menu. From the zip: double-click
+1. Start vtype. From the Microsoft Store: open it from the Start menu. From the zip: double-click
    `vtype.exe` (or run `vtype`). From npm, Homebrew or the tar.gz: run `vtype` in a terminal
    (`./vtype` in the unpacked folder for the tar.gz). From the `.deb`: it starts at your next
    sign-in, or run `vtype`. Starting it again while it runs opens the settings page.
