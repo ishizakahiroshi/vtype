@@ -187,8 +187,11 @@ itself); a shortcut of your own under **Settings > Keyboard > Custom Shortcuts**
 - Linux on Wayland: apps may not send keystrokes, so vtype asks through the desktop's remote
   desktop portal (the desktop asks you to allow it), then tries `ydotool` (English letters only),
   and otherwise puts the
-  text on the clipboard and tells you to paste it. There is no floating mic icon on Wayland; use
-  the top bar icon.
+  text on the clipboard and tells you to paste it. Text with line breaks goes through `ydotool`
+  only when the desktop's accessibility service says that the cursor is in a text field, because
+  in a terminal a line break runs the command line; otherwise it is left on the clipboard too
+  (unless **Line breaks into terminals** on the settings page is set to **Allow them**). There is
+  no floating mic icon on Wayland; use the top bar icon.
 
 ## Reporting a problem
 

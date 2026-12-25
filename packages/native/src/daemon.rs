@@ -1205,7 +1205,8 @@ impl Core {
         let initial_field = field.clone();
         let platform = Arc::clone(&self.platform);
         let should_continue = move || focus_still_safe_for_injection(&initial_field, &platform.focused_field());
-        match self.platform.inject_text_guarded(text, self.config.inject, &should_continue) {
+        let newlines = self.config.terminal_newlines;
+        match self.platform.inject_text_guarded(text, self.config.inject, newlines, &should_continue) {
             Ok(InjectOutcome::Typed) | Ok(InjectOutcome::Pasted) => {
                 tracing::info!(len = text.chars().count(), "inserted");
                 self.last_char = text.chars().last();
@@ -1678,6 +1679,8 @@ pub mod tests {
         /// The focus moves here right after the next question about `field` was answered: the
         /// words were on their way when the user went to another field.
         pub focus_moves_to: Mutex<Option<FieldInfo>>,
+        /// The setting for line breaks into terminals that the last words came with.
+        pub newlines: Mutex<Option<TerminalNewlines>>,
     }
 
     impl FakePlatform {
@@ -1718,8 +1721,10 @@ pub mod tests {
             &self,
             text: &str,
             method: InjectMethod,
+            newlines: TerminalNewlines,
             should_continue: &dyn Fn() -> bool,
         ) -> Result<InjectOutcome, PlatformError> {
+            *self.newlines.lock().unwrap() = Some(newlines);
             if !should_continue() {
                 return Err(PlatformError::FocusChanged { partly_in: false });
             }
@@ -2952,6 +2957,21 @@ pub mod tests {
         h.core.config.terminal_newlines = TerminalNewlines::Allow;
         h.ext(json!({"type":"session","event":{"kind":"final","text":"line1\nline2"}}));
         assert!(h.fake.take().contains(&"inject line1\nline2 Auto".to_string()));
+    }
+
+    #[test]
+    fn line_breaks_left_on_the_clipboard_because_it_may_be_a_terminal_are_told_about() {
+        let mut h = Harness::new();
+        recording(&mut h);
+        // As on Wayland: the OS says nothing about what is in front, and the platform decides.
+        *h.fake.inject.lock().unwrap() = Some(Ok(InjectOutcome::CopiedOnly));
+        session(&mut h, json!({"kind":"final","text":"line1\nline2"}));
+        assert_eq!(*h.fake.newlines.lock().unwrap(), Some(TerminalNewlines::Block));
+        let calls = h.fake.take();
+        assert!(calls.contains(&format!("tell {} 6s notify=true", paste_manually())), "{calls:?}");
+        h.core.config.terminal_newlines = TerminalNewlines::Allow;
+        session(&mut h, json!({"kind":"final","text":"line1\nline2"}));
+        assert_eq!(*h.fake.newlines.lock().unwrap(), Some(TerminalNewlines::Allow));
     }
 
     #[test]

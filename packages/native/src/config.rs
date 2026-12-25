@@ -128,7 +128,8 @@ pub enum SendKey {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TerminalNewlines {
-    /// Refuse the whole insertion when it contains a line break.
+    /// Refuse the whole insertion when it contains a line break. Where the system cannot rule out
+    /// a terminal (Wayland), no Enter is pressed for it either: the text is left on the clipboard.
     #[default]
     Block,
     /// Keep the historical behaviour: line breaks become Enter / pasted newlines in terminals.

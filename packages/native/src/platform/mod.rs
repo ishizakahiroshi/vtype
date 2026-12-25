@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub use crate::beside_field::{Anchor, FieldProbe};
-use crate::config::{BesideFieldConfig, InjectMethod};
+use crate::config::{BesideFieldConfig, InjectMethod, TerminalNewlines};
 pub use crate::field_check::FieldCheck;
 pub use crate::kept_bubble::KeptButton;
 pub use crate::overlay_logic::{MicButton, MicPart};
@@ -206,10 +206,13 @@ pub trait Platform: Send + Sync {
     fn inject_text(&self, text: &str, method: InjectMethod) -> Result<InjectOutcome, PlatformError>;
     /// Type or paste text, asking `should_continue` whether the foreground target is unchanged
     /// before long or irreversible parts. Platforms that do not override this cannot re-check.
+    /// The daemon refuses line breaks where `focused_field` says terminal; `newlines` is that
+    /// setting, for a system that cannot always tell (Wayland).
     fn inject_text_guarded(
         &self,
         text: &str,
         method: InjectMethod,
+        _newlines: TerminalNewlines,
         _should_continue: &dyn Fn() -> bool,
     ) -> Result<InjectOutcome, PlatformError> {
         self.inject_text(text, method)

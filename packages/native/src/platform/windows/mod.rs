@@ -25,7 +25,7 @@ use windows_sys::Win32::System::Threading::{
 
 use super::desktop::BesideControl;
 use super::{FieldInfo, IconState, InjectOutcome, Platform, PlatformError, PlatformEvent, TrayState, MESSAGE_LINES};
-use crate::config::{BesideFieldConfig, InjectMethod};
+use crate::config::{BesideFieldConfig, InjectMethod, TerminalNewlines};
 
 pub struct WindowsPlatform {
     shared: Arc<ui::Shared>,
@@ -96,6 +96,7 @@ impl Platform for WindowsPlatform {
         &self,
         text: &str,
         method: InjectMethod,
+        _newlines: TerminalNewlines,
         should_continue: &dyn Fn() -> bool,
     ) -> Result<InjectOutcome, PlatformError> {
         inject::inject_guarded(text, method, should_continue)
