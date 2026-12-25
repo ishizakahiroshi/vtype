@@ -3,10 +3,14 @@
 All notable changes to this project are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
-[semantic versioning](https://semver.org/spec/v2.0.0.html). The version in
-`packages/extension/manifest.json` is the single source of the number; everything else derives
-from it. Releasing turns `## [Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD` and opens a fresh
-`## [Unreleased]` above it.
+[semantic versioning](https://semver.org/spec/v2.0.0.html). The browser extension and the desktop
+app have version numbers of their own:
+
+- the extension: `## [X.Y.Z]`. The version in `packages/extension/manifest.json` is the single
+  source of the number; everything else derives from it. Releasing turns `## [Unreleased]` into
+  `## [X.Y.Z] - YYYY-MM-DD` and opens a fresh `## [Unreleased]` above it.
+- the desktop app: `## Desktop app X.Y.Z`, from 0.3.0 on. The number comes from
+  `packages/native/Cargo.toml`, and the tag is `native-vX.Y.Z`.
 
 ## [Unreleased]
 
@@ -18,10 +22,10 @@ from it. Releasing turns `## [Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD` and op
   conversion lives in `vtype-core`, so the extension and the desktop app share it.
 - vtype desktop (`packages/native`): 0.1.0 published on 2026-09-24 on GitHub Releases (tag
   `native-v0.1.0`), npm (`@ishizakahiroshi/vtype`) and Homebrew (`ishizakahiroshi/tap/vtype`);
-  0.2.0 (tag `native-v0.2.0`) ships the desktop changes since then, listed in its release notes
-  (`packages/native/RELEASE_NOTES.md`); a Microsoft Store version is coming. One Rust program for
-  Windows, macOS and Linux for voice input into any app, without the extension. It starts
-  Google Chrome
+  0.2.0 (tag `native-v0.2.0`, 2026-12-18) ships the desktop changes since then, listed in
+  [its release notes](https://github.com/ishizakahiroshi/vtype/releases/tag/native-v0.2.0). It is on
+  the Microsoft Store for Windows too. One Rust program for Windows, macOS and Linux for voice input
+  into any app, without the extension. It starts Google Chrome
   (which must be installed) in a profile of its own, off screen, on a speech page it serves on
   127.0.0.1, and types what Chrome recognises into the app in front. Before the first recording it
   asks for consent in a small Chrome window, then allows the microphone in that profile itself.
@@ -126,48 +130,63 @@ from it. Releasing turns `## [Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD` and op
   says why and nothing starts. With the `hover` setting, a mic that only just appeared starts
   once it has been in view long enough. Stopping a recording is not affected. The faint look of
   the mic at rest now comes from its colours instead of transparency.
-- Desktop app after 0.2.0, on Linux: the page server on 127.0.0.1 now looks at who opened a
-  connection, so another user of the same computer cannot open the speech page in Chrome's place.
-  The check was there but looked at vtype's own end of the connection.
-- Desktop app after 0.2.0: the settings page can save again once the templates add up to more than
-  64 KB (three long Japanese ones were enough). Before, every change on the page failed from then
-  on, not only the templates.
-- Desktop app after 0.2.0, on Windows: what was on the clipboard before a paste goes back marked to
-  stay out of the clipboard history (Win+V) and the cloud clipboard, as the privacy policy says.
-  Words that were pasted are no longer reported as "press Ctrl+V to paste it" when only putting
-  the old content back failed, and a clipboard format that its program lists but does not hand over
-  no longer stops the paste.
-- Desktop app after 0.2.0, on Linux (X11): "Line breaks into terminals" now also covers terminals
-  that do not say through the accessibility service that they are one (kitty, Alacritty, xterm and
-  others). Until now a line break still ran the command line there.
-- Desktop app after 0.2.0, on Linux (Wayland) where `ydotool` types: the words no longer appear in
-  the list of running programs, which every user of the computer can read, and a backslash in a
-  template is typed as it is (`C:\new` used to come out with a line break).
-- Desktop app after 0.2.0, on Linux (Wayland) where `ydotool` types: with "Line breaks into
-  terminals" off (the default), text with line breaks is typed only when the accessibility service
-  says that the cursor is in a text field. Otherwise it is left on the clipboard and vtype tells
-  you to paste it. Until now, a line break could run the command line in terminals that do not say
-  that they are one (kitty, Alacritty, foot and others). Other text is typed as before.
-- Desktop app after 0.2.0, on macOS: typing no longer stops halfway in a field that grows as text
-  goes in, such as a chat box starting its second line. vtype took the taller field for another
-  one. Moving to another field still stops it. When the words are left on the clipboard, the
-  message names ⌘+V instead of Ctrl+V.
-- Desktop app after 0.2.0: words are no longer lost when you move to another field at the moment
-  they go in. When none of them went in, they wait in the bubble above the floating mic, with
-  "Copy", "Insert" and ✕, as words said outside the text fields do. When a part of them is in the
-  first field already, typing stops there as before. Where no mic can show (Wayland, or the mic
-  switched off), the message says that typing stopped, as before.
-- Desktop app after 0.2.0: reloading the settings window or the first-run window says how to open
-  it again, instead of "not found", and an unsaved choice for "Line breaks into terminals" is no
-  longer lost when the settings are opened a second time.
-- Desktop app after 0.2.0: on the settings page, saving one thing no longer empties the others. The
-  mode, the mic's size and the templates are saved as soon as they are changed, and that used to
-  undo everything typed or ticked that still waited for its own Save button. A replacement table
-  or a template that was typed also stays when saving it fails, and so do replacement lines that
-  could not be read.
-- vtype's own pages (settings, microphone permission, and the desktop app's) say which language they
-  are in, and their text boxes have a name, so a screen reader reads them with the right voice and
-  says what each box is for.
+- The extension's own pages (settings and microphone permission) say which language they are in, and
+  their text boxes have a name, so a screen reader reads them with the right voice and says what each
+  box is for.
+
+## Desktop app 0.3.0 - 2026-12-26
+
+Tag `native-v0.3.0`. The changes to the desktop app since 0.2.0.
+
+### Changed
+
+- Words are no longer lost when you move to another field at the moment they go in. When none of
+  them went in, they wait in the bubble above the floating mic, with "Copy", "Insert" and ✕, as
+  words said outside the text fields do. When a part of them is in the first field already, typing
+  stops there as before. Where no mic can show (Wayland, or the mic switched off), the message says
+  that typing stopped, as before.
+- On Linux (Wayland) where `ydotool` types, with "Line breaks into terminals" off (the default),
+  text with line breaks is typed only when the accessibility service says that the cursor is in a
+  text field. Otherwise it is left on the clipboard and vtype tells you to paste it. Until now, a
+  line break could run the command line in terminals that do not say that they are one (kitty,
+  Alacritty, foot and others). Other text is typed as before.
+
+### Fixed
+
+- On the settings page, saving one thing no longer empties the others. The mode, the mic's size and
+  the templates are saved as soon as they are changed, and that used to undo everything typed or
+  ticked that still waited for its own Save button. A replacement table or a template that was typed
+  also stays when saving it fails, and so do replacement lines that could not be read.
+- The settings page can save again once the templates add up to more than 64 KB (three long Japanese
+  ones were enough). Before, every change on the page failed from then on, not only the templates.
+- Reloading the settings window or the first-run window says how to open it again, instead of "not
+  found", and an unsaved choice for "Line breaks into terminals" is no longer lost when the settings
+  are opened a second time.
+- On Windows, what was on the clipboard before a paste goes back marked to stay out of the clipboard
+  history (Win+V) and the cloud clipboard, as the privacy policy says. Words that were pasted are no
+  longer reported as "press Ctrl+V to paste it" when only putting the old content back failed, and a
+  clipboard format that its program lists but does not hand over no longer stops the paste.
+- On macOS, typing no longer stops halfway in a field that grows as text goes in, such as a chat box
+  starting its second line. vtype took the taller field for another one. Moving to another field
+  still stops it. When the words are left on the clipboard, the message names ⌘+V instead of Ctrl+V.
+- On Linux (X11), "Line breaks into terminals" now also covers terminals that do not say through the
+  accessibility service that they are one (kitty, Alacritty, xterm and others). Until now a line
+  break still ran the command line there.
+- On Linux (Wayland) where `ydotool` types, the words no longer appear in the list of running
+  programs, which every user of the computer can read, and a backslash in a template is typed as it
+  is (`C:\new` used to come out with a line break).
+- The settings window and the first-run window say which language they are in, and their text boxes
+  have a name, so a screen reader reads them with the right voice and says what each box is for.
+
+### Security
+
+- On Linux, the page server on 127.0.0.1 now looks at who opened a connection, so another user of
+  the same computer cannot open the speech page in Chrome's place. The check was there but looked at
+  vtype's own end of the connection.
+- Where the system gives no home folder for the user, vtype does not start, and says why. It used to
+  keep its settings and its Chrome profile in the folder it was started in, which others may be able
+  to write to. A command to the running app that never ends is given up at 8 MB.
+- serde_json 1.0.157 and rustix 1.1.6, with their security fixes.
 
 ## [0.1.0] - 2026-09-22
 

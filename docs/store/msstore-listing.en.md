@@ -1,8 +1,8 @@
-# Microsoft Store listing and Partner Center answers (vtype desktop 0.1.0, English, draft)
+# Microsoft Store listing and Partner Center answers (vtype desktop, English)
 
-Text for the "Description" field in Partner Center, and drafts of the answers given at
-submission. **Not submitted yet** (submission waits for the owner's approval). The Japanese version
-is [`msstore-listing.ja.md`](msstore-listing.ja.md).
+Text for the "Description" field in Partner Center, and the answers given at submission. They went
+in with 0.1.0, which is on the Store. An update carries them over from the submission before it; only
+the package changes. The Japanese version is [`msstore-listing.ja.md`](msstore-listing.ja.md).
 
 ## Description
 

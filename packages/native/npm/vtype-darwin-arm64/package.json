@@ -1,6 +1,6 @@
 {
   "name": "@ishizakahiroshi/vtype-darwin-arm64",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "The vtype desktop binary for macOS (Apple silicon). Install @ishizakahiroshi/vtype instead.",
   "license": "MIT",
   "author": "ishizakahiroshi <ishizakahiroshi.dev@gmail.com>",

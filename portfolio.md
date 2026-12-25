@@ -55,7 +55,7 @@ Web ページのテキスト入力欄に、声で文字を入れる Chrome 拡�
 
 サイトのボタンとマイクが重なるときはドラッグしてずらせて、その位置をサイトごとに覚えます。合わないサイトはツールバーのアイコンで 1 押しで切れます。表示は日本語と英語に対応していて、言語を足すときはメッセージファイルを 1 本置くだけです。
 
-デスクトップ版（Windows・macOS・Linux）もあります。拡張とは別のプログラムで、ブラウザの外のアプリ（テキストエディタ、チャット、ターミナル）でも、ショートカットを押して話すとその場へ文字が入ります。認識は同じく Chrome の音声認識で、Chrome を専用のプロフィールで裏で動かします（Google Chrome が必要）。0.2.0 を GitHub Releases、npm（`npm i -g @ishizakahiroshi/vtype`）、Homebrew（`brew install ishizakahiroshi/tap/vtype`）で配っています。Windows 版は [Microsoft Store](https://apps.microsoft.com/detail/9PJSKZSMRV57) でも公開しています（ストアの版は 0.1.0）。macOS 版と Linux 版は、作者はまだ実機で動かしていません。
+デスクトップ版（Windows・macOS・Linux）もあります。拡張とは別のプログラムで、ブラウザの外のアプリ（テキストエディタ、チャット、ターミナル）でも、ショートカットを押して話すとその場へ文字が入ります。認識は同じく Chrome の音声認識で、Chrome を専用のプロフィールで裏で動かします（Google Chrome が必要）。GitHub Releases、npm（`npm i -g @ishizakahiroshi/vtype`）、Homebrew（`brew install ishizakahiroshi/tap/vtype`）で配っています。Windows 版は [Microsoft Store](https://apps.microsoft.com/detail/9PJSKZSMRV57) でも公開しています（ストアの版は、ほかより古いことがあります）。macOS 版と Linux 版は、作者はまだ実機で動かしていません。
 
 ## en
 
@@ -67,4 +67,4 @@ The microphone is allowed once, right after you install it. Recognition runs in 
 
 Where the mic collides with a button of the site's own, drag it aside — it stays there for that site. Where the extension does not belong, the toolbar icon switches it off for that site in one press. The interface speaks English and Japanese, and adding a language is adding one message file.
 
-There is also a desktop app for Windows, macOS and Linux. It is a separate program: in any app outside the browser (a text editor, a chat client, a terminal), press a shortcut and speak, and the words are typed there. It uses the same Chrome speech recognition, running Chrome in the background in a profile of its own (Google Chrome must be installed). Version 0.2.0 is on GitHub Releases, npm (`npm i -g @ishizakahiroshi/vtype`) and Homebrew (`brew install ishizakahiroshi/tap/vtype`). The Windows version is also on the [Microsoft Store](https://apps.microsoft.com/detail/9PJSKZSMRV57) (0.1.0 there). The author has not yet run the macOS and Linux versions on real machines.
+There is also a desktop app for Windows, macOS and Linux. It is a separate program: in any app outside the browser (a text editor, a chat client, a terminal), press a shortcut and speak, and the words are typed there. It uses the same Chrome speech recognition, running Chrome in the background in a profile of its own (Google Chrome must be installed). It is on GitHub Releases, npm (`npm i -g @ishizakahiroshi/vtype`) and Homebrew (`brew install ishizakahiroshi/tap/vtype`). The Windows version is also on the [Microsoft Store](https://apps.microsoft.com/detail/9PJSKZSMRV57) (the version there can be older). The author has not yet run the macOS and Linux versions on real machines.
