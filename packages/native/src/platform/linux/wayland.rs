@@ -5,7 +5,6 @@
 //! next to the config file so later sessions start without asking.
 
 use std::path::PathBuf;
-use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
@@ -118,15 +117,7 @@ impl WaylandRoutes for Routes {
         let path = std::env::var("PATH").unwrap_or_default();
         let ydotool = system::find_in_path(&["ydotool"], &path, |p| p.is_file()).ok_or("not installed")?;
         ydotool_socket().ok_or("ydotoold is not running")?;
-        if text.starts_with('-') {
-            return Err("text would read as an option".into());
-        }
-        let status = Command::new(ydotool).arg("type").arg(text).status().map_err(|e| e.to_string())?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("exited with {status}"))
-        }
+        crate::wayland_inject::ydotool_type(&ydotool, text)
     }
 
     fn copy(&mut self, text: &str) -> Result<(), String> {

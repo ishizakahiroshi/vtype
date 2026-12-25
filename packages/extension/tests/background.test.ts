@@ -279,3 +279,20 @@ describe("permission page (plan C7b C2)", () => {
     expect(kinds(1, 0)).toEqual(["ended:user"]);
   });
 });
+
+describe("who may report session events", () => {
+  it("does not take a session event from a tab, whichever frame it says it belongs to", async () => {
+    hub.startBackground();
+    listen(1, 0);
+    listen(2, 0);
+    const forged = {
+      target: "background",
+      type: "session-event",
+      sessionId: "a",
+      owner: { kind: "tab", tabId: 1, frameId: 0 },
+      event: { kind: "result", recognitionId: 1, isCurrent: true, transcript: "not heard", isFinal: true },
+    };
+    await send(2, 0, forged);
+    expect(inbox.get("1:0")).toEqual([]);
+  });
+});

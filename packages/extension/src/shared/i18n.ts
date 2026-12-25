@@ -56,6 +56,11 @@ export function translate(key: string, language?: string, vars?: Vars): string {
   });
 }
 
+/** The `lang` of a page shown in `language`: the locale its text is read from, as a language tag. */
+export function pageLang(language: string | undefined): string {
+  return resolveLocale(language).replace(/_/g, "-");
+}
+
 export type Translate = (key: string, vars?: Vars) => string;
 
 /** `translate` with the language fixed, for a page or a content script that resolved it once. */

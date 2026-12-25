@@ -6,6 +6,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::platform::FieldInfo;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Session {
     X11,
@@ -264,13 +266,14 @@ pub fn is_terminal_wm_class(wm_class: &str) -> bool {
 /// On X11, many terminal emulators (such as QTerminal, Alacritty, Kitty, xterm) do not expose
 /// `Role::Terminal` over AT-SPI and instead report a container role like `page tab`, which would
 /// make AT-SPI say `Some(false)` and divert speech to the kept-words bubble. When the active X11
-/// window's `WM_CLASS` is a known terminal, treat it as a text field.
-pub fn resolve_x11_text_field(atspi_is_text_field: Option<bool>, active_is_terminal: bool) -> Option<bool> {
+/// window's `WM_CLASS` is a known terminal, treat it as a text field, and as a terminal: a line
+/// break there runs the command line.
+pub fn resolve_x11_field(mut field: FieldInfo, active_is_terminal: bool) -> FieldInfo {
     if active_is_terminal {
-        Some(true)
-    } else {
-        atspi_is_text_field
+        field.is_text_field = Some(true);
+        field.is_terminal = true;
     }
+    field
 }
 
 /// Whether an X11 `WM_CLASS` property (`instance\0class\0`) belongs to vtype's hidden Chrome
@@ -410,11 +413,23 @@ mod tests {
 
     #[test]
     fn active_x11_terminal_overrides_non_text_atspi_role() {
-        assert_eq!(resolve_x11_text_field(Some(false), true), Some(true));
-        assert_eq!(resolve_x11_text_field(None, true), Some(true));
-        assert_eq!(resolve_x11_text_field(Some(false), false), Some(false));
-        assert_eq!(resolve_x11_text_field(Some(true), false), Some(true));
-        assert_eq!(resolve_x11_text_field(None, false), None);
+        let resolved = |is_text_field, active_is_terminal| {
+            resolve_x11_field(FieldInfo { is_text_field, ..FieldInfo::default() }, active_is_terminal).is_text_field
+        };
+        assert_eq!(resolved(Some(false), true), Some(true));
+        assert_eq!(resolved(None, true), Some(true));
+        assert_eq!(resolved(Some(false), false), Some(false));
+        assert_eq!(resolved(Some(true), false), Some(true));
+        assert_eq!(resolved(None, false), None);
+    }
+
+    #[test]
+    fn a_terminal_known_by_its_x11_window_only_is_a_terminal() {
+        // Line breaks are kept out of terminals by this flag (`terminalNewlines`).
+        assert!(resolve_x11_field(FieldInfo::default(), true).is_terminal);
+        assert!(!resolve_x11_field(FieldInfo::default(), false).is_terminal);
+        let told_by_atspi = FieldInfo { is_terminal: true, ..FieldInfo::default() };
+        assert!(resolve_x11_field(told_by_atspi, false).is_terminal);
     }
 
     #[test]

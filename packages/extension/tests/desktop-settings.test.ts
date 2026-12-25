@@ -69,6 +69,10 @@ function fakeApp(initial: unknown = CONFIG, startup: Autostart = { enabled: true
     switched,
     sessionHeaders,
     os,
+    /** The desktop app changes its settings itself (the mic's menu, the tray). */
+    changeElsewhere: (part: object) => {
+      stored = { ...(stored as object), ...part };
+    },
     fail: () => {
       failing = true;
     },
@@ -207,6 +211,54 @@ describe("the desktop settings page", () => {
     expect($("repl-bad").hidden).toBe(false);
     expect($("repl-bad").textContent).toContain("2");
     expect($("repl-count").textContent).toBe(translate("optionsReplCount", "en", { count: 2 }));
+  });
+
+  it("keeps the lines it could not read in the box, where the message points at them", async () => {
+    const app = fakeApp();
+    await initSettingsPage({ href: PAGE, fetch: app.fetch, language: "en" }).loaded;
+    const typed = "a => b\nno arrow\nc => d";
+    $<HTMLTextAreaElement>("repl-text").value = typed;
+    $("repl-save").click();
+    await flush();
+    expect($("repl-bad").textContent).toContain("2");
+    expect($<HTMLTextAreaElement>("repl-text").value).toBe(typed);
+  });
+
+  it("keeps edits not saved yet when something else on the page is saved", async () => {
+    const app = fakeApp({ ...CONFIG, templates: ["one", "two"] });
+    await initSettingsPage({ href: PAGE, fetch: app.fetch, language: "en" }).loaded;
+    // Edited, not saved: the table, two of the desktop app's own settings, and a template.
+    $<HTMLTextAreaElement>("repl-text").value = "a => b";
+    $<HTMLInputElement>("nc-icon-visible").checked = false;
+    $<HTMLSelectElement>("nc-inject").value = "paste";
+    [...document.querySelectorAll("#tpl-list li")[1]!.querySelectorAll("button")]
+      .find((b) => b.textContent === translate("settings_templatesEdit", "en"))!
+      .click();
+    document.querySelector<HTMLTextAreaElement>("#tpl-list .tpl-edit")!.value = "TWO";
+    // Meanwhile the first template goes away in the mic's menu, and the send key is changed.
+    app.changeElsewhere({ templates: ["two"], sendKey: "ctrl-enter" });
+    // The size is saved at once.
+    const range = $<HTMLInputElement>("nc-icon-scale-range");
+    range.value = "150";
+    range.dispatchEvent(new Event("change"));
+    await flush();
+    expect(posts(app)).toHaveLength(1);
+    expect(posts(app)[0]!.body).toMatchObject({ replacements: CONFIG.replacements ?? [], icon: { visible: true, scale: 150 } });
+    expect($<HTMLTextAreaElement>("repl-text").value).toBe("a => b");
+    expect($<HTMLInputElement>("nc-icon-visible").checked).toBe(false);
+    expect($<HTMLSelectElement>("nc-inject").value).toBe("paste");
+    expect(document.querySelector<HTMLTextAreaElement>("#tpl-list .tpl-edit")!.value).toBe("TWO");
+    // What was not edited shows what the desktop app has now.
+    expect($<HTMLSelectElement>("nc-send-key").value).toBe("ctrl-enter");
+    expect(document.querySelectorAll("#tpl-list li")).toHaveLength(1);
+    // And the edits are still what the save buttons save.
+    $("repl-save").click();
+    await flush();
+    expect(posts(app)[1]!.body).toMatchObject({ replacements: [{ from: "a", to: "b" }], icon: { visible: true } });
+    expect($<HTMLInputElement>("nc-icon-visible").checked).toBe(false);
+    $("nc-form").dispatchEvent(new Event("submit", { cancelable: true }));
+    await flush();
+    expect(posts(app)[2]!.body).toMatchObject({ inject: "paste", sendKey: "ctrl-enter", icon: { visible: false } });
   });
 
   it("adds, edits, moves and deletes templates, and saves the send-right-away switch", async () => {
@@ -510,6 +562,30 @@ describe("the desktop settings page", () => {
     expect($("status").textContent).toBe(translate("settings_failed", "en"));
     expect($<HTMLInputElement>("mode-normal").checked).toBe(true);
   });
+
+  it("keeps what was typed when saving it fails", async () => {
+    const app = fakeApp({ ...CONFIG, templates: ["one"] });
+    await initSettingsPage({ href: PAGE, fetch: app.fetch, language: "en" }).loaded;
+    app.fail();
+    $<HTMLTextAreaElement>("repl-text").value = "a => b";
+    $("repl-save").click();
+    await flush();
+    expect($("status").textContent).toBe(translate("settings_failed", "en"));
+    expect($<HTMLTextAreaElement>("repl-text").value).toBe("a => b");
+    $<HTMLTextAreaElement>("tpl-new").value = "two";
+    $("tpl-add").click();
+    await flush();
+    expect($<HTMLTextAreaElement>("tpl-new").value).toBe("two");
+    const press = (label: string) =>
+      [...document.querySelectorAll<HTMLButtonElement>("#tpl-list button")]
+        .find((b) => b.textContent === translate(label, "en"))!
+        .click();
+    press("settings_templatesEdit");
+    document.querySelector<HTMLTextAreaElement>("#tpl-list .tpl-edit")!.value = "ONE";
+    press("settings_templatesDone");
+    await flush();
+    expect(document.querySelector<HTMLTextAreaElement>("#tpl-list .tpl-edit")?.value).toBe("ONE");
+  });
 });
 
 describe("starting at sign-in on the desktop settings page", () => {
@@ -681,6 +757,18 @@ describe("one settings window at a time", () => {
     expect(closed).toBe(1);
     expect((second.getElementById("nc-silence-stop") as HTMLSelectElement).value).toBe("5");
     expect(app.calls.filter((c) => c.method === "POST")).toEqual([]);
+  });
+
+  it("a changed choice for line breaks into terminals alone is handed over too", async () => {
+    const app = fakeApp();
+    const channel = channels();
+    await initSettingsPage({ href: PAGE, fetch: app.fetch, language: "en", channel: channel(), openedAt: 1, close: () => undefined })
+      .loaded;
+    $<HTMLSelectElement>("nc-terminal-newlines").value = "allow";
+    const second = secondWindow();
+    await initSettingsPage({ doc: second, href: PAGE, fetch: app.fetch, language: "en", channel: channel(), openedAt: 2 }).loaded;
+    await settle();
+    expect((second.getElementById("nc-terminal-newlines") as HTMLSelectElement).value).toBe("allow");
   });
 
   it("a changed Chrome switch of the mic beside fields alone is handed over too", async () => {

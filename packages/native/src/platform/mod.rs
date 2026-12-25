@@ -170,6 +170,9 @@ pub struct FieldInfo {
     /// Opaque identity of the focused element, when the OS has one stable enough to compare during
     /// one insertion. Never the element's name or text.
     pub focus_key: Option<String>,
+    /// Where the element is, only when `focus_key` is not an id of its own (macOS): the key is then
+    /// the same for fields one above the other, and this tells them apart.
+    pub focus_bounds: Option<Rect>,
     /// The focused element or foreground app is a terminal emulator, as far as the OS tells.
     pub is_terminal: bool,
 }

@@ -419,8 +419,16 @@
     "description": "Desktop app: shown above the mic icon while it waits (up to 10 seconds) for the extension in Chrome"
   },
   "native_notifyPasteManually": {
-    "message": "The text is on the clipboard. Press Ctrl+V to paste it.",
-    "description": "Desktop app: notification when the text could only be put on the clipboard"
+    "message": "The text is on the clipboard. Press {key} to paste it.",
+    "description": "Desktop app: notification when the text could only be put on the clipboard. {key} is the paste shortcut, Ctrl+V or ⌘+V"
+  },
+  "native_pageOpensOnce": {
+    "message": "This page opens only once. Close this window and choose \"Open settings\" in vtype's menu.",
+    "description": "Desktop app: shown in the settings window instead of the page when the user reloads it. The words in quotes are native_trayOpenSettings"
+  },
+  "native_speechPageOpensOnce": {
+    "message": "This page opens only once. Close this window, then press the shortcut or the mic again.",
+    "description": "Desktop app: shown in the first-run window (consent and microphone) instead of the page when the user reloads it. Pressing again opens that window anew"
   },
   "native_notifyPasswordField": {
     "message": "A password field is in front, so vtype did not type anything.",

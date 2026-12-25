@@ -122,6 +122,38 @@ from it. Releasing turns `## [Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD` and op
   says why and nothing starts. With the `hover` setting, a mic that only just appeared starts
   once it has been in view long enough. Stopping a recording is not affected. The faint look of
   the mic at rest now comes from its colours instead of transparency.
+- Desktop app after 0.2.0, on Linux: the page server on 127.0.0.1 now looks at who opened a
+  connection, so another user of the same computer cannot open the speech page in Chrome's place.
+  The check was there but looked at vtype's own end of the connection.
+- Desktop app after 0.2.0: the settings page can save again once the templates add up to more than
+  64 KB (three long Japanese ones were enough). Before, every change on the page failed from then
+  on, not only the templates.
+- Desktop app after 0.2.0, on Windows: what was on the clipboard before a paste goes back marked to
+  stay out of the clipboard history (Win+V) and the cloud clipboard, as the privacy policy says.
+  Words that were pasted are no longer reported as "press Ctrl+V to paste it" when only putting
+  the old content back failed, and a clipboard format that its program lists but does not hand over
+  no longer stops the paste.
+- Desktop app after 0.2.0, on Linux (X11): "Line breaks into terminals" now also covers terminals
+  that do not say through the accessibility service that they are one (kitty, Alacritty, xterm and
+  others). Until now a line break still ran the command line there.
+- Desktop app after 0.2.0, on Linux (Wayland) where `ydotool` types: the words no longer appear in
+  the list of running programs, which every user of the computer can read, and a backslash in a
+  template is typed as it is (`C:\new` used to come out with a line break).
+- Desktop app after 0.2.0, on macOS: typing no longer stops halfway in a field that grows as text
+  goes in, such as a chat box starting its second line. vtype took the taller field for another
+  one. Moving to another field still stops it. When the words are left on the clipboard, the
+  message names ⌘+V instead of Ctrl+V.
+- Desktop app after 0.2.0: reloading the settings window or the first-run window says how to open
+  it again, instead of "not found", and an unsaved choice for "Line breaks into terminals" is no
+  longer lost when the settings are opened a second time.
+- Desktop app after 0.2.0: on the settings page, saving one thing no longer empties the others. The
+  mode, the mic's size and the templates are saved as soon as they are changed, and that used to
+  undo everything typed or ticked that still waited for its own Save button. A replacement table
+  or a template that was typed also stays when saving it fails, and so do replacement lines that
+  could not be read.
+- vtype's own pages (settings, microphone permission, and the desktop app's) say which language they
+  are in, and their text boxes have a name, so a screen reader reads them with the right voice and
+  says what each box is for.
 
 ## [0.1.0] - 2026-09-22
 

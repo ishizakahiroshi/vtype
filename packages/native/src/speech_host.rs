@@ -32,6 +32,7 @@ use tungstenite::{Message, WebSocket};
 
 use crate::about::AboutLink;
 use crate::daemon::{Event, NEXT_CONN};
+use crate::i18n::t;
 use crate::protocol::{Reply, Request};
 use crate::speech_assets::asset;
 
@@ -143,8 +144,11 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(5);
 const REFUSE_DRAIN: Duration = Duration::from_millis(500);
 /// How often the WebSocket loop looks for replies while it waits for the page.
 const POLL: Duration = Duration::from_millis(100);
-/// The largest settings body accepted (the replacement table is at most 200 short entries).
-const CONFIG_LIMIT: usize = 64 * 1024;
+/// The largest settings body accepted. The settings page always sends all of the settings, so
+/// this has to hold every template there can be (`config::MAX_TEMPLATES` of
+/// `config::MAX_TEMPLATE_CHARS`, 3.2 MB at four bytes a character) and the replacement table.
+/// Only a page that showed its session key gets as far as sending a body.
+const CONFIG_LIMIT: usize = 8 * 1024 * 1024;
 /// How long a settings request waits for the daemon.
 const CONFIG_WAIT: Duration = Duration::from_secs(2);
 
@@ -303,7 +307,7 @@ fn refuse(stream: &mut TcpStream, status: &str, text: &[u8]) -> io::Result<()> {
     let _ = stream.shutdown(std::net::Shutdown::Write);
     let until = Instant::now() + REFUSE_DRAIN;
     let mut buf = [0u8; 8192];
-    let mut left = 4 * CONFIG_LIMIT;
+    let mut left = 2 * CONFIG_LIMIT;
     while left > 0 {
         match read_by(stream, &mut buf, until) {
             Ok(0) | Err(_) => break,
@@ -422,30 +426,42 @@ fn bootstrap_html(name: &str, session_key: &str, channel_key: &str, consented: b
     Some(html.into_bytes())
 }
 
+/// The owner uid of the socket at `local` that is connected to `remote`, in the text of
+/// `/proc/net/tcp`.
+#[cfg(any(target_os = "linux", test))]
+fn tcp_owner_uid(table: &str, local: std::net::SocketAddr, remote: std::net::SocketAddr) -> Option<u32> {
+    /// `0100007F:B86D`: the address as the kernel keeps it in memory (network byte order), and
+    /// the port as a number.
+    fn address(field: &str) -> Option<std::net::SocketAddr> {
+        let (ip, port) = field.split_once(':')?;
+        let ip = u32::from_str_radix(ip, 16).ok()?.to_ne_bytes();
+        Some((Ipv4Addr::from(ip), u16::from_str_radix(port, 16).ok()?).into())
+    }
+    table.lines().skip(1).find_map(|line| {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() > 7 && address(cols[1]) == Some(local) && address(cols[2]) == Some(remote) {
+            cols[7].parse::<u32>().ok()
+        } else {
+            None
+        }
+    })
+}
+
 /// Linux exposes the owner uid of a TCP socket in `/proc/net/tcp`. That is not a general peer
 /// credential mechanism, but it is enough to keep another Unix user from spending a launch nonce
 /// they read from Chrome's command line. On other desktops this check is not available; the
 /// single-use nonce and in-memory session key still apply there.
 #[cfg(target_os = "linux")]
 fn same_user_connection(stream: &TcpStream) -> bool {
-    fn hex_port(field: &str) -> Option<u16> {
-        field.rsplit_once(':').and_then(|(_, port)| u16::from_str_radix(port, 16).ok())
-    }
     fn own_uid() -> Option<u32> {
         let status = std::fs::read_to_string("/proc/self/status").ok()?;
         status.lines().find(|line| line.starts_with("Uid:"))?.split_whitespace().nth(1)?.parse().ok()
     }
     let (Ok(local), Ok(peer)) = (stream.local_addr(), stream.peer_addr()) else { return false };
     let Ok(table) = std::fs::read_to_string("/proc/net/tcp") else { return false };
-    let uid = table.lines().skip(1).find_map(|line| {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() > 7 && hex_port(cols[1]) == Some(local.port()) && hex_port(cols[2]) == Some(peer.port()) {
-            cols[7].parse::<u32>().ok()
-        } else {
-            None
-        }
-    });
-    match (uid, own_uid()) {
+    // The client's end: a connection over loopback is listed twice, and the row that starts with
+    // this server's address is the server's own socket, which always belongs to this user.
+    match (tcp_owner_uid(&table, peer, local), own_uid()) {
         (Some(peer), Some(own)) => peer == own,
         // Fail closed for the sensitive loopback server when Linux cannot say who connected.
         _ => false,
@@ -485,7 +501,11 @@ fn serve(
     // served at the launch address rather than a redirect: browser history then contains only a
     // nonce that cannot be used again, while the session key stays in the page's memory.
     if (name == "speech" || name == "settings") && head.method == "GET" {
-        let Some(consented) = take_launch_nonce(nonce, name) else { return not_found(&mut stream) };
+        let Some(consented) = take_launch_nonce(nonce, name) else {
+            // Usually the window reloaded by its user: the settings, or the first-run window.
+            let text = if name == "settings" { t("native_pageOpensOnce") } else { t("native_speechPageOpensOnce") };
+            return respond(&mut stream, "404 Not Found", "text/plain; charset=utf-8", text.as_bytes());
+        };
         let Ok(key) = new_token() else { return unavailable(&mut stream) };
         PAGE_SESSIONS
             .lock()
@@ -800,6 +820,24 @@ mod tests {
     }
 
     #[test]
+    fn the_owner_of_a_connection_is_the_one_at_the_clients_end() {
+        // A daemon of uid 1000 on 127.0.0.1:47213 and a client of uid 1001 on port 54321. Both
+        // ends of a loopback connection are in the table; the listening socket is as well.
+        let table = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:B86D 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 101 1 0 100 0 0 10 0
+   1: 0100007F:B86D 0100007F:D431 01 00000000:00000000 00:00000000 00000000  1000        0 102 1 0 20 4 30 10 -1
+   2: 0200007F:D431 0100007F:B86D 01 00000000:00000000 00:00000000 00000000  1000        0 104 1 0 20 4 30 10 -1
+   3: 0100007F:D431 0100007F:B86D 01 00000000:00000000 00:00000000 00000000  1001        0 103 1 0 20 4 30 10 -1
+";
+        let server = SocketAddr::from((Ipv4Addr::LOCALHOST, 47213));
+        let client = SocketAddr::from((Ipv4Addr::LOCALHOST, 54321));
+        assert_eq!(tcp_owner_uid(table, client, server), Some(1001));
+        assert_eq!(tcp_owner_uid(table, server, client), Some(1000));
+        assert_eq!(tcp_owner_uid(table, SocketAddr::from((Ipv4Addr::LOCALHOST, 54322)), server), None);
+    }
+
+    #[test]
     fn listens_on_loopback_only() {
         let (h, _rx) = host();
         assert!(h.page_url().starts_with("http://127.0.0.1:"));
@@ -836,7 +874,6 @@ mod tests {
             format!("/t/{wrong}/speech"),
             "/speech".to_string(),
             "/".to_string(),
-            format!("/b/{wrong}/speech"),
             format!("/b/{wrong}/../x"),
             format!("/b/{wrong}/nothing.js"),
         ] {
@@ -844,6 +881,35 @@ mod tests {
             assert!(head.starts_with("HTTP/1.1 404"), "{path}: {head}");
             assert_eq!(body, b"not found", "{path}");
         }
+    }
+
+    #[test]
+    fn a_reloaded_settings_page_says_how_to_open_the_settings_again() {
+        let (h, _rx) = host();
+        let (nonce, _key, _) = bootstrapped(&h, "settings");
+        let (head, spent) = get(&h, &format!("/b/{nonce}/settings"));
+        assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+        assert_eq!(String::from_utf8(spent.clone()).unwrap(), t("native_pageOpensOnce"));
+        assert_ne!(t("native_pageOpensOnce"), "native_pageOpensOnce");
+        // An address that never was one gets the same answer: it does not tell the two apart.
+        let (head, never) = get(&h, &format!("/b/{}/settings", "0".repeat(32)));
+        assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+        assert_eq!(never, spent);
+    }
+
+    #[test]
+    fn a_reloaded_first_run_page_says_how_to_get_it_again() {
+        let (h, _rx) = host();
+        let (nonce, _key, _) = bootstrapped(&h, "speech");
+        let (head, spent) = get(&h, &format!("/b/{nonce}/speech"));
+        assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+        // The settings have no consent button, so their way back would lead nowhere.
+        assert_ne!(String::from_utf8(spent.clone()).unwrap(), t("native_pageOpensOnce"));
+        assert_eq!(String::from_utf8(spent.clone()).unwrap(), t("native_speechPageOpensOnce"));
+        assert_ne!(t("native_speechPageOpensOnce"), "native_speechPageOpensOnce");
+        let (head, never) = get(&h, &format!("/b/{}/speech", "0".repeat(32)));
+        assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+        assert_eq!(never, spent);
     }
 
     #[test]
@@ -990,6 +1056,24 @@ mod tests {
         let applied: crate::config::NativeConfig = serde_json::from_slice(&body).unwrap();
         assert_eq!(applied.hotkey.as_deref(), Some("Ctrl+Alt+V"));
         assert_eq!(core.join().unwrap(), vec![change]);
+    }
+
+    #[test]
+    fn settings_with_as_many_and_as_long_templates_as_allowed_are_saved() {
+        use crate::config::{NativeConfig, MAX_TEMPLATES, MAX_TEMPLATE_CHARS};
+        let (tx, rx) = mpsc::channel();
+        let h = start_on(&[0], tx).unwrap();
+        let core = settings_core(rx);
+        let (nonce, key, _) = bootstrapped(&h, "settings");
+        // Four bytes a character in UTF-8, the most there is; each template is a different one.
+        let templates: Vec<String> =
+            (0..MAX_TEMPLATES).map(|i| format!("{i:03}{}", "🎤".repeat(MAX_TEMPLATE_CHARS - 3))).collect();
+        let full = NativeConfig { templates, ..Default::default() };
+        let body = serde_json::to_string(&full).unwrap();
+        let path = api_path(&nonce, "config");
+        let (head, _) = post_key(&h, &path, &h.origin(), "application/json", &body, Some(&key));
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(core.join().unwrap(), vec![full]);
     }
 
     #[test]

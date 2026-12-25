@@ -23,6 +23,7 @@ use crate::config::{self, BesideFieldTrigger, NativeConfig, TerminalNewlines};
 use crate::diag::{self, ErrorLog};
 use crate::field_check::{self, FieldCheck};
 use crate::i18n::{t, t_with};
+use crate::input_safety::keeps_top_or_bottom;
 use crate::ipc;
 use crate::menu;
 use crate::overlay_logic;
@@ -108,6 +109,12 @@ enum Put {
     Copied,
 }
 
+/// What the user is told when the words are on the clipboard, with this system's paste shortcut.
+fn paste_manually() -> String {
+    let key = if cfg!(target_os = "macos") { "⌘+V" } else { "Ctrl+V" };
+    t_with("native_notifyPasteManually", &[("key", key)])
+}
+
 /// Whether `field` is a password field or a security credential dialog that must not receive text.
 fn is_protected_field(field: &FieldInfo) -> bool {
     if field.is_password == Some(true) {
@@ -125,9 +132,14 @@ fn is_protected_field(field: &FieldInfo) -> bool {
 /// Whether the currently focused element is still the one the insertion started at. Only a key
 /// present on both sides can prove that; when the OS cannot say on either side, the safety check
 /// still rejects a move into a password field but cannot tell same-field apart from a move.
+/// Where the key is not an id of its own, the place has to fit too.
 fn same_focus_for_injection(initial: &FieldInfo, current: &FieldInfo) -> bool {
     match (initial.focus_key.as_deref(), current.focus_key.as_deref()) {
-        (Some(start), Some(now)) => start == now,
+        (Some(start), Some(now)) if start == now => match (initial.focus_bounds, current.focus_bounds) {
+            (Some(start), Some(now)) => keeps_top_or_bottom(start, now),
+            (None, None) => true,
+            _ => false,
+        },
         (None, None) => true,
         _ => false,
     }
@@ -1197,7 +1209,7 @@ impl Core {
                 Put::In
             }
             Ok(InjectOutcome::CopiedOnly) => {
-                self.platform.tell(&t("native_notifyPasteManually"), MESSAGE_HOLD, true);
+                self.platform.tell(&paste_manually(), MESSAGE_HOLD, true);
                 Put::Copied
             }
             Err(PlatformError::FocusChanged) => {
@@ -1210,7 +1222,7 @@ impl Core {
                 tracing::warn!(error = %e, "could not insert; copying instead");
                 self.errors.push("inject_failed");
                 if self.platform.copy_unrecorded(text).is_ok() {
-                    self.platform.tell(&t("native_notifyPasteManually"), MESSAGE_HOLD, true);
+                    self.platform.tell(&paste_manually(), MESSAGE_HOLD, true);
                     return Put::Copied;
                 }
                 // Neither typed nor copied: the words must not vanish without a word.
@@ -1558,6 +1570,7 @@ pub fn run() -> Result<()> {
     if crate::platform::windows::leave_own_console() {
         return Ok(());
     }
+    crate::paths::require_home()?;
     crate::log::init_file("daemon");
     let endpoint = crate::paths::ipc_endpoint();
     if ipc::daemon_answers(&endpoint) {
@@ -1624,6 +1637,7 @@ pub fn run() -> Result<()> {
 pub mod tests {
     use super::*;
     use crate::config::InjectMethod;
+    use crate::input_safety::focus_key_without_id;
     use crate::platform::{Autostart, FieldInfo};
     use serde_json::json;
     use std::path::Path;
@@ -2774,6 +2788,34 @@ pub mod tests {
     }
 
     #[test]
+    fn without_an_id_a_field_may_grow_but_the_one_below_it_is_another() {
+        // As macOS reports a field.
+        let field = |y, height| {
+            let bounds = Rect { x: 100, y, width: 600, height };
+            FieldInfo {
+                is_password: None,
+                caret_rect: Some(bounds),
+                focus_key: Some(focus_key_without_id("com.example.mail", "", "AXTextField", bounds)),
+                focus_bounds: Some(bounds),
+                ..FieldInfo::default()
+            }
+        };
+        let start = field(800, 24);
+        assert!(focus_still_safe_for_injection(&start, &start));
+        // A second line: the box at the bottom of a chat grows upwards, elsewhere downwards.
+        assert!(focus_still_safe_for_injection(&start, &field(776, 48)));
+        assert!(focus_still_safe_for_injection(&start, &field(800, 48)));
+        // The place and the size are rounded apart, which moves a bottom edge that stayed by one.
+        assert!(focus_still_safe_for_injection(&start, &field(776, 47)));
+        // The next field of a form, right below or above, of the same or another height.
+        for (y, height) in [(840, 24), (824, 24), (776, 24), (760, 24), (840, 200)] {
+            assert!(!focus_still_safe_for_injection(&start, &field(y, height)), "{y} {height}");
+        }
+        // Where it is cannot be told any more.
+        assert!(!focus_still_safe_for_injection(&start, &FieldInfo { focus_bounds: None, ..start.clone() }));
+    }
+
+    #[test]
     fn a_focus_change_reported_by_the_platform_is_not_copied_over_it() {
         let mut h = Harness::new();
         h.connect();
@@ -2821,6 +2863,7 @@ pub mod tests {
             app_id: None,
             is_text_field: None,
             focus_key: None,
+            focus_bounds: None,
             is_terminal: false,
         };
         h.ext(json!({"type":"session","event":{"kind":"started"}}));
@@ -2840,6 +2883,7 @@ pub mod tests {
             app_id: Some("CredentialUIBroker.exe".into()),
             is_text_field: Some(true),
             focus_key: None,
+            focus_bounds: None,
             is_terminal: false,
         };
         h.ext(json!({"type":"session","event":{"kind":"started"}}));
@@ -3028,7 +3072,7 @@ pub mod tests {
         // Not the user's own "Copy": kept out of the clipboard history.
         assert!(calls.contains(&"copy unrecorded 3".to_string()), "{calls:?}");
         assert!(!calls.contains(&"copy 3".to_string()), "{calls:?}");
-        assert!(calls.contains(&format!("tell {} 6s notify=true", t("native_notifyPasteManually"))));
+        assert!(calls.contains(&format!("tell {} 6s notify=true", paste_manually())));
     }
 
     #[test]
@@ -3042,7 +3086,7 @@ pub mod tests {
         session(&mut h, json!({"kind":"ended","reason":"stopped"}));
         let calls = h.fake.take();
         assert!(calls.contains(&"kept abc".to_string()), "{calls:?}");
-        assert!(!calls.contains(&format!("tell {} 6s notify=true", t("native_notifyPasteManually"))), "{calls:?}");
+        assert!(!calls.contains(&format!("tell {} 6s notify=true", paste_manually())), "{calls:?}");
         assert_eq!(h.core.kept, "abc");
         // "Insert" failing the same way does not throw the kept words away.
         kept_button(&mut h, KeptButton::Insert);
@@ -3063,7 +3107,7 @@ pub mod tests {
         // Not "could not copy" alone: the words were neither typed nor copied, and are gone.
         assert!(calls.contains(&format!("tell {} 6s notify=true", t("native_notifyWordsLost"))), "{calls:?}");
         assert_ne!(t("native_notifyWordsLost"), "native_notifyWordsLost");
-        assert!(!calls.contains(&format!("tell {} 6s notify=true", t("native_notifyPasteManually"))), "{calls:?}");
+        assert!(!calls.contains(&format!("tell {} 6s notify=true", paste_manually())), "{calls:?}");
         assert!(!calls.iter().any(|c| c.starts_with("kept")), "{calls:?}");
     }
 
