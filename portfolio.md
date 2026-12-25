@@ -36,7 +36,7 @@ features:
     desc:  { ja: "認識を拡張自身のページで回すので、訪れたサイトごとにマイクの確認が出ない。", en: "Recognition runs in the extension's own page, so no site ever shows a microphone dialog." }
   - icon: "⌨"
     title: { ja: "ブラウザの外でも", en: "Outside the browser too" }
-    desc:  { ja: "デスクトップ版は、どのアプリでもショートカットを押して話すと、そこへ文字が入る。GitHub Releases・npm・Homebrew で配布。", en: "The desktop app types what you say into any app at a shortcut. On GitHub Releases, npm and Homebrew." }
+    desc:  { ja: "デスクトップ版は、どのアプリでもショートカットを押して話すと、そこへ文字が入る。GitHub Releases・npm・Homebrew・Microsoft Store（Windows）で配布。", en: "The desktop app types what you say into any app at a shortcut. On GitHub Releases, npm, Homebrew and the Microsoft Store (Windows)." }
 shots:
   - path: portfolio/mic.png
     caption: { ja: "見えている入力欄のすぐ右に、薄いマイクが並ぶ。欄の見た目は変えない。", en: "A faint mic just right of every visible field; the fields themselves look the same." }
@@ -55,7 +55,7 @@ Web ページのテキスト入力欄に、声で文字を入れる Chrome 拡�
 
 サイトのボタンとマイクが重なるときはドラッグしてずらせて、その位置をサイトごとに覚えます。合わないサイトはツールバーのアイコンで 1 押しで切れます。表示は日本語と英語に対応していて、言語を足すときはメッセージファイルを 1 本置くだけです。
 
-デスクトップ版（Windows・macOS・Linux）もあります。拡張とは別のプログラムで、ブラウザの外のアプリ（テキストエディタ、チャット、ターミナル）でも、ショートカットを押して話すとその場へ文字が入ります。認識は同じく Chrome の音声認識で、Chrome を専用のプロフィールで裏で動かします（Google Chrome が必要）。0.1.0 を GitHub Releases、npm（`npm i -g @ishizakahiroshi/vtype`）、Homebrew（`brew install ishizakahiroshi/tap/vtype`）で配っていて、Microsoft Store 版は準備中です。macOS 版と Linux 版は、作者はまだ実機で動かしていません。
+デスクトップ版（Windows・macOS・Linux）もあります。拡張とは別のプログラムで、ブラウザの外のアプリ（テキストエディタ、チャット、ターミナル）でも、ショートカットを押して話すとその場へ文字が入ります。認識は同じく Chrome の音声認識で、Chrome を専用のプロフィールで裏で動かします（Google Chrome が必要）。0.2.0 を GitHub Releases、npm（`npm i -g @ishizakahiroshi/vtype`）、Homebrew（`brew install ishizakahiroshi/tap/vtype`）で配っています。Windows 版は [Microsoft Store](https://apps.microsoft.com/detail/9PJSKZSMRV57) でも公開しています（ストアの版は 0.1.0）。macOS 版と Linux 版は、作者はまだ実機で動かしていません。
 
 ## en
 
@@ -67,4 +67,4 @@ The microphone is allowed once, right after you install it. Recognition runs in 
 
 Where the mic collides with a button of the site's own, drag it aside — it stays there for that site. Where the extension does not belong, the toolbar icon switches it off for that site in one press. The interface speaks English and Japanese, and adding a language is adding one message file.
 
-There is also a desktop app for Windows, macOS and Linux. It is a separate program: in any app outside the browser (a text editor, a chat client, a terminal), press a shortcut and speak, and the words are typed there. It uses the same Chrome speech recognition, running Chrome in the background in a profile of its own (Google Chrome must be installed). Version 0.1.0 is on GitHub Releases, npm (`npm i -g @ishizakahiroshi/vtype`) and Homebrew (`brew install ishizakahiroshi/tap/vtype`); a Microsoft Store version is coming. The author has not yet run the macOS and Linux versions on real machines.
+There is also a desktop app for Windows, macOS and Linux. It is a separate program: in any app outside the browser (a text editor, a chat client, a terminal), press a shortcut and speak, and the words are typed there. It uses the same Chrome speech recognition, running Chrome in the background in a profile of its own (Google Chrome must be installed). Version 0.2.0 is on GitHub Releases, npm (`npm i -g @ishizakahiroshi/vtype`) and Homebrew (`brew install ishizakahiroshi/tap/vtype`). The Windows version is also on the [Microsoft Store](https://apps.microsoft.com/detail/9PJSKZSMRV57) (0.1.0 there). The author has not yet run the macOS and Linux versions on real machines.

@@ -16,7 +16,7 @@ vtype には 2 つの形があります。別々のプログラムで、どち�
   文字を入力できる欄であればそのまま使えます。
 - **[vtype デスクトップ版](#デスクトップ版)**（Windows・macOS・Linux 用・
   [GitHub Releases](https://github.com/ishizakahiroshi/vtype/releases)・npm・Homebrew で公開中。
-  Microsoft Store 版は準備中）。
+  Windows 版は [Microsoft Store](https://apps.microsoft.com/detail/9PJSKZSMRV57) でも公開中）。
   **ブラウザも含め、パソコンのどのアプリでも使えます。** どのアプリ（テキストエディター、チャット、
   ターミナルなど）でもショートカットを押して話せば、その内容がそこへ入力されます。
 
@@ -29,7 +29,7 @@ vtype には 2 つの形があります。別々のプログラムで、どち�
 | ブラウザ以外のアプリ（テキストエディター、チャット、ターミナルなど） | ❌ | ✅ |
 | 始め方 | 欄の横のマイクを押す | ショートカットか、マイクアイコンを押す |
 | 必要なもの | Chrome 116 以降 | Google Chrome（裏で動かすため） |
-| 公開状況 | Chrome ウェブストアで公開中 | GitHub Releases・npm・Homebrew で公開中。Microsoft Store は準備中 |
+| 公開状況 | Chrome ウェブストアで公開中 | GitHub Releases・npm・Homebrew・Microsoft Store（Windows）で公開中 |
 
 どちらも音声認識を自前では持っていません。Chrome には音声認識（Web Speech API）が組み込まれていて、
 vtype はそれを借りています（デスクトップ版は、そのために Chrome を裏で動かします）。そのため API キーも
@@ -90,9 +90,10 @@ vtype デスクトップ版（Windows・macOS・Linux）は、同じ音声認識
 
 vtype デスクトップ版を公開しています。お使いの OS に合わせて、どれか 1 つの方法で入れてください。
 
-- **Windows**（x64）: Node.js があれば `npm i -g @ishizakahiroshi/vtype`。または
+- **Windows**（x64）: [Microsoft Store](https://apps.microsoft.com/detail/9PJSKZSMRV57)。または、Node.js があれば
+  `npm i -g @ishizakahiroshi/vtype`。または
   [GitHub Releases](https://github.com/ishizakahiroshi/vtype/releases) の zip（展開して `vtype.exe` を
-  ダブルクリック。置いた場所からそのまま動きます）。Microsoft Store 版は準備中です。
+  ダブルクリック。置いた場所からそのまま動きます）。Store 版は、ほかより古い版のことがあります。
 - **macOS**（Apple シリコンと Intel）: Homebrew で `brew install ishizakahiroshi/tap/vtype`。または
   `npm i -g @ishizakahiroshi/vtype`、GitHub Releases の `macos-universal` の tar.gz。
 - **Linux**（x64）: Debian と Ubuntu では GitHub Releases の `.deb`
@@ -102,10 +103,10 @@ vtype デスクトップ版を公開しています。お使いの OS に合わ�
 
 入れ方による違い:
 
-- 実行ファイルには署名をしていません。初回に Windows の SmartScreen や macOS が確認を求めることがあります。
+- Store 版のほかは、実行ファイルに署名をしていません。初回に Windows の SmartScreen や macOS が確認を求めることがあります。
 - `.deb` は、すべてのユーザーのサインイン時に vtype を起動します（ユーザーごとに止められます）。
   ほかの入れ方では、初回の画面で聞かれます（下を参照）。
-- まだ自動では更新されません。先に vtype を終了し（トレイのメニューの **vtype を終了**）、npm のコマンドを
+- Store 版の更新は Microsoft Store から届きます。ほかの入れ方では、まだ自動では更新されません。先に vtype を終了し（トレイのメニューの **vtype を終了**）、npm のコマンドを
   もう一度実行するか、`brew upgrade vtype` を実行するか、新しいリリースを落としてください。
 
 パッケージの作り方は [`packages/native/README.md`](packages/native/README.md)（英語）にあります。
@@ -133,7 +134,7 @@ Linux 版は、コードを読んでのバグの確認と、自動のビルド�
 
 ### はじめて使うとき
 
-1. vtype を起動します。Microsoft Store から入れた場合は（公開後）、スタートメニューから開きます。zip の場合は
+1. vtype を起動します。Microsoft Store から入れた場合は、スタートメニューから開きます。zip の場合は
    `vtype.exe` をダブルクリックします（または `vtype` を実行）。npm・Homebrew・tar.gz の場合は、
    ターミナルで `vtype` を実行します（tar.gz は展開したフォルダで `./vtype`）。`.deb` の場合は、
    次のサインインで起動します（または `vtype` を実行）。動いている間にもう一度起動すると、
