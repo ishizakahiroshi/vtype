@@ -14,6 +14,11 @@ app have version numbers of their own:
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-26
+
+The browser extension 0.2.0. The entries about the desktop app here came out before this, in the
+desktop app's own 0.1.0 and 0.2.0; what is new in its 0.3.0 has a section of its own below.
+
 ### Added
 
 - Input modes: normal, English (recognition in en-US) and katakana (recognised text turned into
@@ -106,12 +111,13 @@ app have version numbers of their own:
 - The privacy policy and the store texts describe the desktop app (its own Chrome profile, the
   consent before the first recording) and the new settings. The privacy policy also says what else
   the desktop app keeps or writes: words waiting in a bubble (in memory only), the sign-in entry it
-  switches, and the app names in its log. The store listing itself is updated
-  only with v0.2.0.
+  switches, and the app names in its log.
 - The extension shows no mic on fields a site marks for a one-time code
   (`autocomplete="one-time-code"`, also among other words), so that a code from a text message or an
   authenticator app is not read out to the speech recognition service by accident. Fields without
   that mark, and card number fields, are as before.
+- The extension shows no mic on fields whose text the site hides as dots with CSS, nor on a
+  multi-line or rich text field marked as a password.
 - The packaging check accepts `fetch(chrome.runtime.getURL(...))`, which can only read files
   inside the package (the katakana dictionary); every other network call still fails it.
 
@@ -130,6 +136,12 @@ app have version numbers of their own:
   says why and nothing starts. With the `hover` setting, a mic that only just appeared starts
   once it has been in view long enough. Stopping a recording is not affected. The faint look of
   the mic at rest now comes from its colours instead of transparency.
+- Words that arrive while a Japanese IME is converting go into the field in the order they were said
+  once it is done.
+- A site taken off the extension's excluded list on another device no longer comes back from the copy
+  kept on this one.
+- The extension passes words to a page only when they come from its own recognition page, not when a
+  script in another tab sends them in its name.
 - The extension's own pages (settings and microphone permission) say which language they are in, and
   their text boxes have a name, so a screen reader reads them with the right voice and says what each
   box is for.

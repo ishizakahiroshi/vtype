@@ -37,7 +37,10 @@ What it does:
   for that site
 - The toolbar icon switches vtype off for the site you are on; the settings page lists what you
   switched off
-- No mic on password fields, and none on read-only or disabled fields
+- No mic on password fields and on fields the site marks for a one-time code, and none on
+  read-only or disabled fields
+- Input modes (normal / English / katakana) that stay until you change them, and a replacement
+  table ("when it hears A, write B")
 
 Privacy:
 
@@ -47,8 +50,8 @@ Privacy:
 - Nothing else is sent anywhere. Nothing goes to the developer, who runs no server
 - The developer receives no personal information, browsing history, page content or typed input
 - No transcript history is kept. The words go into the field and that is the end of it
-- Settings (what starts recording, which fields show a mic, dragged positions, excluded sites)
-  are kept inside your browser
+- Settings (what starts recording, which fields show a mic, dragged positions, excluded sites, the
+  input mode, the replacement table) are kept inside your browser
 
 Permissions:
 
@@ -57,23 +60,6 @@ Permissions:
 - storage: keeps the settings inside your browser
 - Access to all sites: text fields exist on every kind of site, so the mic has to be able to
   appear on any of them. No host permissions and no `tabs` permission are requested
-
-## Additions to the detailed description for v0.2.0 (draft)
-
-**Do not update the listing while v0.1.0 is in review.** When v0.2.0 is submitted, add these to
-the "Detailed description" above.
-
-At the end of "What it does":
-
-- Input modes (normal / English / katakana) that stay until you change them, and a replacement
-  table ("when it hears A, write B")
-
-In place of the line about password fields in "What it does":
-
-- No mic on password fields and on fields the site marks for a one-time code, and none on
-  read-only or disabled fields
-
-No permission is added since v0.1.0 ("Permissions" stays as it is).
 
 ## Category
 

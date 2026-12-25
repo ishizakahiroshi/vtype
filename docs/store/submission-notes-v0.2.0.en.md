@@ -1,9 +1,8 @@
-# Chrome Web Store submission notes (v0.2.0, English, draft)
+# Chrome Web Store submission notes (v0.2.0, English)
 
 Text for the dashboard's "Single purpose", "Permission justification" and "Data usage" fields,
-and a note for the reviewer. A draft for the v0.2.0 submission: **neither the listing nor this
-text is submitted until the v0.1.0 review is over.** Fields that do not change (the first half
-of the single purpose, the existing permissions) reuse the v0.1.0 text.
+and a note for the reviewer. Fields that do not change (the first half of the single purpose, the
+existing permissions) reuse the v0.1.0 text.
 
 ## Reviewer notes
 
@@ -17,7 +16,11 @@ Changes since v0.1.0:
 - Reporting a problem: "Open the report form" on the settings page opens GitHub's new-issue form
   in a new tab with the version, OS and browser name filled in. Nothing is sent automatically
 - Fields marked `autocomplete="one-time-code"` get no mic, as fields marked
-  `"current-password"` / `"new-password"` already did not
+  `"current-password"` / `"new-password"` already did not. Fields whose text the site hides as dots
+  with CSS get none either
+- A press on a mic starts a recording only when that mic has been in plain view for half a second,
+  so that a page cannot hide the mic and have it pressed
+- Unneeded spaces between recognised Japanese words are removed (the settings page switches it off)
 
 No permission is added since v0.1.0 (and there are no `optional_permissions`). The settings page
 has one line and a link about the desktop app, which is a separate app; the extension does not
