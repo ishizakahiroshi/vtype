@@ -68,6 +68,11 @@ At the end of "What it does":
 - Input modes (normal / English / katakana) that stay until you change them, and a replacement
   table ("when it hears A, write B")
 
+In place of the line about password fields in "What it does":
+
+- No mic on password fields and on fields the site marks for a one-time code, and none on
+  read-only or disabled fields
+
 No permission is added since v0.1.0 ("Permissions" stays as it is).
 
 ## Category

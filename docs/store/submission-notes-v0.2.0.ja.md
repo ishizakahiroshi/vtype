@@ -14,6 +14,8 @@ v0.1.0 からの変更点:
   ライブラリ 2 つのライセンス（`LICENSE-async.txt`・`LICENSE-doublearray.txt`）も入れている
 - 不具合の報告: 設定ページの「報告フォームを開く」は GitHub の新しい issue の入力画面を、版・OS・
   ブラウザ名を埋めて新しいタブで開くだけで、自動では何も送らない
+- `autocomplete="one-time-code"` の欄にも、`"current-password"` / `"new-password"` の欄と同じように
+  マイクを出さない
 
 権限は v0.1.0 から増えていません（`optional_permissions` もありません）。設定ページには、別のアプリである
 デスクトップ版の案内とリンクが 1 行あるだけで、拡張機能はデスクトップ版と通信しません。

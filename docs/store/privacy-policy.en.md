@@ -1,6 +1,6 @@
 # vtype privacy policy
 
-Last updated: 2026-12-01
+Last updated: 2026-12-25
 
 **What you say is sent, for speech recognition, by the browser's speech recognition to Google's
 speech recognition service, which turns it into text (this is how speech recognition works in
@@ -93,7 +93,9 @@ is the number of characters, never the characters.
 ## Password fields
 
 vtype does not work in password fields and shows no mic on them. The input types it works on are
-an allowlist, and password is not in it. Read-only and disabled fields are excluded too.
+an allowlist, and password is not in it. Read-only and disabled fields are excluded too. From
+version 0.2.0 of the extension on, fields the site marks for a one-time code
+(`autocomplete="one-time-code"`) are excluded as well.
 
 ## Permissions
 

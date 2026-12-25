@@ -16,6 +16,8 @@ Changes since v0.1.0:
   the two MIT libraries bundled with it (`LICENSE-async.txt`, `LICENSE-doublearray.txt`)
 - Reporting a problem: "Open the report form" on the settings page opens GitHub's new-issue form
   in a new tab with the version, OS and browser name filled in. Nothing is sent automatically
+- Fields marked `autocomplete="one-time-code"` get no mic, as fields marked
+  `"current-password"` / `"new-password"` already did not
 
 No permission is added since v0.1.0 (and there are no `optional_permissions`). The settings page
 has one line and a link about the desktop app, which is a separate app; the extension does not

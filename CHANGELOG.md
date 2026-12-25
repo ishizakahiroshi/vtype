@@ -104,6 +104,10 @@ from it. Releasing turns `## [Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD` and op
   the desktop app keeps or writes: words waiting in a bubble (in memory only), the sign-in entry it
   switches, and the app names in its log. The store listing itself is updated
   only with v0.2.0.
+- The extension shows no mic on fields a site marks for a one-time code
+  (`autocomplete="one-time-code"`, also among other words), so that a code from a text message or an
+  authenticator app is not read out to the speech recognition service by accident. Fields without
+  that mark, and card number fields, are as before.
 - The packaging check accepts `fetch(chrome.runtime.getURL(...))`, which can only read files
   inside the package (the katakana dictionary); every other network call still fails it.
 
