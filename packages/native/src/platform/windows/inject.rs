@@ -103,16 +103,16 @@ fn type_text_with(
     send: impl Fn(&[INPUT]) -> usize,
 ) -> Result<(), PlatformError> {
     let inputs = inputs_for(&plan_keys(text));
-    for chunk in inputs.chunks(TYPE_CHECK_EVENTS) {
+    for (sent, chunk) in inputs.chunks(TYPE_CHECK_EVENTS).enumerate() {
         if !should_continue() {
-            return Err(PlatformError::FocusChanged);
+            return Err(PlatformError::FocusChanged { partly_in: sent > 0 });
         }
         if send(chunk) != chunk.len() {
             return Err(PlatformError::Failed("typing was blocked".into()));
         }
     }
     if !should_continue() {
-        return Err(PlatformError::FocusChanged);
+        return Err(PlatformError::FocusChanged { partly_in: true });
     }
     Ok(())
 }
@@ -355,7 +355,7 @@ fn paste_with(
     should_continue: &dyn Fn() -> bool,
 ) -> Result<(), PlatformError> {
     if !should_continue() {
-        return Err(PlatformError::FocusChanged);
+        return Err(PlatformError::FocusChanged { partly_in: false });
     }
     let previous = clipboard.previous();
     clipboard.put_unrecorded(text)?;
@@ -368,7 +368,7 @@ fn paste_with(
     };
     if !should_continue() {
         put_back(clipboard, previous);
-        return Err(PlatformError::FocusChanged);
+        return Err(PlatformError::FocusChanged { partly_in: false });
     }
     let pressed = press_paste();
     thread::sleep(PASTE_RESTORE_DELAY);
@@ -441,7 +441,7 @@ fn inject_with(
     should_continue: &dyn Fn() -> bool,
 ) -> Result<InjectOutcome, PlatformError> {
     if !should_continue() {
-        return Err(PlatformError::FocusChanged);
+        return Err(PlatformError::FocusChanged { partly_in: false });
     }
     if method != InjectMethod::Type {
         return paste_text(text, should_continue).map(|()| InjectOutcome::Pasted);
@@ -583,7 +583,7 @@ mod tests {
                 checks.set(n);
                 n == 1
             });
-        assert_eq!(outcome, Err(PlatformError::FocusChanged));
+        assert_eq!(outcome, Err(PlatformError::FocusChanged { partly_in: false }));
         assert_eq!(clipboard.log, ["unrecorded dictated words", "back unrecorded copied before"]);
     }
 
@@ -600,7 +600,7 @@ mod tests {
             checks.set(checks.get() + 1);
             checks.get() == 1
         });
-        assert_eq!(outcome, Err(PlatformError::FocusChanged));
+        assert_eq!(outcome, Err(PlatformError::FocusChanged { partly_in: false }));
     }
 
     #[test]
@@ -639,8 +639,32 @@ mod tests {
                 TYPE_CHECK_EVENTS
             },
         );
-        assert_eq!(outcome, Err(PlatformError::FocusChanged));
+        assert_eq!(outcome, Err(PlatformError::FocusChanged { partly_in: true }));
         assert_eq!(batches.get(), 1);
+    }
+
+    #[test]
+    fn typing_says_whether_any_of_the_text_went_in_before_the_focus_changed() {
+        // The focus check fails from the `fails_at`th time on; "ab" is one batch.
+        let typed = |fails_at: usize| {
+            let checks = std::cell::Cell::new(0);
+            let batches = std::cell::Cell::new(0);
+            let outcome = type_text_with(
+                "ab",
+                &|| {
+                    checks.set(checks.get() + 1);
+                    checks.get() < fails_at
+                },
+                |inputs| {
+                    batches.set(batches.get() + 1);
+                    inputs.len()
+                },
+            );
+            (outcome, batches.get())
+        };
+        assert_eq!(typed(1), (Err(PlatformError::FocusChanged { partly_in: false }), 0));
+        assert_eq!(typed(2), (Err(PlatformError::FocusChanged { partly_in: true }), 1));
+        assert_eq!(typed(3), (Ok(()), 1));
     }
 
     #[test]

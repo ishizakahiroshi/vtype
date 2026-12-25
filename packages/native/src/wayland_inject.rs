@@ -60,7 +60,7 @@ pub fn inject_wayland_guarded(
     let mut trail: Vec<String> = Vec::new();
     if !should_continue() {
         return WaylandResult {
-            outcome: Err(PlatformError::FocusChanged),
+            outcome: Err(PlatformError::FocusChanged { partly_in: false }),
             trail: "focus changed before typing".into(),
         };
     }
@@ -74,7 +74,10 @@ pub fn inject_wayland_guarded(
     if text.is_ascii() {
         if !should_continue() {
             trail.push("focus changed before ydotool".into());
-            return WaylandResult { outcome: Err(PlatformError::FocusChanged), trail: trail.join("; ") };
+            return WaylandResult {
+                outcome: Err(PlatformError::FocusChanged { partly_in: false }),
+                trail: trail.join("; "),
+            };
         }
         match routes.ydotool_type(text) {
             Ok(()) => {
@@ -88,7 +91,10 @@ pub fn inject_wayland_guarded(
     }
     if !should_continue() {
         trail.push("focus changed before clipboard".into());
-        return WaylandResult { outcome: Err(PlatformError::FocusChanged), trail: trail.join("; ") };
+        return WaylandResult {
+            outcome: Err(PlatformError::FocusChanged { partly_in: false }),
+            trail: trail.join("; "),
+        };
     }
     let outcome = match routes.copy(text) {
         Ok(()) => {
@@ -187,7 +193,7 @@ mod tests {
             checks.set(n);
             n == 1
         });
-        assert_eq!(r.outcome, Err(PlatformError::FocusChanged));
+        assert_eq!(r.outcome, Err(PlatformError::FocusChanged { partly_in: false }));
         assert_eq!(f.calls, vec!["portal"]);
         assert!(r.trail.contains("focus changed before ydotool"));
     }

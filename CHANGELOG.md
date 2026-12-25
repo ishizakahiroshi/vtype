@@ -147,6 +147,11 @@ from it. Releasing turns `## [Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD` and op
   goes in, such as a chat box starting its second line. vtype took the taller field for another
   one. Moving to another field still stops it. When the words are left on the clipboard, the
   message names ⌘+V instead of Ctrl+V.
+- Desktop app after 0.2.0: words are no longer lost when you move to another field at the moment
+  they go in. When none of them went in, they wait in the bubble above the floating mic, with
+  "Copy", "Insert" and ✕, as words said outside the text fields do. When a part of them is in the
+  first field already, typing stops there as before. Where no mic can show (Wayland, or the mic
+  switched off), the message says that typing stopped, as before.
 - Desktop app after 0.2.0: reloading the settings window or the first-run window says how to open
   it again, instead of "not found", and an unsaved choice for "Line breaks into terminals" is no
   longer lost when the settings are opened a second time.

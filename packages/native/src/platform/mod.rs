@@ -37,9 +37,10 @@ pub enum PlatformError {
     #[error("{0}")]
     Failed(String),
     /// The focused element changed while text was being inserted; continuing could put the rest
-    /// into a credential prompt or another app.
+    /// into a credential prompt or another app. With `partly_in`, some of the text went into the
+    /// first field before that: all of it put in again later would double its beginning.
     #[error("the focused field changed during input")]
-    FocusChanged,
+    FocusChanged { partly_in: bool },
 }
 
 impl PlatformError {
@@ -251,10 +252,11 @@ pub trait Platform: Send + Sync {
     fn keeps_words(&self) -> bool {
         false
     }
-    /// Words that did not go in because no text field had the focus (plan C11), in the bubble
-    /// above the floating mic with "Copy", "Insert" and ✕ (`PlatformEvent::KeptButton`), until
-    /// `None` takes them away. Live text and messages cover them while they show, and the words
-    /// come back after. Called again, it shows them where the mic is now.
+    /// Words that did not go in because no text field had the focus, or because it moved just
+    /// before (plan C11), in the bubble above the floating mic with "Copy", "Insert" and ✕
+    /// (`PlatformEvent::KeptButton`), until `None` takes them away. Live text and messages cover
+    /// them while they show, and the words come back after. Called again, it shows them where the
+    /// mic is now.
     fn show_kept(&self, _text: Option<&str>) {}
     /// Whether vtype starts at sign-in, as the OS has it.
     fn autostart(&self) -> Result<Autostart, PlatformError>;

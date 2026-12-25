@@ -93,7 +93,7 @@ impl Platform for LinuxPlatform {
         should_continue: &dyn Fn() -> bool,
     ) -> Result<InjectOutcome, PlatformError> {
         if !should_continue() {
-            return Err(PlatformError::FocusChanged);
+            return Err(PlatformError::FocusChanged { partly_in: false });
         }
         match self.session {
             Session::X11 => x11::inject_guarded(text, method, should_continue),

@@ -101,9 +101,11 @@ const COPIED_HOLD: Duration = Duration::from_secs(2);
 enum Put {
     /// Typed or pasted into the foreground app.
     In,
-    /// No text field had the focus: kept above the mic (plan C11).
+    /// No text field had the focus (plan C11), or it moved before any of them went in: kept above
+    /// the mic.
     Kept,
-    /// Put nowhere: nothing to put, or a password field in front.
+    /// Put nowhere, or not all of them: nothing to put, a password field in front, or the focus
+    /// moved on the way.
     Refused,
     /// On the clipboard for the user to paste (they could not be typed).
     Copied,
@@ -220,8 +222,9 @@ pub struct Core {
     /// A stop was sent for this recording: words still arriving (the page waits for the last
     /// one) do not set `silence_stop_at` again, so the stop is not sent twice.
     stop_sent: bool,
-    /// Words said while no text field had the focus, kept above the mic until the user copies,
-    /// inserts or throws them away (plan C11). Empty when there are none.
+    /// Words said while no text field had the focus, or whose field lost it before any of them
+    /// went in, kept above the mic until the user copies, inserts or throws them away (plan C11).
+    /// Empty when there are none.
     kept: String,
     /// The next setting changed is not saved because config.json could not be read: say so.
     tell_unsaved: bool,
@@ -362,7 +365,7 @@ impl Core {
                 self.errors.push("hotkey_failed");
                 self.platform.tell(&t_with("native_notifyHotkeyFailed", &[("hotkey", &spec)]), MESSAGE_HOLD, true);
             }
-            Err(PlatformError::FocusChanged) => tracing::warn!("hotkey registration reported a focus change"),
+            Err(PlatformError::FocusChanged { .. }) => tracing::warn!("hotkey registration reported a focus change"),
         }
     }
 
@@ -1157,7 +1160,8 @@ impl Core {
 
     /// Puts words into the foreground app, never into a password field. With `keep_off_fields`,
     /// words for something the OS says is not a text field are kept above the mic instead, where
-    /// the user can copy or insert them (plan C11). When the OS cannot say, they are typed.
+    /// the user can copy or insert them (plan C11). When the OS cannot say, they are typed. Words
+    /// whose field lost the focus before any of them went in are kept there too.
     fn put_in(&mut self, text: &str, keep_off_fields: bool) -> Put {
         let text = crate::input_safety::sanitize_injected_text(text);
         if text.trim().is_empty() {
@@ -1212,9 +1216,17 @@ impl Core {
                 self.platform.tell(&paste_manually(), MESSAGE_HOLD, true);
                 Put::Copied
             }
-            Err(PlatformError::FocusChanged) => {
-                tracing::info!(len = text.chars().count(), "focus changed during insertion; stopped");
+            Err(PlatformError::FocusChanged { partly_in }) => {
+                tracing::info!(len = text.chars().count(), partly_in, "focus changed during insertion; stopped");
                 self.errors.push("inject_focus_changed");
+                if !partly_in && self.can_keep() {
+                    // The kept words' bubble says it itself, but a recording has the bubble.
+                    if self.recording {
+                        self.platform.tell(&t("native_notifyFocusChangedKept"), MESSAGE_HOLD, true);
+                    }
+                    self.keep(words);
+                    return Put::Kept;
+                }
                 self.platform.tell(&t("native_notifyFocusChanged"), MESSAGE_HOLD, true);
                 Put::Refused
             }
@@ -1663,6 +1675,9 @@ pub mod tests {
         pub autostart_fails: Mutex<bool>,
         /// The clipboard cannot be written (another program holds it open).
         pub copy_fails: Mutex<bool>,
+        /// The focus moves here right after the next question about `field` was answered: the
+        /// words were on their way when the user went to another field.
+        pub focus_moves_to: Mutex<Option<FieldInfo>>,
     }
 
     impl FakePlatform {
@@ -1706,12 +1721,17 @@ pub mod tests {
             should_continue: &dyn Fn() -> bool,
         ) -> Result<InjectOutcome, PlatformError> {
             if !should_continue() {
-                return Err(PlatformError::FocusChanged);
+                return Err(PlatformError::FocusChanged { partly_in: false });
             }
             self.inject_text(text, method)
         }
         fn focused_field(&self) -> FieldInfo {
-            self.field.lock().unwrap().clone()
+            let mut field = self.field.lock().unwrap();
+            let now = field.clone();
+            if let Some(next) = self.focus_moves_to.lock().unwrap().take() {
+                *field = next;
+            }
+            now
         }
         fn press_keys(&self, keys: EditKeys) -> Result<(), PlatformError> {
             self.log(format!("keys {keys:?}"));
@@ -2816,15 +2836,96 @@ pub mod tests {
     }
 
     #[test]
-    fn a_focus_change_reported_by_the_platform_is_not_copied_over_it() {
+    fn a_focus_change_partway_through_the_words_neither_copies_nor_keeps_them() {
         let mut h = Harness::new();
         h.connect();
-        *h.fake.inject.lock().unwrap() = Some(Err(PlatformError::FocusChanged));
+        *h.fake.inject.lock().unwrap() = Some(Err(PlatformError::FocusChanged { partly_in: true }));
         h.ext(json!({"type":"session","event":{"kind":"started"}}));
         h.ext(json!({"type":"session","event":{"kind":"final","text":"secret words"}}));
         let calls = h.fake.take();
         assert!(!calls.iter().any(|c| c.starts_with("copy")));
         assert!(calls.contains(&format!("tell {} 6s notify=true", t("native_notifyFocusChanged"))));
+        // Put in again, they would double what is in the first field already.
+        assert!(h.core.kept.is_empty());
+    }
+
+    fn field_with_key(key: &str) -> FieldInfo {
+        FieldInfo {
+            is_text_field: Some(true),
+            is_password: Some(false),
+            focus_key: Some(key.into()),
+            ..FieldInfo::default()
+        }
+    }
+
+    /// The user goes from one field to another between the words' first check and their going in.
+    fn focus_moves(h: &mut Harness) {
+        *h.fake.field.lock().unwrap() = field_with_key("subject");
+        *h.fake.focus_moves_to.lock().unwrap() = Some(field_with_key("body"));
+    }
+
+    #[test]
+    fn words_whose_field_changed_before_any_went_in_are_kept_to_insert_later() {
+        let mut h = Harness::new();
+        recording(&mut h);
+        focus_moves(&mut h);
+        session(&mut h, json!({"kind":"final","text":"hello"}));
+        let calls = h.fake.take();
+        assert!(!calls.iter().any(|c| c.starts_with("inject") || c.starts_with("copy")), "{calls:?}");
+        assert_eq!(h.core.kept, "hello");
+        // The recording has the bubble: a message says where the words are.
+        assert!(!calls.iter().any(|c| c.starts_with("kept")), "{calls:?}");
+        let said = format!("tell {} 6s notify=true", t("native_notifyFocusChangedKept"));
+        assert!(calls.contains(&said), "{calls:?}");
+        // What comes next goes into the field the user is in now, and is not kept.
+        session(&mut h, json!({"kind":"final","text":"world"}));
+        assert!(h.fake.take().contains(&"inject world Auto".to_string()));
+        session(&mut h, json!({"kind":"ended","reason":"stopped"}));
+        assert!(h.fake.take().contains(&"kept hello".to_string()));
+        kept_button(&mut h, KeptButton::Insert);
+        assert!(h.fake.take().contains(&"inject hello Auto".to_string()));
+        assert!(h.core.kept.is_empty());
+    }
+
+    #[test]
+    fn a_template_whose_field_changed_before_it_went_in_is_kept_and_not_sent() {
+        let mut h = Harness::new();
+        h.connect();
+        h.core.config.templates = vec!["Kind regards".into()];
+        h.core.config.template_send_immediate = true;
+        h.fake.take();
+        focus_moves(&mut h);
+        h.core.handle(Event::Platform(PlatformEvent::Menu(MenuAction::InsertTemplate(0))));
+        let calls = h.fake.take();
+        assert!(!calls.iter().any(|c| c.starts_with("inject") || c.starts_with("keys")), "{calls:?}");
+        // No recording has the bubble: the kept words show at once, with no message over them.
+        assert_eq!(calls.last().map(String::as_str), Some("kept Kind regards"), "{calls:?}");
+        assert!(!calls.iter().any(|c| c.starts_with("tell")), "{calls:?}");
+        // "Insert", with the focus moving again: kept once more, whole and once.
+        focus_moves(&mut h);
+        kept_button(&mut h, KeptButton::Insert);
+        assert_eq!(h.core.kept, "Kind regards");
+        assert_eq!(h.fake.take().last().map(String::as_str), Some("kept Kind regards"));
+    }
+
+    #[test]
+    fn a_changed_field_is_only_told_about_where_no_mic_can_keep_the_words() {
+        for wayland in [false, true] {
+            let mut h = Harness::new();
+            if wayland {
+                *h.fake.cannot_keep.lock().unwrap() = true;
+            } else {
+                h.core.config.icon.visible = false;
+            }
+            recording(&mut h);
+            focus_moves(&mut h);
+            session(&mut h, json!({"kind":"final","text":"hello"}));
+            session(&mut h, json!({"kind":"ended","reason":"stopped"}));
+            let calls = h.fake.take();
+            assert!(calls.contains(&format!("tell {} 6s notify=true", t("native_notifyFocusChanged"))), "{calls:?}");
+            assert!(!calls.iter().any(|c| c.starts_with("kept") || c.starts_with("copy")), "{calls:?}");
+            assert!(h.core.kept.is_empty());
+        }
     }
 
     #[test]

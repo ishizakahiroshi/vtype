@@ -130,6 +130,7 @@ runs apart from the extension, and each works without the other.
   opened those pages, and its own commands run on the same computer (`vtype toggle` and the like)
 - Recognised text goes into the app in front and that is the end of it; nothing is kept. Words
   said while the cursor is not in a text field are not typed: they wait in a bubble above the mic.
+  So do words of which nothing went in because you moved to another field at that moment.
   They are held in memory only, never written to a file (until you press "Copy", "Insert" or ✕,
   or quit vtype)
 - On Windows the default input method (automatic) pastes, so recognised text goes on the clipboard

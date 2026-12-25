@@ -126,7 +126,8 @@ please tell me in an [issue](https://github.com/ishizakahiroshi/vtype/issues).
 - Templates: the button at the mic's top left lists saved texts and puts in the one you choose;
   select text in any app and right-click the mic to save it as one
 - Words said while no text field has the cursor are not typed into whatever is in front: they
-  wait in a bubble above the mic, with **Copy** and **Insert** (click a field, then Insert)
+  wait in a bubble above the mic, with **Copy** and **Insert** (click a field, then Insert).
+  So do words whose field you left at the moment they were to go in, when none of them went in
 - Nothing is typed into password fields (on Linux, wherever the desktop's accessibility service
   can tell that it is one). Where the system cannot say what kind of field it is, and in
   password prompts inside a terminal, vtype cannot tell and types
