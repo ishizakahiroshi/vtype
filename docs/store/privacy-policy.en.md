@@ -1,6 +1,6 @@
 # vtype privacy policy
 
-Last updated: 2026-12-01
+Last updated: 2026-12-25
 
 **What you say is sent, for speech recognition, by the browser's speech recognition to Google's
 speech recognition service, which turns it into text (this is how speech recognition works in
@@ -93,7 +93,9 @@ is the number of characters, never the characters.
 ## Password fields
 
 vtype does not work in password fields and shows no mic on them. The input types it works on are
-an allowlist, and password is not in it. Read-only and disabled fields are excluded too.
+an allowlist, and password is not in it. Read-only and disabled fields are excluded too. From
+version 0.2.0 of the extension on, fields the site marks for a one-time code
+(`autocomplete="one-time-code"`) are excluded as well.
 
 ## Permissions
 
@@ -128,11 +130,13 @@ runs apart from the extension, and each works without the other.
   opened those pages, and its own commands run on the same computer (`vtype toggle` and the like)
 - Recognised text goes into the app in front and that is the end of it; nothing is kept. Words
   said while the cursor is not in a text field are not typed: they wait in a bubble above the mic.
+  So do words of which nothing went in because you moved to another field at that moment.
   They are held in memory only, never written to a file (until you press "Copy", "Insert" or ✕,
   or quit vtype)
 - On Windows the default input method (automatic) pastes, so recognised text goes on the clipboard
   for a moment every time. The text is also put on the clipboard if you choose the "paste" method
-  in the settings, on Linux under Wayland when direct typing is not possible, when typing fails
+  in the settings, on Linux under Wayland when direct typing is not possible (or is held back,
+  because the text has line breaks that could run a command in a terminal), when typing fails
   (it is left there for you to paste), and when you press "Copy" in that bubble (pasting puts the
   clipboard's previous text, and on Windows a previous image, back afterwards). On Windows, the
   text put there for pasting, the text put back and the text left there when typing fails are

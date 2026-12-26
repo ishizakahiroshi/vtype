@@ -392,8 +392,8 @@
     "description": "Desktop app: the clear button did nothing because the focus is not in a text field (or is in a password field)"
   },
   "native_keptCaption": {
-    "message": "The cursor was not in a text field, so your words are kept here",
-    "description": "Desktop app: first line of the bubble that keeps the words said while no text field had the focus"
+    "message": "The cursor was not in a text field, or it moved, so your words are kept here",
+    "description": "Desktop app: first line of the bubble that keeps the words said while no text field had the focus, and the words that did not go in because the focus moved to another field"
   },
   "native_keptCopy": {
     "message": "Copy",
@@ -437,6 +437,10 @@
   "native_notifyFocusChanged": {
     "message": "The focused field changed, so vtype stopped typing.",
     "description": "Desktop app: notification when vtype stopped inserting recognized text because the focus moved while it was typing"
+  },
+  "native_notifyFocusChangedKept": {
+    "message": "The focused field changed before your words went in. They show above the mic when the recording ends.",
+    "description": "Desktop app: message during a recording when the focus moved before any of the recognized text went in. The text is kept, and shows in the kept words' bubble after the recording"
   },
   "native_notifyTerminalNewlines": {
     "message": "Line breaks into terminals are off, so vtype did not type them. You can allow them in settings.",

@@ -45,15 +45,17 @@ CI (the `rust` job in `.github/workflows/ci.yml`) runs these on Windows, macOS a
 
 ## Releasing
 
-0.1.0 went out on 2026-09-24 on GitHub Releases (tag `native-v0.1.0`), npm
-(`@ishizakahiroshi/vtype` and the four per-platform packages) and Homebrew (`Formula/vtype.rb` in
-[`ishizakahiroshi/homebrew-tap`](https://github.com/ishizakahiroshi/homebrew-tap)). The Microsoft
-Store submission has not been made yet.
+A version goes out on GitHub Releases (tag `native-v<version>`), npm (`@ishizakahiroshi/vtype` and
+the four per-platform packages), Homebrew (`Formula/vtype.rb` in
+[`ishizakahiroshi/homebrew-tap`](https://github.com/ishizakahiroshi/homebrew-tap)) and, for Windows,
+the [Microsoft Store](https://apps.microsoft.com/detail/9PJSKZSMRV57), where it can come later than
+on the others.
 
 Nothing is published automatically. The steps, in order:
 
 1. Set the version in `Cargo.toml` (and `Cargo.lock` follows with `cargo build`), in the five
-   `npm/*/package.json` files, and in `RELEASE_NOTES.md`. Commit.
+   `npm/*/package.json` files, and in `RELEASE_NOTES.md`, and give the version its section in the
+   repository's `CHANGELOG.md`. Commit.
 2. Tag `native-v<version>` and push the tag. `.github/workflows/native-release.yml` checks that the
    tag matches `Cargo.toml`, builds all three systems and creates a **draft** GitHub Release with:
    `vtype-<ver>-windows-x64.zip`, `vtype-<ver>.msix` (unsigned), `vtype-<ver>-macos-universal.tar.gz`,
@@ -61,14 +63,10 @@ Nothing is published automatically. The steps, in order:
    `SHA256SUMS.txt` and `vtype.rb`. Running the workflow by hand (`gh workflow run
    native-release.yml`) is a dry run that only leaves these as workflow artifacts.
 3. Check the draft, then press **Publish release**.
-4. Microsoft Store: reserve the app in Partner Center, then build the MSIX with the real identity:
-
-   ```powershell
-   ./scripts/release/build-msix.ps1 -IdentityName <Package/Identity/Name> `
-     -Publisher <Package/Identity/Publisher> -PublisherDisplayName <Publisher display name>
-   ```
-
-   The Store signs it. The only restricted capability is `runFullTrust` (a desktop program).
+4. Microsoft Store: in Partner Center, start an update of vtype, upload the release's
+   `vtype-<ver>.msix` on the Packages page, and submit it for certification. The package carries the
+   identity Partner Center gave vtype (the defaults of `scripts/release/build-msix.ps1`), and the
+   Store signs it. The only restricted capability is `runFullTrust` (a desktop program).
 5. Homebrew: see `packaging/homebrew/README.md`.
 6. npm: publishing the release in step 3 publishes the five packages
    (`.github/workflows/npm-publish.yml`). Check them as `npm/README.md` says.

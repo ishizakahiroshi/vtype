@@ -392,8 +392,8 @@
     "description": "Desktop app: the clear button did nothing because the focus is not in a text field (or is in a password field)"
   },
   "native_keptCaption": {
-    "message": "入力欄にカーソルがなかったので、ここに残しました",
-    "description": "Desktop app: first line of the bubble that keeps the words said while no text field had the focus"
+    "message": "入力欄にカーソルがなかったか、入力先が変わったので、ここに残しました",
+    "description": "Desktop app: first line of the bubble that keeps the words said while no text field had the focus, and the words that did not go in because the focus moved to another field"
   },
   "native_keptCopy": {
     "message": "コピー",
@@ -437,6 +437,10 @@
   "native_notifyFocusChanged": {
     "message": "入力先が変わったため、途中で入力を止めました。",
     "description": "Desktop app: notification when vtype stopped inserting recognized text because the focus moved while it was typing"
+  },
+  "native_notifyFocusChangedKept": {
+    "message": "入力する前に入力先が変わりました。話した言葉は、録音が終わるとマイクの上に出ます。",
+    "description": "Desktop app: message during a recording when the focus moved before any of the recognized text went in. The text is kept, and shows in the kept words' bubble after the recording"
   },
   "native_notifyTerminalNewlines": {
     "message": "端末への改行入力がオフのため、入力しませんでした。設定で許可できます。",

@@ -4,7 +4,9 @@
 //! 1. the RemoteDesktop portal: the text goes on the clipboard and the portal presses Ctrl+V
 //!    (the first time, the desktop asks the user to allow it);
 //! 2. `ydotool type`, when it is installed and its daemon runs (ASCII only: it types through the
-//!    keyboard layout, so other characters come out wrong);
+//!    keyboard layout, so other characters come out wrong; and no line breaks where a terminal
+//!    cannot be ruled out, unless the user allows them: it presses Enter for them, which runs the
+//!    command line there);
 //! 3. the clipboard alone, and a notification to paste with Ctrl+V.
 //!
 //! The order and the trail of what failed are decided here, apart from the real routes, so they
@@ -16,6 +18,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use crate::config::TerminalNewlines;
 use crate::platform::{InjectOutcome, PlatformError};
 
 /// Has `ydotool` type `text`, which it reads from its standard input. As an argument the text
@@ -40,6 +43,16 @@ pub trait WaylandRoutes {
     fn portal_paste(&mut self, text: &str) -> Result<(), String>;
     fn ydotool_type(&mut self, text: &str) -> Result<(), String>;
     fn copy(&mut self, text: &str) -> Result<(), String>;
+    /// Whether what has the focus now may be a terminal (`may_be_terminal`).
+    fn may_be_terminal(&self) -> bool;
+}
+
+/// Whether what has the focus may be a terminal, as far as AT-SPI tells. Only an ordinary text
+/// field rules it out, and only while its window is in front: many terminals (kitty, Alacritty,
+/// foot) are not on AT-SPI at all, others report a container such as `page tab`, and some apps do
+/// not say that their field lost the focus when another app's window comes to the front.
+pub fn may_be_terminal(is_text_field: Option<bool>, is_terminal: bool, window_in_front: bool) -> bool {
+    is_terminal || is_text_field != Some(true) || !window_in_front
 }
 
 pub struct WaylandResult {
@@ -49,18 +62,21 @@ pub struct WaylandResult {
 }
 
 pub fn inject_wayland(text: &str, routes: &mut dyn WaylandRoutes) -> WaylandResult {
-    inject_wayland_guarded(text, routes, &|| true)
+    inject_wayland_guarded(text, TerminalNewlines::Block, routes, &|| true)
 }
 
+/// `newlines` is the user's setting for line breaks into terminals. The caller has refused them
+/// where it knows that a terminal is in front; here they are kept off the keys where it may be one.
 pub fn inject_wayland_guarded(
     text: &str,
+    newlines: TerminalNewlines,
     routes: &mut dyn WaylandRoutes,
     should_continue: &dyn Fn() -> bool,
 ) -> WaylandResult {
     let mut trail: Vec<String> = Vec::new();
     if !should_continue() {
         return WaylandResult {
-            outcome: Err(PlatformError::FocusChanged),
+            outcome: Err(PlatformError::FocusChanged { partly_in: false }),
             trail: "focus changed before typing".into(),
         };
     }
@@ -71,10 +87,17 @@ pub fn inject_wayland_guarded(
         }
         Err(e) => trail.push(format!("portal: {e}")),
     }
-    if text.is_ascii() {
+    if !text.is_ascii() {
+        trail.push("ydotool: skipped (not ASCII)".into());
+    } else if newlines == TerminalNewlines::Block && text.contains(['\n', '\r']) && routes.may_be_terminal() {
+        trail.push("ydotool: skipped (line breaks, and it may be a terminal)".into());
+    } else {
         if !should_continue() {
             trail.push("focus changed before ydotool".into());
-            return WaylandResult { outcome: Err(PlatformError::FocusChanged), trail: trail.join("; ") };
+            return WaylandResult {
+                outcome: Err(PlatformError::FocusChanged { partly_in: false }),
+                trail: trail.join("; "),
+            };
         }
         match routes.ydotool_type(text) {
             Ok(()) => {
@@ -83,12 +106,13 @@ pub fn inject_wayland_guarded(
             }
             Err(e) => trail.push(format!("ydotool: {e}")),
         }
-    } else {
-        trail.push("ydotool: skipped (not ASCII)".into());
     }
     if !should_continue() {
         trail.push("focus changed before clipboard".into());
-        return WaylandResult { outcome: Err(PlatformError::FocusChanged), trail: trail.join("; ") };
+        return WaylandResult {
+            outcome: Err(PlatformError::FocusChanged { partly_in: false }),
+            trail: trail.join("; "),
+        };
     }
     let outcome = match routes.copy(text) {
         Ok(()) => {
@@ -112,6 +136,8 @@ mod tests {
         portal: Option<String>,
         ydotool: Option<String>,
         copy: Option<String>,
+        /// AT-SPI says that an ordinary text field has the focus.
+        text_field: bool,
         calls: Vec<&'static str>,
     }
 
@@ -134,6 +160,9 @@ mod tests {
         fn copy(&mut self, _text: &str) -> Result<(), String> {
             self.calls.push("copy");
             result(&self.copy)
+        }
+        fn may_be_terminal(&self) -> bool {
+            !self.text_field
         }
     }
 
@@ -179,15 +208,56 @@ mod tests {
     }
 
     #[test]
+    fn line_breaks_are_left_on_the_clipboard_where_it_may_be_a_terminal() {
+        for text in ["cd src\nls", "ls\r", "ls\r\n"] {
+            let mut f = Fake { portal: Some("refused".into()), ..Fake::default() };
+            let r = inject_wayland(text, &mut f);
+            assert_eq!(r.outcome, Ok(InjectOutcome::CopiedOnly), "{text:?}");
+            assert_eq!(f.calls, vec!["portal", "copy"], "{text:?}");
+            assert_eq!(
+                r.trail,
+                "portal: refused; ydotool: skipped (line breaks, and it may be a terminal); clipboard: ok"
+            );
+        }
+        // The portal pastes, which presses no Enter: that stays the first way in.
+        let mut f = Fake::default();
+        assert_eq!(inject_wayland("cd src\nls", &mut f).outcome, Ok(InjectOutcome::Pasted));
+    }
+
+    #[test]
+    fn line_breaks_are_typed_into_a_text_field_and_where_the_user_allows_them() {
+        let typed = |newlines, text_field| {
+            let mut f = Fake { portal: Some("refused".into()), text_field, ..Fake::default() };
+            inject_wayland_guarded("line1\nline2", newlines, &mut f, &|| true).outcome == Ok(InjectOutcome::Typed)
+        };
+        assert!(typed(TerminalNewlines::Block, true));
+        assert!(typed(TerminalNewlines::Allow, true));
+        assert!(typed(TerminalNewlines::Allow, false));
+        assert!(!typed(TerminalNewlines::Block, false));
+    }
+
+    #[test]
+    fn only_a_text_field_in_front_rules_a_terminal_out() {
+        assert!(!may_be_terminal(Some(true), false, true));
+        // A terminal that says so.
+        assert!(may_be_terminal(Some(true), true, true));
+        // Not on AT-SPI, or a container (`page tab`).
+        assert!(may_be_terminal(None, false, true));
+        assert!(may_be_terminal(Some(false), false, true));
+        // The field is the last thing AT-SPI told of, and its window is behind another one.
+        assert!(may_be_terminal(Some(true), false, false));
+    }
+
+    #[test]
     fn stops_before_typing_when_the_focus_check_fails() {
         let mut f = Fake { portal: Some("refused".into()), ..Fake::default() };
         let checks = std::cell::Cell::new(0);
-        let r = inject_wayland_guarded("hello", &mut f, &|| {
+        let r = inject_wayland_guarded("hello", TerminalNewlines::Block, &mut f, &|| {
             let n = checks.get() + 1;
             checks.set(n);
             n == 1
         });
-        assert_eq!(r.outcome, Err(PlatformError::FocusChanged));
+        assert_eq!(r.outcome, Err(PlatformError::FocusChanged { partly_in: false }));
         assert_eq!(f.calls, vec!["portal"]);
         assert!(r.trail.contains("focus changed before ydotool"));
     }

@@ -1,6 +1,6 @@
 [package]
 name = "vtype"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "vtype desktop: voice input into any app, using Google Chrome's speech recognition"
 license = "MIT"

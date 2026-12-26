@@ -11,7 +11,7 @@ use std::time::Duration;
 use ashpd::desktop::remote_desktop::{DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions};
 use ashpd::desktop::PersistMode;
 
-use super::system;
+use super::{atspi_focus, system};
 use crate::linux_setup::{XK_CONTROL_L, XK_SHIFT_L, XK_V};
 use crate::wayland_inject::WaylandRoutes;
 
@@ -86,8 +86,8 @@ fn ydotool_socket() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
-pub struct Routes {
-    pub terminal: bool,
+pub struct Routes<'a> {
+    pub focus: &'a atspi_focus::Tracker,
 }
 
 fn put_unrecorded(clipboard: &mut arboard::Clipboard, text: &str) -> Result<(), String> {
@@ -95,12 +95,13 @@ fn put_unrecorded(clipboard: &mut arboard::Clipboard, text: &str) -> Result<(), 
     clipboard.set().exclude_from_history().text(text.to_string()).map_err(|e| format!("clipboard: {e}"))
 }
 
-impl WaylandRoutes for Routes {
+impl WaylandRoutes for Routes<'_> {
     fn portal_paste(&mut self, text: &str) -> Result<(), String> {
+        let terminal = self.focus.is_terminal();
         let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("clipboard: {e}"))?;
         let previous = clipboard.get_text().ok();
         put_unrecorded(&mut clipboard, text)?;
-        let pressed = zbus::block_on(portal_paste_chord(self.terminal)).map_err(|e| e.to_string());
+        let pressed = zbus::block_on(portal_paste_chord(terminal)).map_err(|e| e.to_string());
         thread::sleep(PASTE_RESTORE_DELAY);
         match previous {
             Some(old) => {
@@ -122,5 +123,9 @@ impl WaylandRoutes for Routes {
 
     fn copy(&mut self, text: &str) -> Result<(), String> {
         system::copy_to_clipboard(text).map_err(|e| e.to_string())
+    }
+
+    fn may_be_terminal(&self) -> bool {
+        self.focus.may_be_terminal()
     }
 }
