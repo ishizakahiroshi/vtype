@@ -386,6 +386,49 @@ describe("[C7d 1] live insert into input / textarea", () => {
     expect(events.every((e) => e.inputType === "insertText")).toBe(true);
   });
 
+  it.each(["input", "textarea"] as const)("protects edits before the first %s result", async (tag) => {
+    const field = document.createElement(tag);
+    document.body.append(field);
+    field.value = "abc";
+    field.setSelectionRange(1, 2);
+    const live = beginLiveInsert(field);
+    field.value = "aXc";
+    field.setSelectionRange(1, 2); // only the selected text changed
+    const events = recordInputs(field);
+    const first = await live.update("guess");
+    expect(field.value).toBe("aXc");
+    expect(first).toEqual({ ok: false, reason: "field-changed" });
+    expect(live.active).toBe(false);
+    expect(await live.commit("words")).toEqual({ ok: false, reason: "ended" });
+    expect([field.selectionStart, field.selectionEnd]).toEqual([1, 2]);
+    expect(events).toHaveLength(0);
+  });
+
+  it.each([
+    [1, 2, "forward"],
+    [2, 3, "forward"],
+    [1, 3, "backward"],
+  ] as const)("protects a selection moved from %i..%i (%s)", async (start, end, direction) => {
+    const field = pick<HTMLInputElement>(mount('<input id="f" value="abcd">'), "#f");
+    field.setSelectionRange(start, end, direction);
+    const live = beginLiveInsert(field);
+    field.setSelectionRange(1, 3, "forward");
+    const result = await live.commit("old");
+    expect(field.value).toBe("abcd");
+    expect(result).toEqual({ ok: false, reason: "field-changed" });
+  });
+
+  it("replaces the original selection only when words arrive", async () => {
+    const field = pick<HTMLInputElement>(mount('<input id="f" value="abcd">'), "#f");
+    field.setSelectionRange(1, 3);
+    const live = beginLiveInsert(field);
+    await live.update("");
+    expect(field.value).toBe("abcd");
+    await live.update("x");
+    await live.commit("new");
+    expect(field.value).toBe("anewd");
+  });
+
   it("an empty interim removes what was shown", async () => {
     const ta = pick<HTMLTextAreaElement>(mount(`<textarea id="f">keep</textarea>`), "#f");
     ta.setSelectionRange(4, 4);
@@ -508,14 +551,48 @@ describe("[C7d 4] live insert into contenteditable goes through execCommand", ()
 });
 
 describe("[C7d 5] live insert waits for the IME", () => {
+  it("checks the committed IME value before flushing queued results", async () => {
+    vi.useFakeTimers();
+    const field = pick<HTMLTextAreaElement>(mount('<textarea id="f">前後</textarea>'), "#f");
+    field.setSelectionRange(1, 1);
+    const live = beginLiveInsert(field);
+    field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    const writes = [live.update("a"), live.commit("ab"), live.commit("cd")];
+    field.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    field.value = "前確定後";
+    field.setSelectionRange(3, 3);
+    const events = recordInputs(field);
+    await vi.advanceTimersByTimeAsync(5);
+    const results = await Promise.all(writes);
+    expect(field.value).toBe("前確定後");
+    expect(results.every((r) => !r.ok)).toBe(true);
+    expect(field.selectionStart).toBe(3);
+    expect(events).toHaveLength(0);
+  });
+
+  it("cancels a pending write when the session ends during composition", async () => {
+    vi.useFakeTimers();
+    const field = pick<HTMLInputElement>(mount('<input id="f">'), "#f");
+    const live = beginLiveInsert(field);
+    field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    const pending = live.commit("cancelled");
+    live.end();
+    field.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(5);
+    expect(field.value).toBe("");
+    expect(await pending).toEqual({ ok: false, reason: "ended" });
+  });
+
   it("writes nothing while composing and writes the latest text afterwards", async () => {
     vi.useFakeTimers();
     const input = pick<HTMLInputElement>(mount(`<input id="f" type="text" value="">`), "#f");
     startCompositionTracking(document);
     const live = beginLiveInsert(input);
     input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, composed: true }));
+    input.value = "未確定";
     const first = live.update("early");
     const second = live.update("early words");
+    input.value = ""; // The user cancels the composition.
     await vi.advanceTimersByTimeAsync(500);
     expect(input.value).toBe("");
     input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, composed: true }));

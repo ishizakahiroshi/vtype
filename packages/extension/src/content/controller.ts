@@ -15,7 +15,7 @@
 import { translator } from "../shared/i18n";
 import type { Anchor } from "./anchor";
 import { deepActiveElement, resolveTarget } from "./detect";
-import { beginLiveInsert, insertAtCursor, type InsertResult, type LiveInsert, type LiveResult } from "./insert";
+import { beginLiveInsert, isComposing, type LiveInsert, type LiveResult } from "./insert";
 import { submitFrom } from "./submit";
 import type { Panel } from "../ui/panel";
 import type { WaveformActivity } from "../ui/waveform";
@@ -167,9 +167,11 @@ export function createController(options: ControllerOptions): Controller {
   let phase: ControllerPhase = "idle";
   let sessionId: string | null = null;
   let field: Element | null = null;
-  /** Text that could not be written into the field and is shown in the panel instead. */
+  /** Finals stay here, in order, until the field accepts them. */
   let confirmed = "";
+  let interim: string | null = null;
   let live: LiveInsert | null = null;
+  let lastWrite: Promise<void> | null = null;
   /** Whether this session managed to write anything into the field (for the end message). */
   let wroteIntoField = false;
   let submitAfterFinish = false;
@@ -287,7 +289,9 @@ export function createController(options: ControllerOptions): Controller {
     // C7g: give the field the caret first if it has none, or the caret reads as position 0.
     focusForDictation(target);
     // C7d: from this moment what is heard goes into the field itself, at the caret it has now.
-    live = beginLiveInsert(target);
+    live = beginLiveInsert(target, { protectEdits: confirmed !== "" });
+    interim = null;
+    lastWrite = null;
     wroteIntoField = false;
     ui?.setState("recording");
     message(null);
@@ -311,22 +315,12 @@ export function createController(options: ControllerOptions): Controller {
     }, STOP_TIMEOUT_MS);
   }
 
-  function keptMessage(result: InsertResult | LiveResult): string {
+  function keptMessage(result: LiveResult): string {
     if (result.ok) return "";
     if (result.reason === "disconnected") return t("panelKeptFieldGone");
     if (result.reason === "composition-timeout") return t("panelKeptComposing");
     if (result.reason === "ended") return t("panelKeptNotTarget");
     return t("panelKeptNotTarget");
-  }
-
-  /**
-   * A live write did not reach the field: keep that text in the panel instead, so nothing the
-   * user dictated is lost. It is inserted on the next successful stop or send.
-   */
-  function keepInPanel(text: string, result: LiveResult): void {
-    if (text !== "") confirmed = joinSegments(confirmed, text);
-    render();
-    message(keptMessage(result));
   }
 
   function errorText(code: string | undefined): { text: string; permission: boolean } {
@@ -355,10 +349,9 @@ export function createController(options: ControllerOptions): Controller {
     if (phase !== "idle") {
       submitAfterFinish = true;
       const id = sessionId;
-      if (id !== null) {
-        send({ target: "background", type: "stop", sessionId: id });
-        sessionId = null; // the session's later events (including its `ended`) no longer apply
-      }
+      if (id === null) return;
+      send({ target: "background", type: "stop", sessionId: id });
+      if (sessionId !== id) return;
       await finish("user");
       return;
     }
@@ -367,23 +360,44 @@ export function createController(options: ControllerOptions): Controller {
       message(t("panelNoField"));
       return;
     }
-    if (confirmed !== "") {
-      const text = confirmed;
-      const result = await insertAtCursor(target, text);
-      if (!result.ok) {
-        message(keptMessage(result));
-        return;
-      }
-      confirmed = confirmed.startsWith(text) ? confirmed.slice(text.length).trimStart() : confirmed;
-      render();
+    if (confirmed === "") {
+      doSubmit(target);
+      return;
     }
-    doSubmit(target);
+    // An idle send owns the same pending text until insertion or refusal.
+    field = target;
+    live = beginLiveInsert(target);
+    interim = null;
+    phase = "stopping";
+    submitAfterFinish = true;
+    lastWrite = writeLive(live);
+    await finish("user");
   }
 
   async function finish(reason: EndReason, code?: string): Promise<void> {
     const target = field;
-    // C7d: what was heard is already in the field. Only text that could not be written there
-    // is still held in the panel, and that is what may have to be inserted now.
+    const session = live;
+    if (session !== null && (reason === "user" || reason === "silence")) {
+      // Drain accepted results on a normal stop. Cancellation ends the session immediately.
+      sessionId = null;
+      clearTimers();
+      phase = "stopping";
+      if (lastWrite !== null) {
+        ui?.setState("processing");
+        await lastWrite;
+      }
+      if (live !== session) return;
+    }
+    let wantSubmit = false;
+    if (reason === "user" && session?.active && !isComposing(session.field)) {
+      // Retry kept text through the same guard, never over a changed selection.
+      if (confirmed !== "") {
+        await writeLive(session);
+        if (live !== session) return;
+      }
+      wantSubmit = submitAfterFinish && confirmed === "";
+    }
+    submitAfterFinish = false;
     live?.end();
     live = null;
     const wroteAnything = wroteIntoField;
@@ -393,29 +407,8 @@ export function createController(options: ControllerOptions): Controller {
     toIdle();
     render();
 
-    const wantSubmit = submitAfterFinish;
-    submitAfterFinish = false;
-
     if (reason === "user") {
-      if (text === "" || target === null) {
-        // Nothing to insert: send still submits what is already in the field.
-        const fallback = target ?? anchor.target;
-        if (wantSubmit && fallback !== null) doSubmit(fallback);
-        else if (wantSubmit) message(t("panelNoField"));
-        return;
-      }
-      // The text stays visible while insertAtCursor may wait for an IME composition to end.
-      const result = await insertAtCursor(target, text);
-      if (result.ok) {
-        // A recording started meanwhile appends after `text`: drop only what was inserted.
-        confirmed = confirmed.startsWith(text) ? confirmed.slice(text.length).trimStart() : confirmed;
-        render();
-        if (phase === "idle") message(null);
-        if (wantSubmit) doSubmit(target);
-      } else {
-        // No submit: the text is not in the field, and an empty submit cannot be taken back.
-        message(keptMessage(result));
-      }
+      if (wantSubmit && target !== null) doSubmit(target);
       return;
     }
     if (reason === "silence") {
@@ -439,36 +432,34 @@ export function createController(options: ControllerOptions): Controller {
    * follows it); an interim replaces the previous one. What cannot be written is kept in the
    * panel instead.
    */
-  async function writeLive(transcript: string, isFinal: boolean): Promise<void> {
-    const session = live;
-    if (session === null) return;
-    const body = transcript.trim();
-    if (isFinal) {
-      if (body === "") {
-        // Chrome sends empty finals during silence: just drop the interim shown so far.
-        await session.update("");
-        return;
-      }
-      // Text the panel is still holding (an earlier write failed) goes in ahead of this
-      // segment, so the order stays the order it was spoken in.
-      const carried = confirmed;
-      const segment = carried === "" ? body : joinSegments(carried, body);
-      const result = await session.commit(separatorBefore(session.committedText, segment) + segment);
+  async function writeLive(session: LiveInsert): Promise<void> {
+    // One writer owns the pending prefix, even across an IME wait. Later finals append
+    // to it, while newer interims replace older ones.
+    while (confirmed !== "" || interim !== null) {
+      const prefix = confirmed;
+      const body = prefix || interim || "";
+      if (prefix === "") interim = null;
+      const text = separatorBefore(session.committedText, body) + body;
+      const result = await (prefix
+        ? session.commit(text, () => {
+            if (live !== session) return;
+            confirmed = confirmed.slice(prefix.length).trimStart();
+            wroteIntoField = true;
+          })
+        : session.update(text));
+      if (live !== session) return;
       if (!result.ok) {
-        keepInPanel(body, result);
-        return;
+        interim = null;
+        render();
+        message(keptMessage(result));
+        break;
       }
-      if (carried !== "" && confirmed.startsWith(carried)) {
-        confirmed = confirmed.slice(carried.length).trimStart();
+      if (prefix !== "") {
         render();
         message(null);
       }
-      wroteIntoField = true;
-      return;
     }
-    if (body === "") return;
-    const result = await session.update(separatorBefore(session.committedText, body) + body);
-    if (!result.ok && result.reason !== "ended") keepInPanel("", result);
+    lastWrite = null;
   }
 
   function handle(event: SessionEvent): void {
@@ -488,7 +479,15 @@ export function createController(options: ControllerOptions): Controller {
     if (event.kind === "result") {
       // Late results of a replaced instance (isCurrent: false) are kept on purpose.
       ui?.waveform.noteTranscript(event.transcript, event.isFinal);
-      void writeLive(event.transcript, event.isFinal);
+      const body = event.transcript.trim();
+      if (live === null || (!event.isFinal && body === "")) return;
+      if (event.isFinal && body !== "") {
+        confirmed = joinSegments(confirmed, body);
+        interim = null;
+      } else {
+        interim = body; // An empty final removes the previous interim.
+      }
+      lastWrite ??= writeLive(live);
       return;
     }
     void finish(event.reason, event.code);
