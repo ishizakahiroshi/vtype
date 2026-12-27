@@ -291,6 +291,9 @@ export function createBackground(chrome: BackgroundChrome, options: BackgroundOp
       return;
     }
     if (isOffscreenToBackground(message)) {
+      // The offscreen document is in no tab. A content script is, and must not speak for it: the
+      // message names the tab and frame the text goes to.
+      if (sender.tab !== undefined) return;
       const { sessionId, owner, event } = message;
       diag(describeSessionEvent(event));
       if (event.kind === "ended") {

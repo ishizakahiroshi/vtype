@@ -97,7 +97,7 @@ pub fn describe(element: &IUIAutomationElement) -> FieldInfo {
         let is_text_field = Some(super::beside::probe(element, false).is_text_field);
         let focus_key = runtime_id(element);
         let is_terminal = super::inject::is_terminal_app(app_id.as_deref());
-        FieldInfo { is_password, caret_rect, app_id, is_text_field, focus_key, is_terminal }
+        FieldInfo { is_password, caret_rect, app_id, is_text_field, focus_key, focus_bounds: None, is_terminal }
     }
 }
 

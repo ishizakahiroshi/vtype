@@ -15,7 +15,7 @@
 
 import { isInputMode, type InputMode } from "vtype-core";
 import { renderAbout } from "../shared/about";
-import { translator } from "../shared/i18n";
+import { pageLang, translator } from "../shared/i18n";
 import { bugReportUrl, describeBrowser, describeOs } from "../shared/report";
 import { clearDiagLog, formatDiagLog, readDiagLog, watchDiagLog, type DiagEntry } from "../shared/diagnostics";
 import {
@@ -94,6 +94,7 @@ export function initOptionsPage(options: OptionsPageOptions = {}): void {
   const storage = options.storage !== undefined ? options.storage : extensionStorage();
   const t = translator(options.language ?? globalThis.navigator?.language);
 
+  doc.documentElement.lang = pageLang(options.language ?? globalThis.navigator?.language);
   doc.title = t("optionsTitle");
   setText(doc, "title", t("optionsTitle"));
   setText(doc, "lead", t("optionsLead"));

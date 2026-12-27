@@ -1,6 +1,7 @@
-# Microsoft Store 掲載文と Partner Center の申告（vtype desktop 0.1.0・日本語・下書き）
+# Microsoft Store 掲載文と Partner Center の申告（vtype desktop・日本語）
 
-Partner Center の「説明」欄へ貼る文面と、提出時に答える項目の下書き。**まだ提出しない**（提出は依頼者の承認の後）。
+Partner Center の「説明」欄へ貼る文面と、提出時に答える項目。0.1.0 の提出で使い、ストアで公開済み。
+版の更新では、掲載文と答えは前の提出から引き継がれ、替えるのはパッケージだけになる。
 英語版は [`msstore-listing.en.md`](msstore-listing.en.md)。
 
 ## 説明文

@@ -4,7 +4,7 @@
 //! moment, pressed through XTest, and given back afterwards. That types any character, whatever
 //! the keyboard layout.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -115,15 +115,17 @@ impl Keyboard {
 
     /// Types `keysyms` on lent keys, a group at a time, and gives the keys back even when it
     /// stops early. `should_continue` is asked before every remapped group and before the keys.
+    /// `typed` turns true once a part of the text may have gone in.
     fn type_keysyms(
         &self,
         keysyms: &[Keysym],
         spare: &[Keycode],
+        typed: &Cell<bool>,
         should_continue: &dyn Fn() -> bool,
     ) -> Result<(), PlatformError> {
         for batch in keysym_batches(keysyms, spare.len()) {
             if !should_continue() {
-                return Err(PlatformError::FocusChanged);
+                return Err(PlatformError::FocusChanged { partly_in: typed.get() });
             }
             let mut lent: Vec<(Keysym, Keycode)> = Vec::new();
             let mut guard = LentKeys { keyboard: self, codes: Vec::new() };
@@ -138,8 +140,9 @@ impl Keyboard {
             self.sync()?;
             thread::sleep(MAPPING_SETTLE);
             if !should_continue() {
-                return Err(PlatformError::FocusChanged);
+                return Err(PlatformError::FocusChanged { partly_in: typed.get() });
             }
+            typed.set(true);
             for k in &batch {
                 if let Some((_, code)) = lent.iter().find(|(s, _)| s == k) {
                     self.tap(*code)?;
@@ -157,17 +160,19 @@ impl Keyboard {
         &self,
         keysym: Keysym,
         spare: &[Keycode],
+        typed: &Cell<bool>,
         should_continue: &dyn Fn() -> bool,
     ) -> Result<(), PlatformError> {
         if !should_continue() {
-            return Err(PlatformError::FocusChanged);
+            return Err(PlatformError::FocusChanged { partly_in: typed.get() });
         }
         match self.keycode_for(keysym) {
             Some(code) => {
+                typed.set(true);
                 self.tap(code)?;
                 self.sync()
             }
-            None => self.type_keysyms(&[keysym], spare, should_continue),
+            None => self.type_keysyms(&[keysym], spare, typed, should_continue),
         }
     }
 
@@ -194,14 +199,16 @@ fn window_is_terminal(conn: &RustConnection, root: Window, active_atom: u32) -> 
     is_terminal_wm_class(&text)
 }
 
-pub fn type_text(text: &str, should_continue: &dyn Fn() -> bool) -> Result<(), PlatformError> {
+/// Types the text. `typed` turns true once a part of it may have gone in, for the caller to see
+/// when this fails.
+pub fn type_text(text: &str, typed: &Cell<bool>, should_continue: &dyn Fn() -> bool) -> Result<(), PlatformError> {
     let kb = Keyboard::open()?;
     let spare = kb.spare_keycodes();
     if spare.is_empty() {
         return Err(err("no free key to lend on this keyboard"));
     }
     if !should_continue() {
-        return Err(PlatformError::FocusChanged);
+        return Err(PlatformError::FocusChanged { partly_in: false });
     }
     let mut run: Vec<Keysym> = Vec::new();
     let mut chars = text.chars().peekable();
@@ -218,23 +225,24 @@ pub fn type_text(text: &str, should_continue: &dyn Fn() -> bool) -> Result<(), P
         };
         match named {
             Some(keysym) => {
-                kb.type_keysyms(&std::mem::take(&mut run), &spare, should_continue)?;
-                kb.press_named(keysym, &spare, should_continue)?;
+                kb.type_keysyms(&std::mem::take(&mut run), &spare, typed, should_continue)?;
+                kb.press_named(keysym, &spare, typed, should_continue)?;
             }
             None => run.push(keysym_for(c)),
         }
     }
-    kb.type_keysyms(&run, &spare, should_continue)?;
+    kb.type_keysyms(&run, &spare, typed, should_continue)?;
     if should_continue() {
         Ok(())
     } else {
-        Err(PlatformError::FocusChanged)
+        Err(PlatformError::FocusChanged { partly_in: typed.get() })
     }
 }
 
-pub fn paste_text(text: &str, should_continue: &dyn Fn() -> bool) -> Result<(), PlatformError> {
+/// Pastes the text. `typed`: a part of it may have gone in already, by typing that failed.
+pub fn paste_text(text: &str, typed: bool, should_continue: &dyn Fn() -> bool) -> Result<(), PlatformError> {
     if !should_continue() {
-        return Err(PlatformError::FocusChanged);
+        return Err(PlatformError::FocusChanged { partly_in: typed });
     }
     let kb = Keyboard::open()?;
     let (Some(ctrl), Some(v)) = (kb.keycode_for(XK_CONTROL_L), kb.keycode_for(XK_V)) else {
@@ -254,7 +262,7 @@ pub fn paste_text(text: &str, should_continue: &dyn Fn() -> bool) -> Result<(), 
                 let _ = clipboard.clear();
             }
         }
-        return Err(PlatformError::FocusChanged);
+        return Err(PlatformError::FocusChanged { partly_in: typed });
     }
     kb.key(ctrl, true)?;
     if let Some(s) = shift {
@@ -328,14 +336,15 @@ pub fn inject_guarded(
     should_continue: &dyn Fn() -> bool,
 ) -> Result<InjectOutcome, PlatformError> {
     if method == InjectMethod::Paste {
-        return paste_text(text, should_continue).map(|()| InjectOutcome::Pasted);
+        return paste_text(text, false, should_continue).map(|()| InjectOutcome::Pasted);
     }
-    match type_text(text, should_continue) {
+    let typed = Cell::new(false);
+    match type_text(text, &typed, should_continue) {
         Ok(()) => Ok(InjectOutcome::Typed),
-        Err(PlatformError::FocusChanged) => Err(PlatformError::FocusChanged),
+        Err(e @ PlatformError::FocusChanged { .. }) => Err(e),
         Err(e) if method == InjectMethod::Auto => {
             tracing::info!(error = %e, "typing failed; pasting instead");
-            paste_text(text, should_continue).map(|()| InjectOutcome::Pasted)
+            paste_text(text, typed.get(), should_continue).map(|()| InjectOutcome::Pasted)
         }
         Err(e) => Err(e),
     }

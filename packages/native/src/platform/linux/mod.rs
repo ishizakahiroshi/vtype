@@ -19,8 +19,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::{FieldInfo, IconState, InjectOutcome, Platform, PlatformError, PlatformEvent, TrayState, MESSAGE_LINES};
-use crate::config::InjectMethod;
-use crate::linux_setup::{current_session, resolve_x11_text_field, Session};
+use crate::config::{InjectMethod, TerminalNewlines};
+use crate::linux_setup::{current_session, resolve_x11_field, Session};
 
 pub struct LinuxPlatform {
     shared: Arc<ui::Shared>,
@@ -77,7 +77,7 @@ impl Platform for LinuxPlatform {
         match self.session {
             Session::X11 => x11::inject(text, method),
             Session::Wayland => {
-                let mut routes = wayland::Routes { terminal: self.focus.is_terminal() };
+                let mut routes = wayland::Routes { focus: &self.focus };
                 let result = crate::wayland_inject::inject_wayland(text, &mut routes);
                 self.note("wayland_inject", result.trail);
                 result.outcome
@@ -90,18 +90,20 @@ impl Platform for LinuxPlatform {
         &self,
         text: &str,
         method: InjectMethod,
+        newlines: TerminalNewlines,
         should_continue: &dyn Fn() -> bool,
     ) -> Result<InjectOutcome, PlatformError> {
         if !should_continue() {
-            return Err(PlatformError::FocusChanged);
+            return Err(PlatformError::FocusChanged { partly_in: false });
         }
         match self.session {
             Session::X11 => x11::inject_guarded(text, method, should_continue),
             Session::Wayland => {
                 // The portal paste is one short chord. ydotool types as one external command and
                 // cannot yet be interrupted mid-text, so it is checked before it starts.
-                let mut routes = wayland::Routes { terminal: self.focus.is_terminal() };
-                let result = crate::wayland_inject::inject_wayland_guarded(text, &mut routes, should_continue);
+                let mut routes = wayland::Routes { focus: &self.focus };
+                let result =
+                    crate::wayland_inject::inject_wayland_guarded(text, newlines, &mut routes, should_continue);
                 self.note("wayland_inject", result.trail);
                 result.outcome
             }
@@ -135,9 +137,9 @@ impl Platform for LinuxPlatform {
     }
 
     fn focused_field(&self) -> FieldInfo {
-        let mut field = self.focus.field();
+        let field = self.focus.field();
         if self.session == Session::X11 {
-            field.is_text_field = resolve_x11_text_field(field.is_text_field, x11::active_window_is_terminal());
+            return resolve_x11_field(field, x11::active_window_is_terminal());
         }
         field
     }

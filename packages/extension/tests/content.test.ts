@@ -1212,6 +1212,23 @@ describe("[C7g] which fields get a mic", () => {
     expect(hasMicFor(s, FIELD_A)).toBe(true);
   });
 
+  it("[2] a one-time code field gets none, also when the page marks it as one later", async () => {
+    const { s, fields } = startOn(
+      `<input id="a" type="text"><input id="otp" type="text" autocomplete="one-time-code"><input id="card" type="text" autocomplete="cc-number">`,
+      { a: FIELD_A, otp: FIELD_B, card: FIELD_C },
+    );
+    expect(shownBoxes(s)).toHaveLength(2);
+    expect(hasMicFor(s, FIELD_B)).toBe(false);
+    expect(hasMicFor(s, FIELD_C)).toBe(true);
+
+    fields.a?.setAttribute("autocomplete", "section-login one-time-code");
+    await Promise.resolve(); // MutationObserver callbacks are microtasks
+    vi.advanceTimersByTime(RESCAN_DELAY_MS);
+    nextFrames();
+    expect(shownBoxes(s)).toHaveLength(1);
+    expect(hasMicFor(s, FIELD_A)).toBe(false);
+  });
+
   it("[2] a field too small for a mic gets none", () => {
     const { s } = startOn(`<input id="a" type="text"><input id="tiny" type="text">`, {
       a: FIELD_A,

@@ -2,6 +2,7 @@
 //! units each, or the clipboard and Cmd+V. The caller has checked the Accessibility permission;
 //! without it macOS drops these events without saying so.
 
+use std::cell::Cell;
 use std::thread;
 use std::time::Duration;
 
@@ -69,13 +70,15 @@ fn press(key: CGKeyCode, text: Option<&[u16]>, flags: CGEventFlags) -> bool {
 }
 
 /// Types the text one event at a time, checking before each event that insertion should still
-/// continue. macOS does not report whether an app took the events.
-pub fn type_text(text: &str, should_continue: &dyn Fn() -> bool) -> Result<(), PlatformError> {
+/// continue. macOS does not report whether an app took the events. `typed` turns true once a part
+/// of the text may have gone in, for the caller to see when this fails.
+pub fn type_text(text: &str, typed: &Cell<bool>, should_continue: &dyn Fn() -> bool) -> Result<(), PlatformError> {
     let none = CGEventFlags(0);
     for step in key_steps(text, MAC_MAX_UNITS) {
         if !should_continue() {
-            return Err(PlatformError::FocusChanged);
+            return Err(PlatformError::FocusChanged { partly_in: typed.get() });
         }
+        typed.set(true);
         let ok = match &step {
             KeyStep::Text(units) => press(0, Some(units), none),
             KeyStep::Enter => press(KEY_RETURN, None, none),
@@ -88,7 +91,7 @@ pub fn type_text(text: &str, should_continue: &dyn Fn() -> bool) -> Result<(), P
     if should_continue() {
         Ok(())
     } else {
-        Err(PlatformError::FocusChanged)
+        Err(PlatformError::FocusChanged { partly_in: typed.get() })
     }
 }
 
@@ -115,10 +118,11 @@ fn restore_clipboard(clipboard: &mut arboard::Clipboard, previous: PreviousClipb
 }
 
 /// Puts the text on the clipboard, presses Cmd+V, and brings back what was there (text or image;
-/// cleared if it held neither, so typed voice text does not linger on the clipboard).
-pub fn paste_text(text: &str, should_continue: &dyn Fn() -> bool) -> Result<(), PlatformError> {
+/// cleared if it held neither, so typed voice text does not linger on the clipboard). `typed`: a
+/// part of the text may have gone in already, by typing that failed.
+pub fn paste_text(text: &str, typed: bool, should_continue: &dyn Fn() -> bool) -> Result<(), PlatformError> {
     if !should_continue() {
-        return Err(PlatformError::FocusChanged);
+        return Err(PlatformError::FocusChanged { partly_in: typed });
     }
     let mut clipboard = arboard::Clipboard::new().map_err(PlatformError::failed)?;
     let previous = match clipboard.get_text() {
@@ -135,7 +139,7 @@ pub fn paste_text(text: &str, should_continue: &dyn Fn() -> bool) -> Result<(), 
     system::copy_text_private(text)?;
     if !should_continue() {
         restore_clipboard(&mut clipboard, previous);
-        return Err(PlatformError::FocusChanged);
+        return Err(PlatformError::FocusChanged { partly_in: typed });
     }
     let pressed = press(KEY_V, None, CGEventFlags::MaskCommand);
     thread::sleep(PASTE_RESTORE_DELAY);
@@ -157,15 +161,16 @@ pub fn inject_guarded(
     should_continue: &dyn Fn() -> bool,
 ) -> Result<InjectOutcome, PlatformError> {
     if method == InjectMethod::Paste {
-        return paste_text(text, should_continue).map(|()| InjectOutcome::Pasted);
+        return paste_text(text, false, should_continue).map(|()| InjectOutcome::Pasted);
     }
-    match type_text(text, should_continue) {
+    let typed = Cell::new(false);
+    match type_text(text, &typed, should_continue) {
         Ok(()) => return Ok(InjectOutcome::Typed),
-        Err(PlatformError::FocusChanged) => return Err(PlatformError::FocusChanged),
+        Err(e @ PlatformError::FocusChanged { .. }) => return Err(e),
         Err(e) if method != InjectMethod::Auto => return Err(e),
         Err(e) => {
             tracing::info!(error = %e, "typing failed; pasting instead");
         }
     }
-    paste_text(text, should_continue).map(|()| InjectOutcome::Pasted)
+    paste_text(text, typed.get(), should_continue).map(|()| InjectOutcome::Pasted)
 }

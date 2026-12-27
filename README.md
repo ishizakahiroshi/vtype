@@ -70,7 +70,8 @@ Step-by-step instructions, and what to check once it is loaded, are in
 - Writing waits while a Japanese IME composition is in progress
 - Drag the mic aside where it collides with a button of the site's own; it stays where you put it
 - Switch vtype off per site from the toolbar icon, and manage that list on the settings page
-- No mic on password fields, nor on read-only or disabled ones
+- No mic on password fields and on fields the site marks for a one-time code, nor on read-only or
+  disabled ones
 - An opt-in diagnostic log for when a recording behaves oddly: timings and counts, never words
 - English and Japanese, following the browser's language. Another language is one file:
   see [adding a language](packages/extension/README.md#adding-a-language)
@@ -95,7 +96,8 @@ vtype desktop is out. Pick one way for your system:
   `npm i -g @ishizakahiroshi/vtype`, or the `macos-universal` tar.gz from GitHub Releases.
 - **Linux** (x64): on Debian and Ubuntu, the `.deb` from GitHub Releases
   (`sudo apt install ./vtype_*_amd64.deb`); elsewhere, `npm i -g @ishizakahiroshi/vtype` or the
-  `linux-x64` tar.gz.
+  `linux-x64` tar.gz. All of them need glibc 2.39 or newer, which Ubuntu 24.04 and Debian 13 have
+  and Ubuntu 22.04 and Debian 12 do not.
 
 What differs between them:
 
@@ -124,7 +126,8 @@ please tell me in an [issue](https://github.com/ishizakahiroshi/vtype/issues).
 - Templates: the button at the mic's top left lists saved texts and puts in the one you choose;
   select text in any app and right-click the mic to save it as one
 - Words said while no text field has the cursor are not typed into whatever is in front: they
-  wait in a bubble above the mic, with **Copy** and **Insert** (click a field, then Insert)
+  wait in a bubble above the mic, with **Copy** and **Insert** (click a field, then Insert).
+  So do words whose field you left at the moment they were to go in, when none of them went in
 - Nothing is typed into password fields (on Linux, wherever the desktop's accessibility service
   can tell that it is one). Where the system cannot say what kind of field it is, and in
   password prompts inside a terminal, vtype cannot tell and types
@@ -137,7 +140,7 @@ please tell me in an [issue](https://github.com/ishizakahiroshi/vtype/issues).
    (`./vtype` in the unpacked folder for the tar.gz). From the `.deb`: it starts at your next
    sign-in, or run `vtype`. Starting it again while it runs opens the settings page.
 2. Press the shortcut (or the mic icon). A small Chrome window opens once: read what vtype sends
-   where, press **Agree and start**, and allow the microphone. The window then closes itself, and
+   where and press **Agree and start** (if Chrome asks for the microphone, allow it). The window then closes itself, and
    from then on Chrome runs off screen.
 3. The same window has **Start vtype when you sign in**, ticked to begin with. Leave it ticked and
    vtype starts with the OS from then on; clear it and it does not (the Store and `.deb` packages
@@ -184,8 +187,11 @@ itself); a shortcut of your own under **Settings > Keyboard > Custom Shortcuts**
 - Linux on Wayland: apps may not send keystrokes, so vtype asks through the desktop's remote
   desktop portal (the desktop asks you to allow it), then tries `ydotool` (English letters only),
   and otherwise puts the
-  text on the clipboard and tells you to paste it. There is no floating mic icon on Wayland; use
-  the top bar icon.
+  text on the clipboard and tells you to paste it. Text with line breaks goes through `ydotool`
+  only when the desktop's accessibility service says that the cursor is in a text field, because
+  in a terminal a line break runs the command line; otherwise it is left on the clipboard too
+  (unless **Line breaks into terminals** on the settings page is set to **Allow them**). There is
+  no floating mic icon on Wayland; use the top bar icon.
 
 ## Reporting a problem
 

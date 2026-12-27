@@ -274,6 +274,11 @@ describe("[4] a field that disappeared gets nothing; the text stays in the panel
     expect(s.controller.pendingText).toBe("waiting text");
     expect(pick(root(s), ".message").textContent).toContain("IME");
     field.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, composed: true }));
+    field.value = "確定";
+    field.select();
+    await pressMic(s);
+    expect(field.value).toBe("確定");
+    expect(s.controller.pendingText).toBe("waiting text");
   });
 
   it("[C7d 5] a composition that ends in time lets the text through", async () => {
@@ -377,6 +382,211 @@ describe("[C8 0/0b] the send button interrupts recognition", () => {
     });
     return order;
   }
+
+  async function recordInForm(tag: "input" | "textarea") {
+    const s = start();
+    const form = pick<HTMLFormElement>(mount('<form id="form"></form>'), "#form");
+    const field = form.appendChild(document.createElement(tag));
+    field.focus();
+    const sr = await beginRecording(s);
+    return { s, field, sr, order: traceOrder(field, form) };
+  }
+
+  async function keepAfterEdit() {
+    const { s, field, sr, order } = await recordInForm("input");
+    field.value = "typed ";
+    field.setSelectionRange(6, 6);
+    sr.fireResult("kept", true);
+    await flush(vi);
+    await pressMic(s);
+    expect(s.controller.pendingText).toBe("kept");
+    order.length = 0;
+    return { s, field, order };
+  }
+
+  async function resumeWithKept() {
+    const { s, field, order } = await keepAfterEdit();
+    await beginRecording(s);
+    const sessionId = s.controller.sessionId;
+    // Deliver in one turn without the fake bus's intervening microtasks.
+    function emit(event: object) {
+      for (const receive of hub.contentListeners.get("1:0") ?? []) {
+        receive({ target: "content", type: "session-event", sessionId, event });
+      }
+    }
+    function result(transcript: string, isFinal = true) {
+      emit({ kind: "result", transcript, isFinal, recognitionId: 1, isCurrent: true });
+    }
+    return { s, field, order, emit, result };
+  }
+
+  it.each([false, true])("carries kept text once across consecutive finals (IME: %s)", async (ime) => {
+    const { s, field, order, result } = await resumeWithKept();
+    if (ime) field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    result("one");
+    result("two");
+    result("three");
+    pick<HTMLButtonElement>(root(s), ".send").click();
+    if (ime) {
+      await flush(vi);
+      expect(order).toEqual(["stop"]);
+      field.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    }
+    await flush(vi, 10);
+    expect(field.value).toBe("typed kept one two three");
+    expect(s.controller.pendingText).toBe("");
+    expect(order.filter((item) => item === "submit")).toHaveLength(1);
+    expect(order.at(-1)).toBe("submit");
+  });
+
+  it.each([".record", ".send"])("keeps the prefix and latest interim on %s", async (button) => {
+    const { s, field, order, result } = await resumeWithKept();
+    result("old", false);
+    result("latest", false);
+    pick<HTMLButtonElement>(root(s), button).click();
+    await flush(vi);
+    expect(field.value).toBe("typed kept latest");
+    expect(s.controller.pendingText).toBe("");
+    expect(order.includes("submit")).toBe(button === ".send");
+  });
+
+  it.each(["edit", "timeout", "abort"] as const)("preserves all waiting finals on %s", async (end) => {
+    const { s, field, order, emit, result } = await resumeWithKept();
+    field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    result("draft", false);
+    result("one");
+    result("two");
+    if (end === "abort") emit({ kind: "ended", reason: "aborted" });
+    else pick<HTMLButtonElement>(root(s), ".send").click();
+    if (end === "edit") {
+      field.value = "changed";
+      field.select();
+      field.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    }
+    await flush(vi, end === "timeout" ? COMPOSITION_TIMEOUT_MS + 10 : 10);
+    expect(s.controller.phase).toBe("idle");
+    expect(s.controller.pendingText).toBe("kept one two");
+    expect(transcriptText(s)).toBe("kept one two");
+    expect(order).not.toContain("submit");
+    if (end === "abort") {
+      const next = await beginRecording(s);
+      result("stale");
+      next.fireResult("fresh", true);
+      await flush(vi);
+    }
+    if (end !== "edit") field.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    await flush(vi, 10);
+    const expected = { edit: "changed", timeout: "typed ", abort: "typed kept one two fresh" };
+    expect(field.value).toBe(expected[end]);
+  });
+
+  it("does not replay a completed write when interrupted in the same turn", async () => {
+    const { s, field, emit, result } = await resumeWithKept();
+    result("one");
+    result("two");
+    emit({ kind: "ended", reason: "aborted" });
+    await flush(vi);
+    expect([field.value, s.controller.pendingText].filter(Boolean).join(" ")).toBe("typed kept one two");
+  });
+
+  it("protects edits made during an IME wait after showing an interim", async () => {
+    const { s, field, order, result } = await resumeWithKept();
+    result("preview", false);
+    await flush(vi);
+    field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    result("one");
+    result("two");
+    pick<HTMLButtonElement>(root(s), ".send").click();
+    field.value = "typed kept manual";
+    field.setSelectionRange(11, 17);
+    field.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    await flush(vi, 10);
+    expect(field.value).toBe("typed kept manual");
+    expect(s.controller.pendingText).toBe("one two");
+    expect(order).not.toContain("submit");
+  });
+
+  it("rechecks a manual edit before draining the next final", async () => {
+    const { s, field, order, result } = await resumeWithKept();
+    result("one");
+    result("two");
+    expect(field.value).toBe("typed kept one");
+    field.value += " manual";
+    field.select();
+    pick<HTMLButtonElement>(root(s), ".send").click();
+    await flush(vi);
+    expect(field.value).toBe("typed kept one manual");
+    expect(s.controller.pendingText).toBe("two");
+    expect(order).not.toContain("submit");
+  });
+
+  it.each([false, true])("only one idle send can consume kept text (edit: %s)", async (edit) => {
+    const { s, field, order } = await keepAfterEdit();
+    field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    const send = pick<HTMLButtonElement>(root(s), ".send");
+    send.click();
+    send.click();
+    await flush(vi);
+    if (edit) field.value = "changed";
+    field.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    await flush(vi, 10);
+    expect(field.value).toBe(edit ? "changed" : "typed kept");
+    expect(s.controller.pendingText).toBe(edit ? "kept" : "");
+    expect(order).toEqual(edit ? [] : ["insert", "submit"]);
+  });
+
+  it.each([".record", ".send"])("keeps finals in the panel on %s after a manual edit", async (button) => {
+    const { s, field, sr, order } = await recordInForm("input");
+    field.value = "typed ";
+    field.setSelectionRange(0, 5);
+    sr.fireResult("one", true);
+    sr.fireResult("two", true);
+    await flush(vi);
+    pick<HTMLButtonElement>(root(s), button).click();
+    await flush(vi);
+    expect(field.value).toBe("typed ");
+    expect(order).toEqual(["stop"]);
+    expect(s.controller.phase).toBe("idle");
+    expect(s.controller.pendingText).toBe("one two");
+
+    field.setSelectionRange(field.value.length, field.value.length);
+    const next = await beginRecording(s);
+    next.fireResult("three", true);
+    await flush(vi);
+    expect(field.value).toBe("typed one two three");
+    expect(s.controller.pendingText).toBe("");
+  });
+
+  it("does not submit or overwrite an IME commit while send waits for results", async () => {
+    const { s, field, sr, order } = await recordInForm("textarea");
+    field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    sr.fireResult("one", true);
+    sr.fireResult("two", true);
+    await flush(vi);
+    pick<HTMLButtonElement>(root(s), ".send").click();
+    await flush(vi);
+    expect(order).toEqual(["stop"]);
+    expect(s.anchor.ui?.state).toBe("processing");
+    field.value = "確定";
+    field.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    await flush(vi, 10);
+    expect(order).toEqual(["stop"]);
+    expect(field.value).toBe("確定");
+    expect(s.controller.pendingText).toBe("one two");
+    expect(s.controller.phase).toBe("idle");
+  });
+
+  it("[0b] does not submit a composing field when an interim times out", async () => {
+    const { s, field, sr, order } = await recordInForm("input");
+    field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    sr.fireResult("guess", false);
+    await flush(vi);
+    pick<HTMLButtonElement>(root(s), ".send").click();
+    await flush(vi, COMPOSITION_TIMEOUT_MS + 100);
+    expect(order).toEqual(["stop"]);
+    expect(s.controller.phase).toBe("idle");
+    field.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+  });
 
   it("[0] stops recognition and then submits; the text is already in the field (C7d)", async () => {
     const s = start();

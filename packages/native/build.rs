@@ -129,6 +129,10 @@ fn collect_files(root: &Path, dir: &Path, files: &mut Vec<(String, PathBuf)>) {
     let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()));
     for entry in entries.flatten() {
         let path = entry.path();
+        // The extension's build writes plain files. A link would compile in whatever it points at.
+        if entry.file_type().is_ok_and(|t| t.is_symlink()) {
+            panic!("{} is a link; run `pnpm -r build` at the repository root again", path.display());
+        }
         if path.is_dir() {
             collect_files(root, &path, files);
         } else {

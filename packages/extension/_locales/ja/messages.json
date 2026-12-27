@@ -392,8 +392,8 @@
     "description": "Desktop app: the clear button did nothing because the focus is not in a text field (or is in a password field)"
   },
   "native_keptCaption": {
-    "message": "入力欄にカーソルがなかったので、ここに残しました",
-    "description": "Desktop app: first line of the bubble that keeps the words said while no text field had the focus"
+    "message": "入力欄にカーソルがなかったか、入力先が変わったので、ここに残しました",
+    "description": "Desktop app: first line of the bubble that keeps the words said while no text field had the focus, and the words that did not go in because the focus moved to another field"
   },
   "native_keptCopy": {
     "message": "コピー",
@@ -419,8 +419,16 @@
     "description": "Desktop app: shown above the mic icon while it waits (up to 10 seconds) for the extension in Chrome"
   },
   "native_notifyPasteManually": {
-    "message": "文字をクリップボードに入れました。Ctrl+V で貼り付けてください。",
-    "description": "Desktop app: notification when the text could only be put on the clipboard"
+    "message": "文字をクリップボードに入れました。{key} で貼り付けてください。",
+    "description": "Desktop app: notification when the text could only be put on the clipboard. {key} is the paste shortcut, Ctrl+V or ⌘+V"
+  },
+  "native_pageOpensOnce": {
+    "message": "このページは 1 回しか開けません。この窓を閉じて、vtype のメニューの「設定を開く」を選んでください。",
+    "description": "Desktop app: shown in the settings window instead of the page when the user reloads it. The words in quotes are native_trayOpenSettings"
+  },
+  "native_speechPageOpensOnce": {
+    "message": "このページは 1 回しか開けません。この窓を閉じて、ショートカットかマイクのアイコンをもう一度押してください。",
+    "description": "Desktop app: shown in the first-run window (consent and microphone) instead of the page when the user reloads it. Pressing again opens that window anew"
   },
   "native_notifyPasswordField": {
     "message": "パスワード欄が前面にあるため、入力しませんでした。",
@@ -429,6 +437,10 @@
   "native_notifyFocusChanged": {
     "message": "入力先が変わったため、途中で入力を止めました。",
     "description": "Desktop app: notification when vtype stopped inserting recognized text because the focus moved while it was typing"
+  },
+  "native_notifyFocusChangedKept": {
+    "message": "入力する前に入力先が変わりました。話した言葉は、録音が終わるとマイクの上に出ます。",
+    "description": "Desktop app: message during a recording when the focus moved before any of the recognized text went in. The text is kept, and shows in the kept words' bubble after the recording"
   },
   "native_notifyTerminalNewlines": {
     "message": "端末への改行入力がオフのため、入力しませんでした。設定で許可できます。",

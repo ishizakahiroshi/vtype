@@ -115,7 +115,9 @@ In the list below, "the mic" is the small, faint mic icon that appears next to t
 5. Pressing on the mic or the panel does not move focus out of the field (the caret stays).
 6. Click the password field: no mic at all. If the form has a "show password" button,
    press it and focus the revealed field: still no mic (fields marked
-   `autocomplete="current-password"` / `"new-password"` are excluded).
+   `autocomplete="current-password"` / `"new-password"` are excluded). A field marked
+   `autocomplete="one-time-code"` (also among other words) gets no mic either; a card number
+   field does.
 7. Read-only and disabled fields get no mic.
 8. Click empty page space: the mic disappears. Switch to another window and back: the
    mic is still next to the field.
@@ -212,8 +214,8 @@ can be dragged aside, and where it was put is remembered for that site.
 34. Scroll: mics appear on the fields that come into view and go from the ones that leave.
     On a page with very many fields, only the first dozen have one; move the mouse over a
     field further down and it gets one too.
-35. Password, read-only and disabled fields still have no mic (item 6 above), and neither do
-    fields too small to hang one on (a two-character cell in a grid).
+35. Password, one-time code, read-only and disabled fields still have no mic (item 6 above), and
+    neither do fields too small to hang one on (a two-character cell in a grid).
 36. Press the mic of a field you have **not** clicked, one that already has text in it: the
     caret goes to the end of that text and what you say is added there. Nothing is pushed in
     front of what was already written, and the page does not jump.
@@ -281,7 +283,7 @@ Stop the server with Ctrl+C.
 - Targets: `input` of type `text` / `search` / `email` / `url` / `tel` (a missing or unknown
   type counts as `text`), `textarea`, and `contenteditable` elements, including inside open
   shadow roots. Password inputs are excluded by an allowlist of input types, not a denylist.
-  Read-only and disabled fields are excluded.
+  Fields marked `autocomplete="one-time-code"`, read-only fields and disabled fields are excluded.
 - Frames: the content script runs in every frame (`all_frames`), so fields inside iframes get
   their own mic inside that frame.
 - Settings, in `chrome.storage.sync`: `trigger` (`"click"` or `"hover"`: what starts

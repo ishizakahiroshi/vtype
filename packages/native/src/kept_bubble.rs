@@ -1,7 +1,7 @@
-//! The bubble that keeps words which did not go in because no text field had the focus (plan
-//! C11): where its parts go and what a click hits, the same on every system. Each system measures
-//! and draws the text itself (GDI, AppKit, GTK) and asks `layout` where everything goes; the
-//! background and the buttons are `icon_draw::draw_kept`.
+//! The bubble that keeps words which did not go in because no text field had the focus, or because
+//! it moved just before (plan C11): where its parts go and what a click hits, the same on every
+//! system. Each system measures and draws the text itself (GDI, AppKit, GTK) and asks `layout`
+//! where everything goes; the background and the buttons are `icon_draw::draw_kept`.
 //!
 //! Units are the system's: pixels at 100 % on Windows and GTK, points on macOS. The drawing is
 //! scaled to the screen.

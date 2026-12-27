@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub use crate::beside_field::{Anchor, FieldProbe};
-use crate::config::{BesideFieldConfig, InjectMethod};
+use crate::config::{BesideFieldConfig, InjectMethod, TerminalNewlines};
 pub use crate::field_check::FieldCheck;
 pub use crate::kept_bubble::KeptButton;
 pub use crate::overlay_logic::{MicButton, MicPart};
@@ -37,9 +37,10 @@ pub enum PlatformError {
     #[error("{0}")]
     Failed(String),
     /// The focused element changed while text was being inserted; continuing could put the rest
-    /// into a credential prompt or another app.
+    /// into a credential prompt or another app. With `partly_in`, some of the text went into the
+    /// first field before that: all of it put in again later would double its beginning.
     #[error("the focused field changed during input")]
-    FocusChanged,
+    FocusChanged { partly_in: bool },
 }
 
 impl PlatformError {
@@ -170,6 +171,9 @@ pub struct FieldInfo {
     /// Opaque identity of the focused element, when the OS has one stable enough to compare during
     /// one insertion. Never the element's name or text.
     pub focus_key: Option<String>,
+    /// Where the element is, only when `focus_key` is not an id of its own (macOS): the key is then
+    /// the same for fields one above the other, and this tells them apart.
+    pub focus_bounds: Option<Rect>,
     /// The focused element or foreground app is a terminal emulator, as far as the OS tells.
     pub is_terminal: bool,
 }
@@ -202,10 +206,13 @@ pub trait Platform: Send + Sync {
     fn inject_text(&self, text: &str, method: InjectMethod) -> Result<InjectOutcome, PlatformError>;
     /// Type or paste text, asking `should_continue` whether the foreground target is unchanged
     /// before long or irreversible parts. Platforms that do not override this cannot re-check.
+    /// The daemon refuses line breaks where `focused_field` says terminal; `newlines` is that
+    /// setting, for a system that cannot always tell (Wayland).
     fn inject_text_guarded(
         &self,
         text: &str,
         method: InjectMethod,
+        _newlines: TerminalNewlines,
         _should_continue: &dyn Fn() -> bool,
     ) -> Result<InjectOutcome, PlatformError> {
         self.inject_text(text, method)
@@ -248,10 +255,11 @@ pub trait Platform: Send + Sync {
     fn keeps_words(&self) -> bool {
         false
     }
-    /// Words that did not go in because no text field had the focus (plan C11), in the bubble
-    /// above the floating mic with "Copy", "Insert" and ✕ (`PlatformEvent::KeptButton`), until
-    /// `None` takes them away. Live text and messages cover them while they show, and the words
-    /// come back after. Called again, it shows them where the mic is now.
+    /// Words that did not go in because no text field had the focus, or because it moved just
+    /// before (plan C11), in the bubble above the floating mic with "Copy", "Insert" and ✕
+    /// (`PlatformEvent::KeptButton`), until `None` takes them away. Live text and messages cover
+    /// them while they show, and the words come back after. Called again, it shows them where the
+    /// mic is now.
     fn show_kept(&self, _text: Option<&str>) {}
     /// Whether vtype starts at sign-in, as the OS has it.
     fn autostart(&self) -> Result<Autostart, PlatformError>;

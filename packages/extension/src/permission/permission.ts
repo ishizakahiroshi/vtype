@@ -8,7 +8,7 @@
 //
 // Text comes from `_locales/` through shared/i18n (one file per language).
 
-import { translator } from "../shared/i18n";
+import { pageLang, translator } from "../shared/i18n";
 
 type GetUserMedia = (constraints: MediaStreamConstraints) => Promise<MediaStream>;
 
@@ -36,6 +36,7 @@ export function initPermissionPage(options: PermissionPageOptions = {}): void {
     options.queryMicrophone ??
     (async () => (await nav.permissions.query({ name: "microphone" as PermissionName })).state);
 
+  doc.documentElement.lang = pageLang(options.language ?? nav?.language);
   doc.title = t("permissionTitle");
   setText(doc, "title", t("permissionTitle"));
   setText(doc, "lead", t("permissionLead"));

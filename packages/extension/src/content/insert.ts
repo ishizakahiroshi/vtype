@@ -287,7 +287,7 @@ function insertWithRange(host: HTMLElement, sel: Selection | null, text: string)
 // the document and would fight DOM surgery. Only when execCommand is unavailable or refuses is
 // a Range used.
 
-export type LiveInsertFailure = "disconnected" | "not-a-target" | "composition-timeout" | "ended";
+export type LiveInsertFailure = "disconnected" | "not-a-target" | "composition-timeout" | "field-changed" | "ended";
 export type LiveResult = { ok: true } | { ok: false; reason: LiveInsertFailure };
 
 export interface LiveInsert {
@@ -301,7 +301,7 @@ export interface LiveInsert {
   /** Show `interim` as the not-yet-final tail, replacing the previous one. */
   update(interim: string): Promise<LiveResult>;
   /** Keep `segment` in the field for good; later interim text goes after it. */
-  commit(segment: string): Promise<LiveResult>;
+  commit(segment: string, onCommit?: () => void): Promise<LiveResult>;
   /** Take the field as it is now as the new starting point (after × emptied it, or the user typed). */
   resync(): void;
   /** Stop writing. The text written so far stays in the field. */
@@ -367,7 +367,10 @@ function selectBefore(host: HTMLElement, sel: Selection, count: number): boolean
   return true;
 }
 
-export function beginLiveInsert(field: Element, options: InsertOptions = {}): LiveInsert {
+export function beginLiveInsert(
+  field: Element,
+  options: InsertOptions & { protectEdits?: boolean } = {},
+): LiveInsert {
   startCompositionTracking(field.ownerDocument);
   const timeoutMs = options.compositionTimeoutMs ?? COMPOSITION_TIMEOUT_MS;
   let active = true;
@@ -378,6 +381,17 @@ export function beginLiveInsert(field: Element, options: InsertOptions = {}): Li
     : { kind: "editable", interimLength: 0, caretNode: null, caretOffset: 0 };
   /** The value this session wrote last, to notice edits made by anyone else. */
   let lastWritten: string | null = null;
+  let matchesField: (() => boolean) | null = null;
+  let waitedForIme = false;
+
+  function remember(field: TextControl, value: string): void {
+    const { selectionStart, selectionEnd, selectionDirection } = field;
+    matchesField = () =>
+      readNativeValue(field) === value &&
+      field.selectionStart === selectionStart &&
+      field.selectionEnd === selectionEnd &&
+      field.selectionDirection === selectionDirection;
+  }
 
   function anchorNow(): void {
     lastWritten = null;
@@ -386,6 +400,7 @@ export function beginLiveInsert(field: Element, options: InsertOptions = {}): Li
       const start = field.selectionStart ?? value.length;
       const end = field.selectionEnd ?? start;
       anchor = { kind: "text-control", prefix: value.slice(0, start), suffix: value.slice(end) };
+      remember(field, value);
     } else {
       anchor = { kind: "editable", interimLength: 0, caretNode: null, caretOffset: 0 };
     }
@@ -412,6 +427,7 @@ export function beginLiveInsert(field: Element, options: InsertOptions = {}): Li
     } catch {
       // input types without a selection API
     }
+    remember(field, next);
   }
 
   function writeEditable(text: string): void {
@@ -452,6 +468,10 @@ export function beginLiveInsert(field: Element, options: InsertOptions = {}): Li
   }
 
   function refusal(): LiveResult | null {
+    if (!active) {
+      interim = "";
+      return { ok: false, reason: "ended" };
+    }
     if (!field.isConnected) {
       active = false;
       return { ok: false, reason: "disconnected" };
@@ -470,20 +490,24 @@ export function beginLiveInsert(field: Element, options: InsertOptions = {}): Li
   function apply(deadline: number): LiveResult | Promise<LiveResult> {
     const refused = refusal();
     if (refused !== null) return refused;
-    if (!isComposing(field)) {
-      write();
-      return { ok: true };
+    if (isComposing(field)) {
+      waitedForIme = true;
+      return waitForCompositionEnd(field, Math.max(0, deadline - Date.now())).then((ended) =>
+        ended ? apply(deadline) : { ok: false, reason: "composition-timeout" },
+      );
     }
-    return waitForCompositionEnd(field, Math.max(0, deadline - Date.now())).then((ended): LiveResult => {
-      if (!ended) return { ok: false, reason: "composition-timeout" };
-      // `active` is not re-checked here on purpose: a write that was legitimate when it was
-      // asked for still lands after the composition ends, even if the user stopped recognition
-      // while the IME was busy. Otherwise that text would be lost.
-      const again = refusal();
-      if (again !== null) return again;
-      write();
-      return { ok: true };
-    });
+    // Recheck after an IME wait and throughout a recording carrying pending text.
+    if (matchesField !== null && (lastWritten === null || waitedForIme || options.protectEdits)) {
+      if (!matchesField()) {
+        active = false;
+        interim = "";
+        return { ok: false, reason: "field-changed" };
+      }
+      waitedForIme = false;
+      if (lastWritten === null && interim === "") return { ok: true }; // No interim to remove yet.
+    }
+    write();
+    return { ok: true };
   }
 
   // update and commit run one after another in call order, and each sets the state it writes
@@ -542,7 +566,7 @@ export function beginLiveInsert(field: Element, options: InsertOptions = {}): Li
         return apply(deadline);
       });
     },
-    commit(segment: string): Promise<LiveResult> {
+    commit(segment: string, onCommit?: () => void): Promise<LiveResult> {
       if (!active) return Promise.resolve<LiveResult>({ ok: false, reason: "ended" });
       const deadline = Date.now() + timeoutMs;
       // The segment becomes part of the confirmed text; the next interim follows it.
@@ -551,6 +575,8 @@ export function beginLiveInsert(field: Element, options: InsertOptions = {}): Li
           confirmed += segment;
           interim = "";
           if (anchor.kind === "editable") anchor.interimLength = 0;
+          // A synchronous write may be followed by cancellation before the caller resumes.
+          onCommit?.();
         } else {
           interim = "";
         }

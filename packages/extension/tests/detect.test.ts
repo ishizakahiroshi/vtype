@@ -192,6 +192,26 @@ describe("resolveTarget: password is excluded structurally", () => {
     expect(resolveTarget(ta)).toBeNull();
   });
 
+  it.each(["one-time-code", "One-Time-Code", "section-login one-time-code", " one-time-code  webauthn "])(
+    'a one-time code field (autocomplete="%s") is not a target, whatever holds the code',
+    (ac) => {
+      const root = mount(
+        `<input type="text" autocomplete="${ac}"><textarea autocomplete="${ac}"></textarea><div contenteditable="true" autocomplete="${ac}"></div>`,
+      );
+      for (const selector of ["input", "textarea", "div"]) {
+        expect(resolveTarget(pick(root, selector))).toBeNull();
+      }
+    },
+  );
+
+  it.each(["cc-number", "cc-csc", "off", "one-time-code-hint", "tel"])(
+    'a field marked autocomplete="%s" stays a target',
+    (ac) => {
+      const input = pick(mount(`<input type="text" autocomplete="${ac}">`), "input");
+      expect(resolveTarget(input)).toBe(input);
+    },
+  );
+
   it("an element masked by -webkit-text-security style is not a target", () => {
     const input = pick(mount(`<input type="text" style="-webkit-text-security: disc">`), "input");
     expect(resolveTarget(input)).toBeNull();

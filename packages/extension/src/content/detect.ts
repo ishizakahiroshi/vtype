@@ -12,11 +12,17 @@
 export const TARGET_INPUT_TYPES: ReadonlySet<string> = new Set(["text", "search", "email", "url", "tel"]);
 
 /**
- * `autocomplete` tokens that mark a field as a password even when its `type` is not
+ * `autocomplete` tokens that mark a field as holding a secret even when its `type` is not
  * `password`. Sites with a "show password" toggle switch the field to `type="text"` while it
- * is revealed; the autocomplete token stays and keeps the field excluded.
+ * is revealed; the autocomplete token stays and keeps the field excluded. A one-time code (from
+ * a text message or an authenticator app) is a password for the minute it is valid, and reading
+ * it out would send it to the speech recognition service. Card number fields are not in the list.
  */
-const PASSWORD_AUTOCOMPLETE_TOKENS: ReadonlySet<string> = new Set(["current-password", "new-password"]);
+const SECRET_AUTOCOMPLETE_TOKENS: ReadonlySet<string> = new Set([
+  "current-password",
+  "new-password",
+  "one-time-code",
+]);
 
 /** Attributes whose change can turn a target into a non-target (or back). */
 export const TARGET_DEFINING_ATTRIBUTES: readonly string[] = [
@@ -45,13 +51,13 @@ function safeGetAttribute(el: Element, name: string): string | null {
   }
 }
 
-function hasPasswordAutocomplete(el: Element): boolean {
+function hasSecretAutocomplete(el: Element): boolean {
   const value = safeGetAttribute(el, "autocomplete");
   if (value === null) return false;
   return value
     .toLowerCase()
     .split(/\s+/)
-    .some((token) => PASSWORD_AUTOCOMPLETE_TOKENS.has(token));
+    .some((token) => SECRET_AUTOCOMPLETE_TOKENS.has(token));
 }
 
 function isTextSecurityObscured(el: Element): boolean {
@@ -79,14 +85,14 @@ function isTextInput(el: HTMLInputElement): boolean {
   // `.type` is the normalized IDL value: a missing or unknown type attribute reads as "text".
   if (!TARGET_INPUT_TYPES.has(el.type.toLowerCase())) return false;
   if (el.readOnly || el.disabled) return false;
-  if (hasPasswordAutocomplete(el)) return false;
+  if (hasSecretAutocomplete(el)) return false;
   if (isTextSecurityObscured(el)) return false;
   return true;
 }
 
 function isWritableTextArea(el: HTMLTextAreaElement): boolean {
   if (el.readOnly || el.disabled) return false;
-  if (hasPasswordAutocomplete(el)) return false;
+  if (hasSecretAutocomplete(el)) return false;
   if (isTextSecurityObscured(el)) return false;
   return true;
 }
@@ -131,7 +137,7 @@ export function resolveTarget(el: Element | null): TargetField | null {
   if (isTextArea(el)) return isWritableTextArea(el) ? el : null;
   const host = editingHost(el);
   if (host === null) return null;
-  if (hasPasswordAutocomplete(host) || hasPasswordAutocomplete(el)) return null;
+  if (hasSecretAutocomplete(host) || hasSecretAutocomplete(el)) return null;
   if (isTextSecurityObscured(host) || isTextSecurityObscured(el)) return null;
   return host;
 }
@@ -169,10 +175,10 @@ export function isFieldOnScreen(field: Element, doc: Document): boolean {
 }
 
 /**
- * The fields that should carry a mic: targets (so no password field, no read-only field), big
- * enough, on screen, in document order, at most `limit` of them. The limit is what keeps a
- * page with fifty fields from becoming a wall of icons — and what keeps the per-frame position
- * tracking constant, since only the mics that exist are measured.
+ * The fields that should carry a mic: targets (so no password or one-time code field, no
+ * read-only field), big enough, on screen, in document order, at most `limit` of them. The limit
+ * is what keeps a page with fifty fields from becoming a wall of icons — and what keeps the
+ * per-frame position tracking constant, since only the mics that exist are measured.
  *
  * Fields inside an open shadow root are not found here (a query does not cross that boundary);
  * they still get a mic when they are focused or hovered, which is how they got one before C7g.

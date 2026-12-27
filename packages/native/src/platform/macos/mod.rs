@@ -23,7 +23,7 @@ use super::desktop::BesideControl;
 use super::{
     FieldInfo, IconState, InjectOutcome, Platform, PlatformError, PlatformEvent, TrayState, MESSAGE_HOLD, MESSAGE_LINES,
 };
-use crate::config::{BesideFieldConfig, InjectMethod};
+use crate::config::{BesideFieldConfig, InjectMethod, TerminalNewlines};
 use crate::i18n::t;
 
 pub struct MacPlatform {
@@ -82,6 +82,7 @@ impl Platform for MacPlatform {
         &self,
         text: &str,
         method: InjectMethod,
+        _newlines: TerminalNewlines,
         should_continue: &dyn Fn() -> bool,
     ) -> Result<InjectOutcome, PlatformError> {
         if !ax::trusted(false) {

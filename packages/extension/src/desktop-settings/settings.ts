@@ -26,7 +26,7 @@
 
 import { isInputMode, type InputMode } from "vtype-core";
 import { renderAbout, type AboutLink } from "../shared/about";
-import { translator } from "../shared/i18n";
+import { pageLang, translator } from "../shared/i18n";
 import { isNativeConfig, type NativeConfig } from "../shared/native-messages";
 import { formatReplacementText, parseReplacementText } from "../shared/replacement-text";
 
@@ -195,6 +195,7 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     return found instanceof type ? found : null;
   };
 
+  doc.documentElement.lang = pageLang(options.language ?? globalThis.navigator?.language);
   doc.title = t("optionsTitle");
   setText("title", t("optionsTitle"));
   setText("mode-legend", t("optionsModeLegend"));
@@ -267,9 +268,9 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
    * without telling this page, so the change is made to the list as it is when saving, and
    * finds its template by text, not by where this page shows it.
    */
-  function saveTemplates(change: (list: string[]) => string[], done: string): void {
-    if (config === null) return;
-    void save((base) => ({ ...base, templates: normalizeTemplates(change([...(base.templates ?? [])])) }), done);
+  function saveTemplates(change: (list: string[]) => string[], done: string): Promise<boolean> {
+    if (config === null) return Promise.resolve(false);
+    return save((base) => ({ ...base, templates: normalizeTemplates(change([...(base.templates ?? [])])) }), done);
   }
 
   function button(label: string, onClick: () => void, quiet = true): HTMLButtonElement {
@@ -294,6 +295,7 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
         area.className = "tpl-edit";
         area.rows = Math.min(8, Math.max(2, text.split("\n").length));
         area.value = text;
+        area.setAttribute("aria-label", t("settings_templatesEdit"));
         li.append(area);
         actions.append(
           button(
@@ -301,13 +303,22 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
             () => {
               const edited = area.value;
               editing = null;
-              saveTemplates((list) => {
+              void saveTemplates((list) => {
                 const at = list.indexOf(text);
                 // Gone meanwhile: the edited text is kept as a new template rather than lost.
                 if (at === -1) return [...list, edited];
                 list[at] = edited;
                 return list;
-              }, t("optionsSaved"));
+              }, t("optionsSaved")).then((saved) => {
+                if (saved || editing !== null) return;
+                // Not saved: back to editing, with the text as it was typed.
+                const at = templates().indexOf(text);
+                if (at === -1) return;
+                editing = at;
+                renderTemplates(templates());
+                const area = editArea();
+                if (area !== null) area.value = edited;
+              });
             },
             false,
           ),
@@ -322,7 +333,7 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
         body.textContent = text;
         li.append(body);
         const move = (by: number) => () => {
-          saveTemplates((list) => {
+          void saveTemplates((list) => {
             const at = list.indexOf(text);
             if (at === -1) return list;
             const to = Math.min(list.length - 1, Math.max(0, at + by));
@@ -341,7 +352,7 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
         if (i < list.length - 1) actions.append(button(t("settings_templatesDown"), move(1)));
         actions.append(
           button(t("settings_templatesDelete"), () => {
-            saveTemplates((list) => list.filter((item) => item !== text), t("settings_templatesDeleted"));
+            void saveTemplates((list) => list.filter((item) => item !== text), t("settings_templatesDeleted"));
           }),
         );
       }
@@ -400,6 +411,59 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     const sendNow = el("tpl-send", HTMLInputElement);
     if (sendNow !== null) sendNow.checked = c.templateSendImmediate ?? false;
     renderTemplates(c.templates ?? []);
+    filled.clear();
+    for (const id of NATIVE_FIELDS) filled.set(id, id === "nc-hotkey" ? (c.hotkey ?? "") : fieldValue(id));
+    filled.set("repl-text", formatReplacementText(rules));
+  }
+
+  /** What the last `fill` put into each field that has a save button; anything else in it is an edit. */
+  const filled = new Map<string, string | boolean | null>();
+
+  function fieldValue(id: string): string | boolean | null {
+    const input = el(id, HTMLInputElement);
+    if (input !== null) return input.type === "checkbox" ? input.checked : input.value;
+    return el(id, HTMLSelectElement)?.value ?? el(id, HTMLTextAreaElement)?.value ?? null;
+  }
+
+  function setField(id: string, value: string | boolean): void {
+    const input = el(id, HTMLInputElement);
+    if (input !== null && input.type === "checkbox" && typeof value === "boolean") input.checked = value;
+    else if (typeof value === "string") {
+      const field = input ?? el(id, HTMLSelectElement) ?? el(id, HTMLTextAreaElement);
+      if (field !== null) field.value = value;
+    }
+  }
+
+  /** The text box of the template being edited. */
+  const editArea = (): HTMLTextAreaElement | null =>
+    doc.querySelector<HTMLTextAreaElement>("#tpl-list textarea.tpl-edit");
+
+  /**
+   * Shows `next` as the config, and keeps what the user edited and has not saved: many settings
+   * are saved as soon as they are changed, and that must not empty the fields that wait for
+   * their own button. `saved` are the fields this save was for.
+   */
+  function show(next: NativeConfig, saved: readonly string[] = []): void {
+    const edits: Array<[string, string | boolean]> = [];
+    for (const [id, was] of filled) {
+      const now = fieldValue(id);
+      if (now !== null && now !== was && !saved.includes(id)) edits.push([id, now]);
+    }
+    const original = editing === null ? undefined : templates()[editing];
+    const text = editing === null ? undefined : editArea()?.value;
+    config = next;
+    if (original !== undefined) {
+      // The list may have changed: the template is found again by its text.
+      const at = templates().indexOf(original);
+      editing = at === -1 ? null : at;
+      if (at === -1 && text !== undefined && text !== original && tplNew !== null && tplNew.value.trim() === "") {
+        tplNew.value = text; // gone meanwhile: the edited text is kept rather than lost
+      }
+    }
+    fill(next);
+    for (const [id, value] of edits) setField(id, value);
+    const area = editArea();
+    if (area !== null && text !== undefined) area.value = text;
   }
 
   /** The desktop app's own settings from the form, on top of `base`. */
@@ -447,8 +511,13 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
    * Saves `change` made to the config as the desktop app has it now. The desktop app changes
    * the config itself while this page is open (the templates menu, the tray's mode, the mic's
    * size and place), so a change made to what this page read earlier would put those back.
+   * `fields` are the ones that hold what is being saved (see `show`).
    */
-  async function save(change: (base: NativeConfig) => NativeConfig, done: string): Promise<boolean> {
+  async function save(
+    change: (base: NativeConfig) => NativeConfig,
+    done: string,
+    fields: readonly string[] = [],
+  ): Promise<boolean> {
     try {
       const base = (await current()) ?? config;
       if (base === null) throw new Error("not read");
@@ -460,13 +529,13 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
       });
       const applied = res.ok ? await res.json() : null;
       if (!isNativeConfig(applied)) throw new Error("not saved");
-      config = applied;
-      fill(applied);
+      show(applied, fields);
       setText("status", done, "ok");
       return true;
     } catch {
       setText("status", t("settings_failed"), "err");
-      if (config !== null) fill(config);
+      // The settings of the form go back to what is in effect; a table that was typed stays.
+      if (config !== null) show(config, fields.filter((id) => id !== "repl-text"));
       return false;
     }
   }
@@ -533,8 +602,13 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
       bad.textContent = parsed.badLines.length === 0 ? "" : t("optionsReplBadLines", { lines: parsed.badLines.join(", ") });
       bad.hidden = parsed.badLines.length === 0;
     }
-    replText.value = formatReplacementText(parsed.rules);
-    void save((base) => ({ ...base, replacements: parsed.rules }), parsed.truncated ? t("optionsReplTruncated") : t("optionsSaved"));
+    // Lines that are not saved stay in the box: the message says which ones they are.
+    const all = parsed.badLines.length === 0 && !parsed.truncated;
+    void save(
+      (base) => ({ ...base, replacements: parsed.rules }),
+      parsed.truncated ? t("optionsReplTruncated") : t("optionsSaved"),
+      all ? ["repl-text"] : [],
+    );
   });
 
   doc.getElementById("tpl-add")?.addEventListener("click", () => {
@@ -551,7 +625,9 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
       return;
     }
     tplNew.value = "";
-    saveTemplates((now) => [...now, text], t("optionsSaved"));
+    void saveTemplates((now) => [...now, text], t("optionsSaved")).then((saved) => {
+      if (!saved && tplNew.value === "") tplNew.value = text;
+    });
   });
 
   el("tpl-send", HTMLInputElement)?.addEventListener("change", (e) => {
@@ -608,7 +684,7 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     e.preventDefault();
     if (config === null) return;
     // Starting at sign-in after the config; when the config was not saved, it is put back too.
-    void save(readNative, t("optionsSaved")).then((saved) => (saved ? saveAutostart() : fillAutostart()));
+    void save(readNative, t("optionsSaved"), NATIVE_FIELDS).then((saved) => (saved ? saveAutostart() : fillAutostart()));
   });
 
   const autostartLoaded = (async () => {
@@ -689,6 +765,7 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
       form.icon.visible !== config.icon.visible ||
       form.icon.hideOnFullscreen !== config.icon.hideOnFullscreen ||
       form.inject !== config.inject ||
+      form.terminalNewlines !== (config.terminalNewlines ?? "block") ||
       form.sendKey !== (config.sendKey ?? "enter") ||
       form.silenceStopSec !== (config.silenceStopSec ?? SILENCE_STOP_DEFAULT) ||
       form.besideField.enabled !== config.besideField.enabled ||

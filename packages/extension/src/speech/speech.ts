@@ -43,7 +43,7 @@ import {
 } from "vtype-core";
 import { createOffscreen, type Offscreen, type OffscreenOptions } from "../offscreen/offscreen";
 import { createReadingProvider } from "../offscreen/reading";
-import { translator } from "../shared/i18n";
+import { pageLang, translator } from "../shared/i18n";
 import {
   NATIVE_OWNER,
   isOffscreenToBackground,
@@ -418,6 +418,7 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
     else placeWindow();
   }
 
+  if (doc !== null) doc.documentElement.lang = pageLang(options.language ?? nav?.language);
   setText("title", t("speech_title"));
   setText("consent-lead", t("speech_consent_lead"));
   setText("consent-autostart-label", t("settings_autostart"));
