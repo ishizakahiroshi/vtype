@@ -8,15 +8,25 @@ https://github.com/ishizakahiroshi/vtype#desktop
 
 What's new in 0.3.0:
 
+- Windows keeps vtype in the tray. Opening vtype again no longer opens settings. Choose
+  **Open settings** from the tray menu and close that window with **×** to keep dictating.
+  Choose **Quit vtype** to exit.
+- Right-click the mic or the tray icon on Windows and choose **Mic size**. Try **150%**, return
+  to **100% (default)**, or choose **Custom size…** to use the slider or enter 50% to 500%.
+- Press the mic or shortcut again to cancel a start while waiting for permission. If you retry
+  after a slow launch, the older speech window closes when it connects. If you restart dictation
+  immediately after stopping, the new recording waits for the previous one to finish.
+- Changes in settings are saved in order, including when you resize the mic from the tray.
+  The page lets you know if a change could not be saved.
 - Words are no longer lost when you move to another field just as they go in. When none of them went
   in, they wait in the bubble above the floating mic, with "Copy" and "Insert". When a part of them
   is in the first field already, typing stops there, as before.
 - Settings page: saving one thing no longer empties what you typed elsewhere on the page, and saving
   works again when your templates add up to more than 64 KB.
-- Windows: what was on the clipboard before a paste goes back marked to stay out of the clipboard
-  history (Win+V) and the cloud clipboard, as the privacy policy says. A paste that worked is no
-  longer reported as "press Ctrl+V to paste it", and a clipboard format without data no longer stops
-  the paste.
+- On Windows, vtype marks restored clipboard contents to stay out of clipboard history (Win+V)
+  and the cloud clipboard. If you copy something else during a paste, vtype keeps the new copy.
+  If the previous clipboard cannot be saved safely, the words wait above the visible mic.
+  If restoring the clipboard fails after a paste, check the text field before trying again.
 - macOS: typing no longer stops halfway in a field that grows as text goes in, such as a chat box
   starting its second line.
 - Linux (X11): "Line breaks into terminals" now also covers terminals that do not say that they are

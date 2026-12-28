@@ -146,12 +146,18 @@ desktop app's own 0.1.0 and 0.2.0; what is new in its 0.3.0 has a section of its
   their text boxes have a name, so a screen reader reads them with the right voice and says what each
   box is for.
 
-## Desktop app 0.3.0 - 2026-12-26
+## Desktop app 0.3.0 - Unreleased
 
-Tag `native-v0.3.0`. The changes to the desktop app since 0.2.0.
+Changes since desktop app 0.2.0. The planned tag is `native-v0.3.0`.
 
 ### Changed
 
+- On Windows, opening vtype starts it in the tray or leaves it running if it is already there.
+  Choose **Open settings** in the tray menu to change settings. Closing that window with **×**
+  leaves dictation available. To exit, choose **Quit vtype**.
+- Right-click the floating mic or the tray icon on Windows and choose **Mic size**. Pick a preset,
+  use **100% (default)** to reset it, or open **Custom size…** for the slider and number field
+  (50% to 500%). You can also use Ctrl+wheel over the mic.
 - Words are no longer lost when you move to another field at the moment they go in. When none of
   them went in, they wait in the bubble above the floating mic, with "Copy", "Insert" and ✕, as
   words said outside the text fields do. When a part of them is in the first field already, typing
@@ -165,6 +171,12 @@ Tag `native-v0.3.0`. The changes to the desktop app since 0.2.0.
 
 ### Fixed
 
+- Pressing the mic or shortcut again cancels a pending start, including while waiting for consent
+  or microphone access. Retrying a slow launch dismisses the older speech window when it connects.
+- Quick changes in settings are saved in order. A change made from the tray while the page is
+  saving is preserved, and a failed write is reported even if the next change succeeds.
+- On Windows, if vtype cannot safely save the previous clipboard for a paste, it leaves that
+  clipboard alone and keeps the words above the mic when the mic is visible.
 - On the settings page, saving one thing no longer empties the others. The mode, the mic's size and
   the templates are saved as soon as they are changed, and that used to undo everything typed or
   ticked that still waited for its own Save button. A replacement table or a template that was typed
@@ -174,10 +186,10 @@ Tag `native-v0.3.0`. The changes to the desktop app since 0.2.0.
 - Reloading the settings window or the first-run window says how to open it again, instead of "not
   found", and an unsaved choice for "Line breaks into terminals" is no longer lost when the settings
   are opened a second time.
-- On Windows, what was on the clipboard before a paste goes back marked to stay out of the clipboard
-  history (Win+V) and the cloud clipboard, as the privacy policy says. Words that were pasted are no
-  longer reported as "press Ctrl+V to paste it" when only putting the old content back failed, and a
-  clipboard format that its program lists but does not hand over no longer stops the paste.
+- On Windows, vtype marks restored clipboard contents to stay out of clipboard history (Win+V)
+  and the cloud clipboard. If you copy something else during a paste, vtype leaves your new copy
+  in place. If a paste was sent but the old clipboard could not be restored, vtype asks you to
+  check the result and avoids inserting the same words twice.
 - On macOS, typing no longer stops halfway in a field that grows as text goes in, such as a chat box
   starting its second line. vtype took the taller field for another one. Moving to another field
   still stops it. When the words are left on the clipboard, the message names ⌘+V instead of Ctrl+V.
