@@ -608,6 +608,7 @@ export function createSpeechRecognizer(options: SpeechRecognizerOptions): Speech
   let dbgSeq = 0;
   let recognition: SpeechRecognitionLike | null = null;
   let recognitionId = 0;
+  let firstLiveId = 0;
   let isRecording = false;
   let startingId: number | null = null;
   let audioActive = false;
@@ -672,18 +673,19 @@ export function createSpeechRecognizer(options: SpeechRecognizerOptions): Speech
     attachHandlers(rec, recognitionId);
   }
 
-  // voice.ts stopVoice. Runs on every terminal event and on manual stop/cancel. Only when a
-  // recording was running does it finish the recording and replace the instance.
-  function stopVoice(): void {
+  // Retire a pending start too: its callbacks must not share the next recording's id.
+  function finishCycle(): void {
     diag.push(recognitionId, 'stopVoice', { message: 'manual or terminal stop' });
     clearTimer(audioendStuckTimer);
     audioendStuckTimer = null;
-    if (!isRecording) return;
+    if (!isRecording && startingId === null) return;
+    const wasRecording = isRecording;
+    startingId = null;
     const stoppedId = recognitionId;
     isRecording = false;
     setAudioActive(false);
     processing = false;
-    emitter.emit('stop', { recognitionId: stoppedId });
+    if (wasRecording) emitter.emit('stop', { recognitionId: stoppedId });
     // 次回のためにインスタンス作り直し（Chrome stuck 対策）
     // Chrome can keep a finished/aborted instance internally "started"; starting it again
     // then captures audio but never delivers a result. Always start from a fresh instance.
@@ -691,10 +693,17 @@ export function createSpeechRecognizer(options: SpeechRecognizerOptions): Speech
     emitState();
   }
 
+  function stopVoice(): void {
+    finishCycle();
+    // A late error may end a later cycle of the same input, never one after stop/abort.
+    firstLiveId = recognitionId;
+  }
+
   function attachHandlers(rec: SpeechRecognitionLike, myId: number): void {
     const activity = (kind: RecognitionActivity) => emitter.emit('activity', { recognitionId: myId, kind });
 
     rec.onstart = () => {
+      if (myId !== recognitionId) return;
       diag.push(myId, 'start');
       isRecording = true;
       clearStarting(myId);
@@ -729,6 +738,7 @@ export function createSpeechRecognizer(options: SpeechRecognizerOptions): Speech
     };
 
     rec.onaudioend = () => {
+      if (myId !== recognitionId) return;
       diag.push(myId, 'audioend');
       setAudioActive(false);
       processing = true;
@@ -742,9 +752,12 @@ export function createSpeechRecognizer(options: SpeechRecognizerOptions): Speech
     };
 
     rec.onresult = (e) => {
-      clearTimer(audioendStuckTimer);
-      audioendStuckTimer = null;
-      processing = false;
+      // Still deliver late finals after confirm, without changing the new cycle's state.
+      if (myId === recognitionId) {
+        clearTimer(audioendStuckTimer);
+        audioendStuckTimer = null;
+        processing = false;
+      }
       const result = e.results[e.resultIndex];
       if (!result) {
         emitState();
@@ -773,19 +786,15 @@ export function createSpeechRecognizer(options: SpeechRecognizerOptions): Speech
     };
 
     rec.onend = () => {
-      clearTimer(audioendStuckTimer);
-      audioendStuckTimer = null;
+      if (myId !== recognitionId) return;
       diag.push(myId, 'end');
-      clearStarting(myId);
-      stopVoice();
+      finishCycle();
       emitState();
     };
 
     rec.onerror = (e) => {
-      clearTimer(audioendStuckTimer);
-      audioendStuckTimer = null;
+      if (myId < firstLiveId || (myId !== recognitionId && !isRecording)) return;
       diag.push(myId, 'error', { error: e.error || null, message: e.message || null });
-      clearStarting(myId);
       // `aborted` (e.g. another recognition took the microphone) and `no-speech` are not shown
       // to the user; every error still ends the recording and replaces the instance.
       emitter.emit('error', {
@@ -830,7 +839,6 @@ export function createSpeechRecognizer(options: SpeechRecognizerOptions): Speech
 
   function stop(): void {
     if (!recognition) return;
-    startingId = null;
     try { recognition.stop(); } catch (_) { /* ignored as in voice.ts */ }
     stopVoice();
     emitState();
@@ -838,7 +846,6 @@ export function createSpeechRecognizer(options: SpeechRecognizerOptions): Speech
 
   function abort(): void {
     if (!recognition) return;
-    startingId = null;
     try { recognition.abort(); } catch (_) { /* ignored as in voice.ts */ }
     stopVoice();
     emitState();

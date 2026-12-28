@@ -332,7 +332,12 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
       socket = null;
       connected = false;
       render();
-      stopSession();
+      // A new socket must not inherit a pending final or wait for the old outbox.
+      if (sessionId !== null) {
+        const id = sessionId;
+        sessionId = null;
+        toOffscreen({ target: "offscreen", type: "abort", sessionId: id });
+      }
       retry();
     };
     next.onerror = () => undefined; // onclose follows

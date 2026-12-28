@@ -130,7 +130,7 @@ describe("a session in each mode", () => {
     expect(results()).toEqual([{ transcript: "テストデス", isFinal: true }]);
   });
 
-  it("keeps the order when the final result waits for the dictionary", async () => {
+  it.each([1, 2])("keeps the dictionary result ahead of the end after %i stop requests", async (stops) => {
     setup({ sync: { [INPUT_MODE_KEY]: "kana" } });
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
@@ -141,8 +141,10 @@ describe("a session in each mode", () => {
     const sr = await start();
     sr.fireResult("東京に", false);
     sr.fireResult("東京に行く", true);
-    await hub.contentRuntime(1, 0).sendMessage({ target: "background", type: "stop", sessionId: "s1" });
-    await flush(vi);
+    for (let i = 0; i < stops; i++) {
+      await hub.contentRuntime(1, 0).sendMessage({ target: "background", type: "stop", sessionId: "s1" });
+      await flush(vi);
+    }
     // The final has not been sent yet, so neither may the `ended` behind it.
     expect(received.map((e) => e.kind)).toEqual(["started", "result"]);
     release();

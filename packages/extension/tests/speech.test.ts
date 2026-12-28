@@ -269,6 +269,33 @@ describe("the speech page and the desktop app", () => {
     expect(FakeSocket.all).toHaveLength(2);
   });
 
+  it("accepts a fresh start on reconnect without the old interim's late final", async () => {
+    page = makePage("https://speech.example.com/speech?consent=1");
+    const first = await connected();
+    const old = await started(first);
+    old.fireResult("仮", false);
+    await flush(vi);
+    first.drop();
+    await flush(vi, RETRY_FIRST_MS);
+    const second = await connected();
+    const next = await started(second);
+    old.fireResult("前回", true);
+    next.fireResult("同文", true);
+    next.fireEnd();
+    await flush(vi);
+    const again = FakeSpeechRecognition.started();
+    again.fireStart();
+    again.fireResult("同文", true);
+    second.receive({ type: "stop" });
+    await flush(vi);
+    expect(second.events()).toEqual([
+      { kind: "started" },
+      { kind: "final", text: "同文" },
+      { kind: "final", text: "同文" },
+      { kind: "ended", reason: "user" },
+    ]);
+  });
+
   it("does not put the session logic here (createOffscreen owns it)", () => {
     const here = dirname(fileURLToPath(import.meta.url));
     const source = readFileSync(join(here, "..", "src", "speech", "speech.ts"), "utf8");
