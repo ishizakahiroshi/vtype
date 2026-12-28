@@ -186,10 +186,7 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), PlatformError> {
 
 /// Like `copy_to_clipboard`, but kept out of the clipboard history (Win+V) and the cloud clipboard.
 pub fn copy_unrecorded(text: &str) -> Result<(), PlatformError> {
-    use arboard::SetExtWindows;
-    arboard::Clipboard::new()
-        .and_then(|mut c| c.set().exclude_from_history().exclude_from_cloud().text(text.to_string()))
-        .map_err(PlatformError::failed)
+    super::clipboard::set_unrecorded_text(text)
 }
 
 /// e.g. `Windows 11 (build 26200, 25H2)`.

@@ -39,28 +39,51 @@ function fakeApp(initial: unknown = CONFIG, startup: Autostart = { enabled: true
   const opened: unknown[] = [];
   const switched: unknown[] = [];
   const sessionHeaders: Array<string | undefined> = [];
+  const configValidators: Array<{ method: string; ifMatch: string | undefined }> = [];
   const os = { autostart: { ...startup } };
   let failing = false;
+  let failureStatus = 500;
   let autostartFailing = false;
+  let revision = 1;
+  let sendEtags = true;
+  const nextConfigFailures: number[] = [];
+  const reply = (ok: boolean, value: unknown, status = ok ? 200 : failureStatus) => ({
+    ok,
+    status,
+    headers: (() => {
+      const etag = `\"${revision}\"`;
+      return { get: (name: string) => sendEtags && name.toLowerCase() === "etag" ? etag : null };
+    })(),
+    json: async () => structuredClone(value),
+  });
   const fetch = async (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
     sessionHeaders.push(init?.headers?.["X-Vtype-Session"]);
     const method = init?.method ?? "GET";
     const body = init?.body === undefined ? undefined : (JSON.parse(init.body) as unknown);
-    if (url === ABOUT_API) return { ok: !failing, json: async () => ({ version: "9.8.7" }) };
+    if (url === ABOUT_API) return reply(!failing, { version: "9.8.7" });
     if (url === OPEN_API) {
       if (!failing) opened.push(body);
-      return { ok: !failing, json: async () => ({}) };
+      return reply(!failing, {});
     }
     if (url === AUTOSTART_API) {
       if (method === "POST") switched.push(body);
-      if (failing || autostartFailing) return { ok: false, json: async () => ({}) };
+      if (failing || autostartFailing) return reply(false, {});
       if (method === "POST" && os.autostart.canChange) os.autostart.enabled = (body as Autostart).enabled;
-      return { ok: true, json: async () => ({ ...os.autostart }) };
+      return reply(true, { ...os.autostart });
     }
     calls.push({ url, method, body });
-    if (failing) return { ok: false, json: async () => ({}) };
-    if (method === "POST") stored = body;
-    return { ok: true, json: async () => structuredClone(stored) };
+    configValidators.push({ method, ifMatch: init?.headers?.["If-Match"] });
+    if (failing) return reply(false, {});
+    if (method === "POST") {
+      const status = nextConfigFailures.shift();
+      if (status !== undefined) return reply(false, {}, status);
+      if (init?.headers?.["If-Match"] !== undefined && init.headers["If-Match"] !== `\"${revision}\"`) {
+        return reply(false, {}, 412);
+      }
+      stored = body;
+      revision += 1;
+    }
+    return reply(true, stored);
   };
   return {
     fetch,
@@ -68,13 +91,22 @@ function fakeApp(initial: unknown = CONFIG, startup: Autostart = { enabled: true
     opened,
     switched,
     sessionHeaders,
+    configValidators,
     os,
     /** The desktop app changes its settings itself (the mic's menu, the tray). */
     changeElsewhere: (part: object) => {
       stored = { ...(stored as object), ...part };
+      revision += 1;
     },
-    fail: (enabled = true) => {
+    fail: (enabled = true, status = 500) => {
       failing = enabled;
+      failureStatus = status;
+    },
+    failNextConfigPost: (status = 500) => {
+      nextConfigFailures.push(status);
+    },
+    withoutEtags: () => {
+      sendEtags = false;
     },
     failAutostart: () => {
       autostartFailing = true;
@@ -96,6 +128,13 @@ function secondWindow(): Document {
   const doc = document.implementation.createHTMLDocument("");
   doc.body.innerHTML = settingsBody();
   return doc;
+}
+
+function isolatedWindowDocument(): { doc: Document; win: EventTarget } {
+  const doc = secondWindow();
+  const win = new EventTarget();
+  Object.defineProperty(doc, "defaultView", { configurable: true, value: win });
+  return { doc, win };
 }
 
 type Listener = (event: { data: unknown }) => void;
@@ -137,6 +176,21 @@ describe("the desktop settings page credentials", () => {
     const app = fakeApp();
     await initSettingsPage({ href: PAGE, fetch: app.fetch, language: "en", sessionKey: "session-key" }).loaded;
     expect(app.sessionHeaders.length).toBeGreaterThan(0);
+    expect(app.sessionHeaders.every((key) => key === "session-key")).toBe(true);
+  });
+
+  it("uses the GET ETag for each config POST and keeps the session key", async () => {
+    const app = fakeApp();
+    await initSettingsPage({ href: PAGE, fetch: app.fetch, language: "en", sessionKey: "session-key" }).loaded;
+    const kana = $<HTMLInputElement>("mode-kana");
+    kana.checked = true;
+    kana.dispatchEvent(new Event("change"));
+    await flush();
+    expect(app.configValidators).toEqual([
+      { method: "GET", ifMatch: undefined },
+      { method: "GET", ifMatch: undefined },
+      { method: "POST", ifMatch: '"1"' },
+    ]);
     expect(app.sessionHeaders.every((key) => key === "session-key")).toBe(true);
   });
 
@@ -278,6 +332,152 @@ describe("the desktop settings page", () => {
       await flush();
     }
     expect(posts(app).at(-1)!.body).toMatchObject({ inputMode: "en", icon: { scale: 175 } });
+  });
+
+  it("re-reads once after a tray change between GET and POST, then reapplies the local setting", async () => {
+    const app = fakeApp();
+    let configGets = 0;
+    const fetch: typeof app.fetch = async (url, init) => {
+      const response = await app.fetch(url, init);
+      if (url === API && (init?.method ?? "GET") === "GET" && ++configGets === 2) {
+        // This happens after the page got its validator but before its POST.
+        app.changeElsewhere({ icon: { ...CONFIG.icon, scale: 175, visible: false } });
+      }
+      return response;
+    };
+    await initSettingsPage({ href: PAGE, fetch }).loaded;
+    const kana = $<HTMLInputElement>("mode-kana");
+    kana.checked = true;
+    kana.dispatchEvent(new Event("change"));
+    for (let i = 0; i < 5; i++) await flush();
+    expect(app.configValidators.filter((r) => r.method === "POST").map((r) => r.ifMatch)).toEqual(['"1"', '"2"']);
+    expect(app.calls.filter((c) => c.method === "POST")).toHaveLength(2);
+    expect(app.calls.at(-1)!.body).toMatchObject({ inputMode: "kana", icon: { scale: 175, visible: false } });
+    expect($<HTMLInputElement>("nc-icon-visible").checked).toBe(false);
+  });
+
+  it("does not roll back tray icon settings when the form submits an unrelated field", async () => {
+    const app = fakeApp();
+    let configGets = 0;
+    const fetch: typeof app.fetch = async (url, init) => {
+      const response = await app.fetch(url, init);
+      if (url === API && (init?.method ?? "GET") === "GET" && ++configGets === 2) {
+        app.changeElsewhere({ icon: { ...CONFIG.icon, scale: 175, visible: false, hideOnFullscreen: false } });
+      }
+      return response;
+    };
+    await initSettingsPage({ href: PAGE, fetch }).loaded;
+    $<HTMLInputElement>("nc-hotkey").value = "Ctrl+Alt+V";
+    $("nc-form").dispatchEvent(new Event("submit", { cancelable: true }));
+    for (let i = 0; i < 5; i++) await flush();
+    expect(app.calls.filter((c) => c.method === "POST")).toHaveLength(2);
+    expect(app.calls.at(-1)!.body).toMatchObject({
+      hotkey: "Ctrl+Alt+V",
+      icon: { scale: 175, visible: false, hideOnFullscreen: false },
+    });
+    expect($<HTMLInputElement>("nc-icon-visible").checked).toBe(false);
+    expect($<HTMLInputElement>("nc-icon-fullscreen").checked).toBe(false);
+  });
+
+  it("retries a 412 only once, and reports a later conflict without saving", async () => {
+    const app = fakeApp();
+    let configGets = 0;
+    const fetch: typeof app.fetch = async (url, init) => {
+      const response = await app.fetch(url, init);
+      if (url === API && (init?.method ?? "GET") === "GET" && ++configGets > 1) {
+        app.changeElsewhere({ icon: { ...CONFIG.icon, scale: 125 + configGets } });
+      }
+      return response;
+    };
+    await initSettingsPage({ href: PAGE, fetch, language: "en" }).loaded;
+    const kana = $<HTMLInputElement>("mode-kana");
+    kana.checked = true;
+    kana.dispatchEvent(new Event("change"));
+    for (let i = 0; i < 5; i++) await flush();
+    expect(app.calls.filter((c) => c.method === "GET")).toHaveLength(3);
+    expect(app.calls.filter((c) => c.method === "POST")).toHaveLength(2);
+    expect($("status").className).toBe("err");
+    expect($("status").textContent).toBe(translate("settings_saveFailed", "en"));
+  });
+
+  it("does not retry a non-412 failure", async () => {
+    for (const status of [409, 500]) {
+      mount();
+      const app = fakeApp();
+      await initSettingsPage({ href: PAGE, fetch: app.fetch, language: "en" }).loaded;
+      app.failNextConfigPost(status);
+      const kana = $<HTMLInputElement>("mode-kana");
+      kana.checked = true;
+      kana.dispatchEvent(new Event("change"));
+      for (let i = 0; i < 5; i++) await flush();
+      expect(app.calls.filter((c) => c.method === "GET")).toHaveLength(2);
+      expect(app.calls.filter((c) => c.method === "POST")).toHaveLength(1);
+      expect($("status").className).toBe("err");
+      expect($("status").textContent).toBe(translate("settings_saveFailed", "en"));
+    }
+  });
+
+  it("does not POST when a real config GET has no ETag", async () => {
+    const app = fakeApp();
+    await initSettingsPage({ href: PAGE, fetch: app.fetch, language: "en" }).loaded;
+    app.withoutEtags();
+    const kana = $<HTMLInputElement>("mode-kana");
+    kana.checked = true;
+    kana.dispatchEvent(new Event("change"));
+    for (let i = 0; i < 5; i++) await flush();
+    expect(app.calls.filter((c) => c.method === "POST")).toHaveLength(0);
+    expect($("status").className).toBe("err");
+    expect($("status").textContent).toBe(translate("settings_saveFailed", "en"));
+  });
+
+  it("sends an explicit 100 percent reset even when the saved size is already 100", async () => {
+    const app = fakeApp({ ...CONFIG, icon: { ...CONFIG.icon, scale: 100 } });
+    await initSettingsPage({ href: PAGE, fetch: app.fetch, language: "en" }).loaded;
+    $("nc-icon-scale-reset").click();
+    for (let i = 0; i < 5; i++) await flush();
+    expect(app.calls.filter((c) => c.method === "POST")).toHaveLength(1);
+    expect(app.calls.at(-1)!.body).toMatchObject({ icon: { scale: 100 } });
+  });
+
+  it("releases a slider edit when it returns to its original value before change fires", async () => {
+    const app = fakeApp({ ...CONFIG, icon: { ...CONFIG.icon, scale: 100 } });
+    const { doc, win } = isolatedWindowDocument();
+    await initSettingsPage({ doc, href: PAGE, fetch: app.fetch, language: "en" }).loaded;
+    const range = doc.querySelector<HTMLInputElement>("#nc-icon-scale-range")!;
+    range.value = "150";
+    range.dispatchEvent(new Event("input"));
+    range.value = "100";
+    range.dispatchEvent(new Event("input"));
+    range.dispatchEvent(new Event("pointerup"));
+    expect(app.calls.filter((c) => c.method === "POST")).toHaveLength(0);
+
+    app.changeElsewhere({ icon: { ...CONFIG.icon, scale: 175 } });
+    win.dispatchEvent(new Event("focus"));
+    for (let i = 0; i < 5; i++) await flush();
+    expect(doc.querySelector<HTMLInputElement>("#nc-icon-scale")!.value).toBe("175");
+    expect(range.value).toBe("175");
+  });
+
+  it("keeps an earlier save error through queued successes until a new action succeeds", async () => {
+    const app = fakeApp();
+    await initSettingsPage({ href: PAGE, fetch: app.fetch, language: "en" }).loaded;
+    app.failNextConfigPost(500);
+    const kana = $<HTMLInputElement>("mode-kana");
+    kana.checked = true;
+    kana.dispatchEvent(new Event("change"));
+    const spaces = $<HTMLInputElement>("ja-spaces");
+    spaces.checked = false;
+    spaces.dispatchEvent(new Event("change"));
+    for (let i = 0; i < 5; i++) await flush();
+    expect(app.calls.filter((c) => c.method === "POST")).toHaveLength(2);
+    expect($("status").className).toBe("err");
+    expect($("status").textContent).toBe(translate("settings_saveFailed", "en"));
+
+    kana.checked = true;
+    kana.dispatchEvent(new Event("change"));
+    for (let i = 0; i < 5; i++) await flush();
+    expect($("status").className).toBe("ok");
+    expect(app.calls.at(-1)!.body).toMatchObject({ inputMode: "kana", removeJapaneseSpaces: false });
   });
 
   it("saves the replacement table and reports lines it could not read", async () => {
@@ -588,19 +788,42 @@ describe("the desktop settings page", () => {
     expect(hint.textContent).toBe(translate("settings_iconScaleHint", "en", { min: 50, max: 500 }));
   });
 
-  it("takes in a size changed with Ctrl+wheel when the page comes back to the front", async () => {
+  it("keeps the global save error when a queued size save succeeds", async () => {
     const app = fakeApp();
     await initSettingsPage({ href: PAGE, fetch: app.fetch, language: "en" }).loaded;
-    $<HTMLInputElement>("nc-hotkey").value = "Ctrl+Alt+V"; // typed, not saved yet
+    app.failNextConfigPost(500);
+    const kana = $<HTMLInputElement>("mode-kana");
+    kana.checked = true;
+    kana.dispatchEvent(new Event("change"));
+    const number = $<HTMLInputElement>("nc-icon-scale");
+    number.value = "175";
+    number.dispatchEvent(new Event("change"));
+    for (let i = 0; i < 6; i++) await flush();
+
+    expect(app.calls.filter((c) => c.method === "POST")).toHaveLength(2);
+    // The first write failed. Saving the size must not reapply the rejected mode.
+    expect(app.calls.at(-1)!.body).toMatchObject({ icon: { scale: 175 }, inputMode: CONFIG.inputMode });
+    expect(kana.checked).toBe(false);
+    expect($("status").className).toBe("err");
+    expect($("status").textContent).toBe(translate("settings_saveFailed", "en"));
+    expect($("nc-icon-scale-hint").className).toBe("hint");
+    expect($("nc-icon-scale-hint").textContent).toBe(translate("settings_iconScaleHint", "en", { min: 50, max: 500 }));
+  });
+
+  it("takes in a size changed with Ctrl+wheel when the page comes back to the front", async () => {
+    const app = fakeApp();
+    const { doc, win } = isolatedWindowDocument();
+    await initSettingsPage({ doc, href: PAGE, fetch: app.fetch, language: "en" }).loaded;
+    doc.querySelector<HTMLInputElement>("#nc-hotkey")!.value = "Ctrl+Alt+V"; // typed, not saved yet
     // The desktop app resized (and so moved) the mic meanwhile.
     await app.fetch(API, { method: "POST", body: JSON.stringify({ ...CONFIG, icon: { ...CONFIG.icon, x: 5, scale: 150 } }) });
-    window.dispatchEvent(new Event("focus"));
+    win.dispatchEvent(new Event("focus"));
     await flush();
     await flush();
-    expect($<HTMLInputElement>("nc-icon-scale").value).toBe("150");
-    expect($<HTMLInputElement>("nc-hotkey").value).toBe("Ctrl+Alt+V");
+    expect(doc.querySelector<HTMLInputElement>("#nc-icon-scale")!.value).toBe("150");
+    expect(doc.querySelector<HTMLInputElement>("#nc-hotkey")!.value).toBe("Ctrl+Alt+V");
     // Saving the form keeps the new size and place.
-    $("nc-form").dispatchEvent(new Event("submit", { cancelable: true }));
+    doc.getElementById("nc-form")!.dispatchEvent(new Event("submit", { cancelable: true }));
     await flush();
     expect(app.calls.at(-1)!.body).toMatchObject({ hotkey: "Ctrl+Alt+V", icon: { x: 5, scale: 150 } });
   });
@@ -664,21 +887,22 @@ describe("the desktop settings page", () => {
 
   it("takes in the templates and the mode when the page comes back to the front", async () => {
     const app = fakeApp({ ...CONFIG, templates: ["one"], templateSendImmediate: false });
-    await initSettingsPage({ href: PAGE, fetch: app.fetch, language: "en" }).loaded;
-    $<HTMLTextAreaElement>("repl-text").value = "typed => not saved";
+    const { doc, win } = isolatedWindowDocument();
+    await initSettingsPage({ doc, href: PAGE, fetch: app.fetch, language: "en" }).loaded;
+    doc.querySelector<HTMLTextAreaElement>("#repl-text")!.value = "typed => not saved";
     await app.fetch(API, {
       method: "POST",
       body: JSON.stringify({ ...CONFIG, templates: ["one", "two"], inputMode: "kana", templateSendImmediate: true }),
     });
-    window.dispatchEvent(new Event("focus"));
+    win.dispatchEvent(new Event("focus"));
     await flush();
     await flush();
-    const items = [...document.querySelectorAll("#tpl-list .tpl-text")].map((e) => e.textContent);
+    const items = [...doc.querySelectorAll("#tpl-list .tpl-text")].map((e) => e.textContent);
     expect(items).toEqual(["one", "two"]);
-    expect($<HTMLInputElement>("mode-kana").checked).toBe(true);
-    expect($<HTMLInputElement>("tpl-send").checked).toBe(true);
+    expect(doc.querySelector<HTMLInputElement>("#mode-kana")!.checked).toBe(true);
+    expect(doc.querySelector<HTMLInputElement>("#tpl-send")!.checked).toBe(true);
     // What the user typed and did not save stays.
-    expect($<HTMLTextAreaElement>("repl-text").value).toBe("typed => not saved");
+    expect(doc.querySelector<HTMLTextAreaElement>("#repl-text")!.value).toBe("typed => not saved");
   });
 
   it("says so when the desktop app cannot be reached", async () => {

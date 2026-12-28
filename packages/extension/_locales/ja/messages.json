@@ -404,8 +404,8 @@
     "description": "Desktop app: the clear button did nothing because the focus is not in a text field (or is in a password field)"
   },
   "native_keptCaption": {
-    "message": "入力欄にカーソルがなかったか、入力先が変わったので、ここに残しました",
-    "description": "Desktop app: first line of the bubble that keeps the words said while no text field had the focus, and the words that did not go in because the focus moved to another field"
+    "message": "入力できなかった言葉をここに残しました。入力先を選んでもう一度お試しください。",
+    "description": "Desktop app: words kept when no field is focused, focus moves, or pasting is unavailable"
   },
   "native_keptCopy": {
     "message": "コピー",
@@ -461,6 +461,14 @@
   "native_notifyWordsLost": {
     "message": "話した言葉を入力もコピーもできませんでした。もう一度話してください。",
     "description": "Desktop app: notification when recognized text could not be typed, copied or kept, so it is gone"
+  },
+  "native_notifyClipboardRestoreFailed": {
+    "message": "クリップボードを元に戻せませんでした。操作結果とクリップボードの内容を確認してください。",
+    "description": "Desktop app: notification when the clipboard could not be restored after text input"
+  },
+  "native_notifyConfigWriteFailed": {
+    "message": "設定を保存できませんでした。次回起動時に変更が残らないことがあります。",
+    "description": "Desktop app: warn once when a tray or mic change cannot be written to disk"
   },
   "native_notifyConfigUnreadable": {
     "message": "設定ファイルを読めなかったため、いま変えた設定は保存されず、vtype を終了すると元に戻ります。",
@@ -737,6 +745,10 @@
   "settings_failed": {
     "message": "vtype につながりませんでした。vtype が動いているか確かめてから、トレイのアイコンからこのページを開き直してください。",
     "description": "Desktop app settings page: the settings could not be read or saved"
+  },
+  "settings_saveFailed": {
+    "message": "一部の変更を保存できませんでした。設定を確認してもう一度お試しください。",
+    "description": "Desktop app settings page: a save request reached vtype but could not be saved"
   },
   "settings_modeLead": {
     "message": "変えるまでそのままです。トレイのメニューからも切り替えられます。",

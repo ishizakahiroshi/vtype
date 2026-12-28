@@ -109,6 +109,9 @@ enum Put {
     Refused,
     /// On the clipboard for the user to paste (they could not be typed).
     Copied,
+    /// The paste shortcut went out, but the user needs to check the result.
+    #[cfg(windows)]
+    Uncertain,
 }
 
 /// What the user is told when the words are on the clipboard, with this system's paste shortcut.
@@ -155,6 +158,8 @@ pub struct Core {
     platform: Arc<dyn Platform>,
     config: NativeConfig,
     config_path: Option<PathBuf>,
+    /// All changes are serialized here, including the tray, wheel, drag and template menu.
+    config_revision: u64,
     host: Option<HostLink>,
     mode: InputMode,
     recording: bool,
@@ -193,6 +198,8 @@ pub struct Core {
     profile_dir: PathBuf,
     /// Where the last Chrome for the speech page was put.
     launched: Option<WindowPlacement>,
+    /// The latest speech window requested by this daemon, independent of settings windows.
+    launch_id: u64,
     /// The page said consent or the microphone is missing: the next launch shows the window.
     needs_setup: bool,
     /// The page has consent and the microphone.
@@ -202,8 +209,6 @@ pub struct Core {
     keep_visible: bool,
     /// Write the microphone grant into the profile before launching (off in tests).
     grant_in_profile: bool,
-    /// A start sent to a hidden page may still need the microphone prompt. A stop cancels it.
-    retry_after_setup: Option<Pending>,
     /// Start Chrome again at this time, placed like this (after the setup window closed).
     relaunch: Option<(Instant, WindowPlacement)>,
     /// The daemon asked the connected page to start a recognition. Only that recognition may
@@ -228,6 +233,8 @@ pub struct Core {
     kept: String,
     /// The next setting changed is not saved because config.json could not be read: say so.
     tell_unsaved: bool,
+    /// One warning per failed run of local writes, even during a stream of wheel ticks.
+    write_failure_shown: bool,
 }
 
 impl Core {
@@ -237,6 +244,7 @@ impl Core {
             platform,
             config,
             config_path,
+            config_revision: 0,
             host: None,
             mode,
             recording: false,
@@ -256,11 +264,11 @@ impl Core {
             speech_page: None,
             profile_dir: chrome_launch::profile_dir(),
             launched: None,
+            launch_id: 0,
             needs_setup: false,
             page_ready: false,
             keep_visible: false,
             grant_in_profile: false,
-            retry_after_setup: None,
             relaunch: None,
             start_offered: false,
             session_active: false,
@@ -270,6 +278,7 @@ impl Core {
             stop_sent: false,
             kept: String::new(),
             tell_unsaved: false,
+            write_failure_shown: false,
         }
     }
 
@@ -299,14 +308,15 @@ impl Core {
         self.host.as_ref().is_some_and(|h| h.extension_version.is_some())
     }
 
-    /// Connected to a page that can record: not the first-run window (it only asks for consent),
-    /// and a kept window only once it has the microphone.
+    /// A desktop page first checks the microphone. A hidden page missing the grant closes
+    /// itself without ever being asked to record. The first-run window only asks for consent.
     fn ready(&self) -> bool {
-        self.connected()
+        !self.stop_sent
+            && self.connected()
             && match self.launched {
                 Some(WindowPlacement::Visible) => false,
-                Some(WindowPlacement::Kept) => self.page_ready,
-                _ => true,
+                Some(WindowPlacement::Hidden | WindowPlacement::Kept) => self.page_ready,
+                None => true,
             }
     }
 
@@ -360,12 +370,11 @@ impl Core {
         match self.platform.register_hotkey(&spec) {
             Ok(()) => tracing::info!(hotkey = %spec, "hotkey registered"),
             Err(PlatformError::Unsupported) => tracing::info!("no global shortcut on this system"),
-            Err(PlatformError::Failed(e)) => {
+            Err(e) => {
                 tracing::warn!(hotkey = %spec, error = %e, "hotkey registration failed");
                 self.errors.push("hotkey_failed");
                 self.platform.tell(&t_with("native_notifyHotkeyFailed", &[("hotkey", &spec)]), MESSAGE_HOLD, true);
             }
-            Err(PlatformError::FocusChanged { .. }) => tracing::warn!("hotkey registration reported a focus change"),
         }
     }
 
@@ -385,10 +394,16 @@ impl Core {
     }
 
     fn send_start(&mut self, mode: Option<InputMode>) {
-        self.retry_after_setup = (self.launched == Some(WindowPlacement::Hidden) && !self.page_ready)
-            .then_some(Pending { start_mode: mode, deadline: None });
-        self.start_offered = true;
-        self.send(&ToExtension::Start { mode });
+        self.start_offered = self.send(&ToExtension::Start { mode });
+    }
+
+    fn start_if_ready(&mut self) {
+        if self.ready() {
+            if let Some(p) = self.pending.take() {
+                self.platform.hide_bubble();
+                self.send_start(p.start_mode);
+            }
+        }
     }
 
     fn send(&self, msg: &ToExtension) -> bool {
@@ -438,11 +453,36 @@ impl Core {
         if let Some(Pending { deadline: Some(deadline), .. }) = &self.pending {
             if now >= *deadline {
                 self.pending = None;
+                // Even after Hello, a hidden window can hang before the mic check.
+                // Don't let it hold the only socket or a later start indefinitely.
+                if self.stop_sent || (self.launched == Some(WindowPlacement::Hidden) && !self.page_ready) {
+                    let connected = self.connected();
+                    self.retire_speech_page();
+                    self.send_after_stop = false;
+                    self.session_active = false;
+                    self.start_offered = false;
+                    if self.stop_sent {
+                        self.end_recording_ui();
+                    }
+                    if connected {
+                        self.update_tray();
+                    }
+                }
                 tracing::warn!("Chrome did not connect in time");
                 self.errors.push("chrome_not_connected");
                 self.platform.tell(&t("native_notifySpeechPageNotConnected"), MESSAGE_HOLD, true);
             }
         }
+    }
+
+    fn retire_speech_page(&mut self) {
+        if let Some(stale) = self.host.take() {
+            let _ = stale.out.send(Reply::error("page_superseded", "a newer speech window was requested"));
+        }
+        self.launched = None;
+        self.launch_id = self.launch_id.wrapping_add(1);
+        self.page_ready = false;
+        self.needs_setup = false;
     }
 
     /// A page closed before it connects sends no Closed event. Limit the connection wait for
@@ -465,7 +505,9 @@ impl Core {
             placement,
             self.platform.hidden_page_has_taskbar_button(),
         );
-        let args = chrome_launch::speech_args(&self.profile_dir, &crate::speech_host::launch_url(&url), placement);
+        let launch_id = self.launch_id.wrapping_add(1);
+        let address = crate::speech_host::launch_url_for(&url, launch_id);
+        let args = chrome_launch::speech_args(&self.profile_dir, &address, placement);
         tracing::info!(?placement, "not connected; starting Chrome");
         if let Err(e) = self.platform.launch_chrome(&args) {
             tracing::warn!(error = %e, "could not start Chrome");
@@ -476,8 +518,11 @@ impl Core {
             }
             return;
         }
+        // A previous window can have opened its socket but not finished its greeting
+        // when the connection wait expired. Only retire it after a successful retry.
+        self.retire_speech_page();
+        debug_assert_eq!(self.launch_id, launch_id);
         self.launched = Some(placement);
-        self.page_ready = false;
         let connect_wait = match placement {
             WindowPlacement::Visible | WindowPlacement::Kept => {
                 self.platform.tell(&t("native_bubbleConsent"), SETUP_HOLD, true);
@@ -510,6 +555,9 @@ impl Core {
                     self.host = None;
                     // Its recording will not say it ended: a send asked for meanwhile is void.
                     self.send_after_stop = false;
+                    if self.stop_sent {
+                        self.pending = None;
+                    }
                     self.start_offered = false;
                     self.session_active = false;
                     self.end_recording_ui();
@@ -536,12 +584,20 @@ impl Core {
             Request::SetMode { mode } => Some(self.set_mode(mode)),
             Request::OpenSettings => Some(self.open_settings()),
             Request::Diagnostics => Some(Reply::Diagnostics { report: self.diagnostics() }),
-            Request::GetConfig => Some(Reply::Config { config: self.config.clone() }),
-            Request::SetConfig { config } => {
-                self.apply_config(config);
-                // The speech page takes the replacement table from here.
-                self.send(&ToExtension::NativeConfig { config: self.config.clone() });
-                Some(Reply::Config { config: self.config.clone() })
+            Request::GetConfig => Some(self.config_reply()),
+            Request::SetConfig { config, if_match } => {
+                if if_match.is_some_and(|revision| revision != self.config_revision) {
+                    Some(Reply::error("config_changed", "settings changed since they were read"))
+                } else if self.config_path.is_none() {
+                    self.warn_if_unsaved();
+                    Some(Reply::error("config_save_failed", "settings cannot be saved"))
+                } else if !self.apply_config(config) {
+                    Some(Reply::error("config_save_failed", "settings could not be saved"))
+                } else {
+                    // The speech page takes the replacement table from here.
+                    self.send(&ToExtension::NativeConfig { config: self.config.clone() });
+                    Some(self.config_reply())
+                }
             }
             Request::OpenLink { link } => Some(match self.platform.open_url(&link.url(env!("CARGO_PKG_VERSION"))) {
                 Ok(()) => Reply::Ok,
@@ -553,8 +609,10 @@ impl Core {
                 let _ = out.send(Reply::Ok);
                 return Flow::Quit;
             }
-            Request::HostHello { origin } => {
-                if self.host.is_some() {
+            Request::HostHello { origin, launch_id } => {
+                if launch_id != self.launch_id {
+                    let _ = out.send(Reply::error("page_superseded", "a newer speech window was opened"));
+                } else if self.host.is_some() {
                     // The recognizer channel is not first-come-first-served. A live page is never
                     // displaced by another local process that managed to open a socket.
                     tracing::warn!(%origin, "host attach refused: one is already connected");
@@ -675,6 +733,11 @@ impl Core {
         }
         let copied = match self.platform.copy_selection() {
             Ok(copied) => copied,
+            #[cfg(windows)]
+            Err(PlatformError::ClipboardRestoreFailed { .. }) => {
+                self.notify_clipboard_restore_failed();
+                return;
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "could not copy the selection");
                 self.platform.tell(&t("native_bubbleKeysUnsupported"), MESSAGE_HOLD, false);
@@ -738,7 +801,7 @@ impl Core {
     }
 
     fn toggle(&mut self, mode: Option<InputMode>) -> Reply {
-        if self.recording {
+        if (self.recording && !self.stop_sent) || self.pending.is_some() || self.start_offered {
             self.stop_recording()
         } else {
             self.start_recording(mode)
@@ -746,6 +809,11 @@ impl Core {
     }
 
     fn start_recording(&mut self, mode: Option<InputMode>) -> Reply {
+        // The page can serve only one session. A Start during Stop must wait for
+        // Ended, otherwise the old Started can also be mistaken for the new one.
+        if self.start_offered || (self.session_active && !self.stop_sent) {
+            return Reply::Ok;
+        }
         if self.ready() {
             self.send_start(mode);
             return Reply::Ok;
@@ -755,7 +823,9 @@ impl Core {
             p.start_mode = mode;
             return Reply::Ok;
         }
-        self.pending = Some(Pending { start_mode: mode, deadline: None });
+        let waiting_for_hidden = self.connected() && self.launched == Some(WindowPlacement::Hidden);
+        let deadline = (self.stop_sent || waiting_for_hidden).then(|| (self.now)() + CHROME_WAIT);
+        self.pending = Some(Pending { start_mode: mode, deadline });
         if self.connected() || self.relaunch.is_some() {
             return Reply::Ok; // the first-run window is up, or Chrome is about to start again
         }
@@ -775,13 +845,9 @@ impl Core {
     /// missing comes back on screen: for consent as the first-run window, for the microphone as a
     /// window that stays (the grant did not hold, so hiding it again would only ask again).
     fn page_closed(&mut self) {
-        let retry = self.retry_after_setup.take();
         let next = match self.launched.take() {
             Some(WindowPlacement::Visible) if self.config.consented => Some(WindowPlacement::Hidden),
             Some(WindowPlacement::Hidden) if self.needs_setup => {
-                if self.pending.is_none() {
-                    self.pending = retry;
-                }
                 if self.config.consented {
                     self.keep_visible = true;
                     Some(WindowPlacement::Kept)
@@ -789,8 +855,8 @@ impl Core {
                     Some(WindowPlacement::Visible)
                 }
             }
-            Some(WindowPlacement::Visible | WindowPlacement::Kept) => {
-                // The user closed it: nothing to wait for any more.
+            Some(_) => {
+                // Closed during setup or before a hidden page finished checking the mic.
                 if self.pending.take().is_some() {
                     self.platform.hide_bubble();
                 }
@@ -802,19 +868,26 @@ impl Core {
         self.needs_setup = false;
         // Consent or a permission prompt can arrive after a stop or timeout. Neither renews it.
         if let Some(placement) = next.filter(|_| self.pending.is_some()) {
+            if let Some(p) = self.pending.as_mut() {
+                p.deadline = None; // the next window gets its own connection deadline
+            }
             self.relaunch = Some(((self.now)() + RELAUNCH_DELAY, placement));
         }
     }
 
     fn stop_recording(&mut self) -> Reply {
         self.silence_stop_at = None;
-        self.stop_sent = true;
-        let cancelled_setup = self.retry_after_setup.take().is_some() && self.needs_setup;
-        if self.pending.take().is_some() || cancelled_setup {
-            self.relaunch = None;
+        let already_stopping = self.stop_sent;
+        self.stop_sent |= self.start_offered || self.session_active;
+        // Withdraw unacknowledged starts. An already active session can still finish its
+        // last words before Ended (including the user's "stop and send" action).
+        self.start_offered = false;
+        self.relaunch = None;
+        let cancelled = self.pending.take().is_some();
+        if cancelled {
             self.platform.hide_bubble(); // "connecting…"
         }
-        if self.send(&ToExtension::Stop) {
+        if already_stopping || self.send(&ToExtension::Stop) || cancelled {
             Reply::Ok
         } else {
             Reply::error("not_connected", "the vtype extension is not connected")
@@ -896,14 +969,13 @@ impl Core {
                 self.send(&ToExtension::SetMode { mode: self.mode });
                 self.send(&ToExtension::GetState);
                 // The first-run window only asks; the recording starts once it is hidden.
-                if self.ready() {
-                    if let Some(p) = self.pending.take() {
-                        self.platform.hide_bubble(); // "connecting…"
-                        self.send_start(p.start_mode);
+                self.start_if_ready();
+                if !self.stop_sent && self.launched != Some(WindowPlacement::Hidden) {
+                    // Visible setup can take as long as the user needs. A hidden page
+                    // still has to report its microphone check within the launch timeout.
+                    if let Some(p) = self.pending.as_mut() {
+                        p.deadline = None;
                     }
-                } else if let Some(p) = self.pending.as_mut() {
-                    // Connected to the setup or microphone window: wait for the user.
-                    p.deadline = None;
                 }
                 self.update_tray();
             }
@@ -927,30 +999,25 @@ impl Core {
                 tracing::info!(consented, mic_granted, "speech page state");
                 self.page_ready = consented && mic_granted;
                 self.needs_setup = !self.page_ready;
-                if self.page_ready {
-                    self.retry_after_setup = None;
-                } else if self.retry_after_setup.is_some() {
+                if self.needs_setup && self.launched == Some(WindowPlacement::Hidden) && self.pending.is_some() {
                     // The page closes itself; page_closed() starts it again on screen.
                     self.platform.tell(&t("native_bubbleConsent"), SETUP_HOLD, true);
                 }
-                // A kept window just got the microphone: the waiting recording starts.
-                if self.launched == Some(WindowPlacement::Kept) && self.page_ready {
-                    if let Some(p) = self.pending.take() {
-                        self.platform.hide_bubble();
-                        self.send_start(p.start_mode);
-                    }
+                if self.page_ready {
+                    self.start_if_ready();
                 }
             }
             FromExtension::State { mode, recording } => {
                 self.mode = mode;
-                if self.recording != recording {
-                    self.recording = recording;
-                    if recording {
-                        self.show_icon(IconState::Recording);
-                        self.hide_kept_while_recording();
-                    } else {
-                        self.end_recording_ui();
-                    }
+                // A status snapshot may arrive after Stop. Only an accepted Started event
+                // can open a session, never a late snapshot of the page.
+                if self.recording && !recording {
+                    // A disconnected recognizer can lose Ended. Don't keep its
+                    // pending send or accept text once it reports being idle.
+                    self.session_active = false;
+                    self.send_after_stop = false;
+                    self.end_recording_ui();
+                    self.start_if_ready();
                 }
                 self.update_tray();
             }
@@ -972,8 +1039,7 @@ impl Core {
                 }
             }
             FromExtension::SetNativeConfig { config } => {
-                self.apply_config(config);
-                self.send(&ToExtension::NativeConfig { config: self.config.clone() });
+                self.apply_local_config(config);
             }
             FromExtension::GetNativeConfig => {
                 self.send(&ToExtension::NativeConfig { config: self.config.clone() });
@@ -1152,6 +1218,9 @@ impl Core {
             }
             SessionEvent::Ended { reason, code } => {
                 tracing::info!(reason = %reason, code = ?code, "session ended");
+                if !self.stop_sent && self.launched == Some(WindowPlacement::Hidden) {
+                    self.pending = None;
+                }
                 self.session_active = false;
                 self.start_offered = false;
                 if let Some(code) = code {
@@ -1162,8 +1231,15 @@ impl Core {
                 if std::mem::take(&mut self.send_after_stop) {
                     self.press(EditKeys::Send(self.config.send_key));
                 }
+                self.start_if_ready();
             }
         }
+    }
+
+    #[cfg(windows)]
+    fn notify_clipboard_restore_failed(&mut self) {
+        self.errors.push("clipboard_restore_failed");
+        self.platform.tell(&t("native_notifyClipboardRestoreFailed"), MESSAGE_HOLD, true);
     }
 
     /// Puts recognized text into the foreground app. Never into a password field; words for
@@ -1246,6 +1322,32 @@ impl Core {
                 self.platform.tell(&t("native_notifyFocusChanged"), MESSAGE_HOLD, true);
                 Put::Refused
             }
+            #[cfg(windows)]
+            Err(PlatformError::ClipboardRestoreFailed { paste_sent }) => {
+                self.send_after_stop = false;
+                self.notify_clipboard_restore_failed();
+                // Never offer to insert the same words a second time after sending
+                // the paste shortcut. Don't send an unconfirmed template either.
+                if paste_sent {
+                    Put::Uncertain
+                } else if self.can_keep() {
+                    self.keep(words);
+                    Put::Kept
+                } else {
+                    Put::Refused
+                }
+            }
+            #[cfg(windows)]
+            Err(PlatformError::ClipboardUnavailable) => {
+                self.send_after_stop = false;
+                self.errors.push("clipboard_unavailable");
+                if self.can_keep() {
+                    self.keep(words);
+                    return Put::Kept;
+                }
+                self.platform.tell(&t("native_notifyWordsLost"), MESSAGE_HOLD, true);
+                Put::Refused
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "could not insert; copying instead");
                 self.errors.push("inject_failed");
@@ -1265,18 +1367,57 @@ impl Core {
         }
     }
 
-    fn save_config(&mut self) {
-        if let Some(path) = &self.config_path {
-            if let Err(e) = config::save(path, &self.config) {
-                tracing::warn!(error = %e, "could not save config.json");
-                self.errors.push("config_save_failed");
-            }
-        } else if std::mem::take(&mut self.tell_unsaved) {
+    fn config_reply(&self) -> Reply {
+        Reply::Config { config: self.config.clone(), revision: self.config_revision }
+    }
+
+    fn warn_if_unsaved(&mut self) {
+        if std::mem::take(&mut self.tell_unsaved) {
             self.platform.tell(&t("native_notifyConfigUnreadable"), MESSAGE_HOLD, true);
         }
     }
 
-    fn apply_config(&mut self, mut new: NativeConfig) {
+    fn warn_write_failure(&mut self) {
+        if !self.write_failure_shown {
+            self.write_failure_shown = true;
+            self.platform.tell(&t("native_notifyConfigWriteFailed"), MESSAGE_HOLD, true);
+        }
+    }
+
+    fn save_config(&mut self) {
+        if !self.try_save_config() {
+            self.warn_write_failure();
+        }
+    }
+
+    fn try_save_config(&mut self) -> bool {
+        // Some actions (for example moving the mic) have already taken effect in memory,
+        // even if the file is temporarily unavailable. Invalidate older reads in either case.
+        self.config_revision = self.config_revision.wrapping_add(1);
+        let Some(path) = &self.config_path else {
+            self.warn_if_unsaved();
+            return true; // local actions still work in memory when the file was unreadable
+        };
+        if let Err(e) = config::save(path, &self.config) {
+            tracing::warn!(error = %e, "could not save config.json");
+            self.errors.push("config_save_failed");
+            return false;
+        }
+        self.write_failure_shown = false;
+        true
+    }
+
+    // Local menus need a notification and their original check marks if the write fails.
+    // The settings page reports errors in the form itself.
+    fn apply_local_config(&mut self, new: NativeConfig) {
+        if !self.apply_config(new) {
+            self.warn_write_failure();
+            self.update_tray();
+        }
+        self.send(&ToExtension::NativeConfig { config: self.config.clone() });
+    }
+
+    fn apply_config(&mut self, mut new: NativeConfig) -> bool {
         // The extension does not know where the icon was dragged to; keep that here.
         if new.icon.x.is_none() && new.icon.y.is_none() {
             new.icon.x = self.config.icon.x;
@@ -1289,7 +1430,12 @@ impl Core {
         let icon_changed = new.icon.visible != self.config.icon.visible;
         let scale_changed = new.icon.scale != self.config.icon.scale;
         let beside_changed = new.beside_field != self.config.beside_field;
-        self.config = new;
+        // No platform or page sees the new settings until the write succeeds.
+        let old = std::mem::replace(&mut self.config, new);
+        if !self.try_save_config() {
+            self.config = old;
+            return false;
+        }
         // Turned off during a recording: the stop already counting does not come either.
         if self.config.silence_stop_sec == 0 {
             self.silence_stop_at = None;
@@ -1303,7 +1449,6 @@ impl Core {
                 self.platform.hide_beside();
             }
         }
-        self.save_config();
         if hotkey_changed {
             self.register_hotkey();
         }
@@ -1325,6 +1470,7 @@ impl Core {
             self.send(&ToExtension::SetMode { mode: self.mode });
         }
         self.update_tray();
+        true
     }
 
     /// A field taking the focus brings the floating mic there (where the platform can move it).
@@ -1428,6 +1574,8 @@ impl Core {
             self.config.icon.scale = scale;
             self.save_config();
             self.platform.set_icon_scale(scale);
+        } else if self.write_failure_shown {
+            self.save_config(); // the same preset can retry a failed write
         }
         self.update_tray();
         self.show_kept();
@@ -1479,14 +1627,12 @@ impl Core {
                 MenuAction::ToggleIconVisible => {
                     let mut c = self.config.clone();
                     c.icon.visible = !c.icon.visible;
-                    self.apply_config(c);
-                    self.send(&ToExtension::NativeConfig { config: self.config.clone() });
+                    self.apply_local_config(c);
                 }
                 MenuAction::ToggleHideOnFullscreen => {
                     let mut c = self.config.clone();
                     c.icon.hide_on_fullscreen = !c.icon.hide_on_fullscreen;
-                    self.apply_config(c);
-                    self.send(&ToExtension::NativeConfig { config: self.config.clone() });
+                    self.apply_local_config(c);
                 }
                 MenuAction::SetMode(mode) => {
                     let _ = self.set_mode(mode);
@@ -1695,6 +1841,8 @@ pub mod tests {
         pub chrome: Mutex<Option<Result<(), PlatformError>>>,
         /// What `copy_selection` finds selected.
         pub selection: Mutex<Option<String>>,
+        #[cfg(windows)]
+        pub selection_error: Mutex<Option<PlatformError>>,
         /// Acts like Windows: the floating mic comes to fields.
         pub icon_follows: Mutex<bool>,
         /// Acts like Wayland: no mic to keep words above.
@@ -1778,6 +1926,10 @@ pub mod tests {
         }
         fn copy_selection(&self) -> Result<Option<String>, PlatformError> {
             self.log("copy selection".into());
+            #[cfg(windows)]
+            if let Some(error) = self.selection_error.lock().unwrap().take() {
+                return Err(error);
+            }
             Ok(self.selection.lock().unwrap().clone())
         }
         fn show_templates(&self, list: &menu::TemplateList) {
@@ -1919,7 +2071,7 @@ pub mod tests {
         pub fn page_hello(&mut self) {
             self.core.handle(Event::Request {
                 conn: 1,
-                req: Request::HostHello { origin: "http://127.0.0.1:47213".into() },
+                req: Request::HostHello { origin: "http://127.0.0.1:47213".into(), launch_id: self.core.launch_id },
                 out: self.host_tx.clone(),
             });
             self.ext(json!({"type":"hello","extensionVersion":"desktop-page"}));
@@ -1928,7 +2080,10 @@ pub mod tests {
         pub fn attach_host(&mut self) {
             self.core.handle(Event::Request {
                 conn: 1,
-                req: Request::HostHello { origin: "chrome-extension://abcdefghijklmnopabcdefghijklmnop/".into() },
+                req: Request::HostHello {
+                    origin: "chrome-extension://abcdefghijklmnopabcdefghijklmnop/".into(),
+                    launch_id: 0,
+                },
                 out: self.host_tx.clone(),
             });
         }
@@ -1974,7 +2129,7 @@ pub mod tests {
         let (other_tx, _other_rx) = mpsc::channel();
         h.core.handle(Event::Request {
             conn: 2,
-            req: Request::HostHello { origin: "http://127.0.0.1:47213".into() },
+            req: Request::HostHello { origin: "http://127.0.0.1:47213".into(), launch_id: 0 },
             out: other_tx,
         });
         h.core.handle(Event::Request {
@@ -2043,7 +2198,8 @@ pub mod tests {
             let stream = listener.incoming().next().unwrap().unwrap();
             serve_connection(stream, tx);
         });
-        let reply = ipc::request_at(&endpoint, &Request::HostHello { origin: "http://127.0.0.1".into() }).unwrap();
+        let reply = ipc::request_at(&endpoint, &Request::HostHello { origin: "http://127.0.0.1".into(), launch_id: 0 })
+            .unwrap();
         assert!(matches!(reply, Reply::Error { ref code, .. } if code == "privileged_channel"), "{reply:?}");
         server.join().unwrap();
         assert!(!rx.try_iter().any(|ev| matches!(ev, Event::Request { req: Request::HostHello { .. }, .. })));
@@ -2095,6 +2251,8 @@ pub mod tests {
         let calls = h.fake.take();
         assert!(calls.contains(&chrome_call(&format!("{PAGE}?consent=1"), WindowPlacement::Hidden)), "{calls:?}");
         h.page_hello();
+        assert!(!h.sent().iter().any(|m| m["type"] == "start"));
+        h.ext(json!({"type":"page-state","consented":true,"micGranted":true}));
         assert_eq!(h.sent().last().unwrap(), &json!({"type":"start","mode":"en"}));
         assert!(h.core.next_deadline().is_none());
     }
@@ -2136,7 +2294,7 @@ pub mod tests {
         h.core.config.consented = true;
         h.cli(Request::Start { mode: Some(InputMode::Kana) });
         h.page_hello();
-        h.sent(); // the off-screen page was asked to record; it has no microphone
+        assert!(!h.sent().iter().any(|m| m["type"] == "start"));
         h.ext(json!({"type":"page-state","consented":true,"micGranted":false}));
         assert!(h.fake.take().contains(&format!("tell {} 30s notify=true", t("native_bubbleConsent"))));
         h.core.handle(Event::Closed { conn: 1 });
@@ -2178,6 +2336,36 @@ pub mod tests {
             h.core.tick();
             assert!(h.core.pending.is_some());
             assert!(h.core.next_deadline().is_none());
+            assert!(!h.sent().iter().any(|m| m["type"] == "start"));
+        }
+    }
+
+    #[test]
+    fn a_retried_setup_retires_a_late_socket_before_or_after_the_new_page_connects() {
+        for timing in ["opening", "before", "after"] {
+            let mut h = Harness::new();
+            h.cli(Request::Start { mode: None });
+            let stale = Request::HostHello { origin: "http://127.0.0.1:47213".into(), launch_id: h.core.launch_id };
+            let (out, events) = mpsc::channel();
+            if timing == "opening" {
+                h.core.handle(Event::Request { conn: 2, req: stale.clone(), out: out.clone() });
+            }
+            h.advance(SETUP_HOLD);
+            h.core.tick();
+            h.cli(Request::Start { mode: None });
+            if timing == "after" {
+                h.page_hello();
+            }
+            if timing != "opening" {
+                h.core.handle(Event::Request { conn: 2, req: stale, out });
+            }
+            assert!(matches!(events.try_recv(), Ok(Reply::Error { code, .. }) if code == "page_superseded"));
+            h.core.handle(Event::Closed { conn: 2 });
+            if timing != "after" {
+                h.page_hello();
+            }
+            assert_eq!(h.core.host.as_ref().unwrap().conn, 1);
+            assert!(h.core.connected() && h.core.pending.is_some());
             assert!(!h.sent().iter().any(|m| m["type"] == "start"));
         }
     }
@@ -2271,15 +2459,167 @@ pub mod tests {
         let mut h = Harness::new();
         h.cli(Request::Start { mode: None });
         h.fake.take();
-        h.cli(Request::Stop);
+        assert_eq!(h.cli(Request::Stop), Reply::Ok);
         assert!(h.fake.take().contains(&"hide bubble".to_string()));
         assert!(h.core.next_deadline().is_none());
     }
 
     #[test]
+    fn stop_before_started_rejects_a_late_start_state_and_text() {
+        let mut h = Harness::new();
+        h.connect(); // a start went out, no acknowledgement yet
+        assert_eq!(h.cli(Request::Stop), Reply::Ok);
+        assert_eq!(h.sent(), vec![json!({"type":"stop"})]);
+        session(&mut h, json!({"kind":"started"}));
+        h.ext(json!({"type":"state","mode":"normal","recording":true}));
+        session(&mut h, json!({"kind":"final","text":"late"}));
+        assert!(!h.core.recording && !h.core.session_active);
+        assert!(!h.fake.take().iter().any(|call| call.starts_with("inject")));
+        session(&mut h, json!({"kind":"ended","reason":"user"}));
+        h.cli(Request::Start { mode: None });
+        session(&mut h, json!({"kind":"started"}));
+        assert!(h.core.recording);
+    }
+
+    #[test]
+    fn a_restart_waits_for_the_previous_end_and_only_accepts_the_new_start() {
+        for acknowledged in [false, true] {
+            let mut h = Harness::new();
+            if acknowledged {
+                recording(&mut h);
+            } else {
+                h.connect();
+            }
+            h.cli(Request::Stop);
+            assert_eq!(h.sent(), vec![json!({"type":"stop"})]);
+            h.cli(Request::Start { mode: Some(InputMode::Kana) });
+            // The page ignores Start until its current recognizer is finished.
+            h.ext(json!({"type":"page-state","consented":true,"micGranted":true}));
+            assert!(h.sent().is_empty());
+            if !acknowledged {
+                session(&mut h, json!({"kind":"started"}));
+                session(&mut h, json!({"kind":"final","text":"late"}));
+                assert!(!h.core.recording && !h.core.session_active);
+                assert!(!h.fake.take().iter().any(|c| c.starts_with("inject")));
+            }
+            session(&mut h, json!({"kind":"ended","reason":"user"}));
+            assert_eq!(h.sent(), vec![json!({"type":"start","mode":"kana"})]);
+            h.ext(json!({"type":"state","mode":"normal","recording":false}));
+            session(&mut h, json!({"kind":"started"}));
+            assert!(h.core.session_active && h.core.recording);
+            assert!(h.core.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn toggling_during_stop_can_queue_then_cancel_a_restart() {
+        for cancel in [false, true] {
+            let mut h = Harness::new();
+            recording(&mut h);
+            h.cli(Request::Toggle { mode: None });
+            h.cli(Request::Toggle { mode: None });
+            assert!(h.core.pending.is_some());
+            if cancel {
+                h.cli(Request::Toggle { mode: None });
+            }
+            assert_eq!(h.sent(), vec![json!({"type":"stop"})]);
+            session(&mut h, json!({"kind":"ended","reason":"user"}));
+            assert_eq!(h.sent().iter().any(|m| m["type"] == "start"), !cancel);
+            assert!(h.core.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn a_lost_stop_ack_cannot_restart_late_or_block_the_next_press() {
+        let mut h = Harness::new();
+        h.core.config.consented = true;
+        recording(&mut h);
+        h.cli(Request::Stop);
+        h.cli(Request::Start { mode: None });
+        h.sent();
+        h.advance(CHROME_WAIT);
+        h.core.tick();
+        session(&mut h, json!({"kind":"ended","reason":"user"}));
+        assert!(!h.core.recording && !h.core.connected());
+        assert!(!h.sent().iter().any(|m| m["type"] == "start"));
+        h.cli(Request::Start { mode: None });
+        assert!(h.fake.take().iter().any(|call| call.starts_with("chrome ")));
+    }
+
+    #[test]
+    fn a_hidden_page_that_never_finishes_its_mic_check_can_be_retried() {
+        let mut h = Harness::new();
+        h.core.config.consented = true;
+        h.cli(Request::Start { mode: None });
+        h.page_hello();
+        h.fake.take();
+        h.advance(CHROME_WAIT);
+        h.core.tick();
+        assert!(h.core.pending.is_none());
+        h.cli(Request::Start { mode: None });
+        assert!(h.fake.take().iter().any(|call| call.starts_with("chrome ")));
+        assert!(h.core.next_deadline().is_some());
+        h.page_hello();
+        h.ext(json!({"type":"page-state","consented":true,"micGranted":true}));
+        assert_eq!(h.sent().iter().filter(|m| m["type"] == "start").count(), 1);
+    }
+
+    #[test]
+    fn toggling_again_cancels_connection_consent_relaunch_and_start_waits() {
+        for stage in 0..4 {
+            let mut h = Harness::new();
+            h.core.handle(Event::Platform(PlatformEvent::ToggleRequested));
+            if stage > 0 {
+                h.page_hello();
+            }
+            if stage > 1 {
+                h.ext(json!({"type":"consent"}));
+                h.core.handle(Event::Closed { conn: 1 });
+            }
+            if stage > 2 {
+                h.advance(RELAUNCH_DELAY);
+                h.core.tick();
+                h.page_hello();
+                h.ext(json!({"type":"page-state","consented":true,"micGranted":true}));
+                assert!(h.sent().iter().any(|m| m["type"] == "start"));
+            }
+            h.fake.take();
+            h.core.handle(Event::Platform(PlatformEvent::Menu(MenuAction::ToggleRecording)));
+            assert!(!h.sent().iter().any(|m| m["type"] == "start"), "stage {stage}");
+            assert!(h.core.pending.is_none() && !h.core.start_offered, "stage {stage}");
+            if stage == 1 {
+                h.ext(json!({"type":"consent"}));
+                h.core.handle(Event::Closed { conn: 1 });
+            }
+            h.advance(RELAUNCH_DELAY + SETUP_HOLD);
+            h.core.tick();
+            assert!(!h.fake.take().iter().any(|c| c.starts_with("chrome ")), "stage {stage}");
+        }
+    }
+
+    #[test]
+    fn a_late_permission_notice_after_ended_never_relaunches_the_page() {
+        for granted in [false, true] {
+            let mut h = Harness::new();
+            h.core.config.consented = true;
+            h.cli(Request::Start { mode: None });
+            h.page_hello();
+            if granted {
+                h.ext(json!({"type":"page-state","consented":true,"micGranted":true}));
+                session(&mut h, json!({"kind":"started"}));
+            }
+            session(&mut h, json!({"kind":"ended","reason":"user"}));
+            h.ext(json!({"type":"page-state","consented":true,"micGranted":false}));
+            h.core.handle(Event::Closed { conn: 1 });
+            assert!(h.core.pending.is_none() && h.core.relaunch.is_none());
+        }
+    }
+
+    #[test]
     fn toggle_while_connected_starts_then_stops() {
         let mut h = Harness::new();
-        h.connect();
+        h.page_hello();
+        h.sent();
         h.cli(Request::Toggle { mode: None });
         assert_eq!(h.sent(), vec![json!({"type":"start"})]);
         h.ext(json!({"type":"session","event":{"kind":"started"}}));
@@ -2810,6 +3150,18 @@ pub mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn a_failed_selection_restore_reports_the_problem_without_saving_a_template() {
+        let mut h = Harness::new();
+        h.connect();
+        *h.fake.selection_error.lock().unwrap() = Some(PlatformError::ClipboardRestoreFailed { paste_sent: false });
+        h.core.handle(Event::Platform(PlatformEvent::Menu(MenuAction::AddSelectionAsTemplate)));
+        let calls = h.fake.take();
+        assert!(calls.contains(&format!("tell {} 6s notify=true", t("native_notifyClipboardRestoreFailed"))));
+        assert!(h.core.config.templates.is_empty());
+    }
+
+    #[test]
     fn a_password_selection_is_not_copied_into_a_template() {
         let mut h = Harness::new();
         h.connect();
@@ -2912,6 +3264,12 @@ pub mod tests {
         let injected: Vec<String> = h.fake.take().into_iter().filter(|c| c.starts_with("inject ")).collect();
         assert_eq!(injected, vec!["inject 甲 Auto", "inject 丙 Auto", "inject 乙 Auto"]);
         assert_eq!(h.core.received_final_count, 3);
+        // A second Start on the active page is idempotent. Only a new
+        // recognition after Ended resets the diagnostic sequence.
+        h.cli(Request::Start { mode: None });
+        assert!(h.sent().is_empty());
+        assert_eq!(h.core.received_final_count, 3);
+        session(&mut h, json!({"kind":"ended","reason":"user"}));
         h.cli(Request::Start { mode: None });
         session(&mut h, json!({"kind":"started"}));
         assert_eq!(h.core.received_final_count, 0);
@@ -3332,6 +3690,45 @@ pub mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn a_failed_restore_does_not_trigger_a_second_paste_or_send() {
+        for paste_sent in [false, true] {
+            let mut h = Harness::new();
+            recording(&mut h);
+            h.core.handle(Event::Platform(PlatformEvent::MicButton(MicButton::Send)));
+            *h.fake.inject.lock().unwrap() = Some(Err(PlatformError::ClipboardRestoreFailed { paste_sent }));
+            session(&mut h, json!({"kind":"final","text":"words"}));
+            session(&mut h, json!({"kind":"ended","reason":"stopped"}));
+            let calls = h.fake.take();
+            assert!(!calls.iter().any(|c| c.starts_with("copy ") || c.starts_with("keys ")));
+            assert_eq!(h.core.kept, if paste_sent { "" } else { "words" });
+            assert!(calls.contains(&format!("tell {} 6s notify=true", t("native_notifyClipboardRestoreFailed"))));
+            assert_ne!(t("native_notifyClipboardRestoreFailed"), "native_notifyClipboardRestoreFailed");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn an_unpreserved_clipboard_is_never_overwritten_by_a_fallback_copy() {
+        for cannot_keep in [false, true] {
+            let mut h = Harness::new();
+            h.connect();
+            *h.fake.cannot_keep.lock().unwrap() = cannot_keep;
+            *h.fake.inject.lock().unwrap() = Some(Err(PlatformError::ClipboardUnavailable));
+            session(&mut h, json!({"kind":"started"}));
+            session(&mut h, json!({"kind":"final","text":"words"}));
+            session(&mut h, json!({"kind":"ended","reason":"stopped"}));
+            let calls = h.fake.take();
+            assert!(!calls.iter().any(|c| c.starts_with("copy ")));
+            if cannot_keep {
+                assert!(calls.contains(&format!("tell {} 6s notify=true", t("native_notifyWordsLost"))));
+            } else {
+                assert_eq!(h.core.kept, "words");
+            }
+        }
+    }
+
+    #[test]
     fn words_that_can_be_neither_typed_nor_copied_are_kept() {
         let mut h = Harness::new();
         h.connect();
@@ -3368,21 +3765,99 @@ pub mod tests {
     }
 
     #[test]
+    fn a_stale_page_cannot_undo_a_tray_resize_or_drag() {
+        let mut h = Harness::new();
+        let path = std::env::temp_dir().join(format!("vtype-test-revision-{}.json", std::process::id()));
+        h.core.config_path = Some(path.clone());
+        let Reply::Config { mut config, revision } = h.cli(Request::GetConfig) else { panic!("expected config") };
+        config.input_mode = InputMode::Kana;
+        h.core.handle(Event::Platform(PlatformEvent::Menu(MenuAction::SetIconScale(200))));
+        h.core.handle(Event::Platform(PlatformEvent::IconMoved { x: 35, y: 80 }));
+        let stale = h.cli(Request::SetConfig { config, if_match: Some(revision) });
+        assert!(matches!(stale, Reply::Error { code, .. } if code == "config_changed"));
+        assert_eq!(h.core.icon_position(), Some((35, 80)));
+        assert_eq!(h.core.config().icon.scale, 200);
+        assert_eq!(config::load(&path).0, *h.core.config());
+        let Reply::Config { mut config, revision } = h.cli(Request::GetConfig) else { panic!("expected config") };
+        config.input_mode = InputMode::Kana;
+        let saved = h.cli(Request::SetConfig { config, if_match: Some(revision) });
+        assert!(matches!(saved, Reply::Config { revision: next, .. } if next != revision));
+        let (mut disk, outcome) = config::load(&path);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(outcome, config::LoadOutcome::Loaded);
+        assert_eq!(disk.input_mode, InputMode::Kana);
+        assert_eq!(disk.icon.scale, 200);
+        assert_eq!((disk.icon.x.take(), disk.icon.y.take()), (Some(35), Some(80)));
+    }
+
+    #[test]
+    fn a_failed_write_leaves_both_the_file_and_the_running_settings_alone() {
+        let mut h = Harness::new();
+        let path = std::env::temp_dir().join(format!("vtype-test-save-failure-{}.json", std::process::id()));
+        let before = h.core.config().clone();
+        config::save(&path, &before).unwrap();
+        // A directory where the temporary file must be written makes this fail even as admin.
+        let tmp = path.with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        h.core.config_path = Some(path.clone());
+        let mut config = before.clone();
+        config.input_mode = InputMode::Kana;
+        config.icon.scale = 175;
+        let result = h.cli(Request::SetConfig { config, if_match: Some(0) });
+        std::fs::remove_dir(tmp).unwrap();
+        let disk = config::load(&path).0;
+        std::fs::remove_file(path).unwrap();
+        assert!(matches!(result, Reply::Error { code, .. } if code == "config_save_failed"));
+        assert_eq!(h.core.config(), &before);
+        assert_eq!(disk, before);
+        assert!(h.fake.take().is_empty() && h.sent().is_empty());
+    }
+
+    #[test]
+    fn a_tray_resize_reports_a_failed_write_once_and_the_same_preset_retries() {
+        let mut h = Harness::new();
+        let path = std::env::temp_dir().join(format!("vtype-test-tray-write-{}.json", std::process::id()));
+        config::save(&path, h.core.config()).unwrap();
+        let tmp = path.with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        h.core.config_path = Some(path.clone());
+        let resize = |h: &mut Harness, value| {
+            h.core.handle(Event::Platform(PlatformEvent::Menu(MenuAction::SetIconScale(value))));
+        };
+        resize(&mut h, 150);
+        resize(&mut h, 200);
+        let failed = h.fake.take();
+        let on_disk = config::load(&path).0.icon.scale;
+        std::fs::remove_dir(tmp).unwrap();
+        resize(&mut h, 200);
+        let retried = config::load(&path).0.icon.scale;
+        std::fs::remove_file(path).unwrap();
+        let notice = format!("tell {} 6s notify=true", t("native_notifyConfigWriteFailed"));
+        assert_eq!(failed.iter().filter(|c| **c == notice).count(), 1);
+        assert_eq!(on_disk, 100);
+        assert_eq!(retried, 200);
+        assert!(!h.core.write_failure_shown);
+    }
+
+    #[test]
     fn settings_that_cannot_be_saved_because_the_file_was_unread_are_told_about_once() {
         let mut h = Harness::new();
         h.core.config_was_unread();
-        h.cli(Request::SetConfig { config: NativeConfig { hotkey: Some("Ctrl+Alt+V".into()), ..Default::default() } });
+        let config = NativeConfig { hotkey: Some("Ctrl+Alt+V".into()), ..Default::default() };
+        let reply = h.cli(Request::SetConfig { config, if_match: Some(0) });
+        assert!(matches!(reply, Reply::Error { code, .. } if code == "config_save_failed"));
+        assert_eq!(h.core.config().hotkey, None);
         let told = format!("tell {} 6s notify=true", t("native_notifyConfigUnreadable"));
         assert_ne!(t("native_notifyConfigUnreadable"), "native_notifyConfigUnreadable");
         assert_eq!(h.fake.take().iter().filter(|c| **c == told).count(), 1);
-        h.cli(Request::SetConfig { config: NativeConfig::default() });
+        h.cli(Request::SetConfig { config: NativeConfig::default(), if_match: Some(0) });
         assert!(!h.fake.take().contains(&told));
     }
 
     #[test]
     fn nothing_is_told_about_saving_when_the_file_was_read() {
         let mut h = Harness::new();
-        h.cli(Request::SetConfig { config: NativeConfig::default() });
+        h.cli(Request::SetConfig { config: NativeConfig::default(), if_match: None });
         assert!(!h.fake.take().iter().any(|c| c.contains(&t("native_notifyConfigUnreadable"))));
     }
 
@@ -3483,7 +3958,10 @@ pub mod tests {
         h.cli(Request::Start { mode: None });
         assert!(h.fake.take().iter().any(|call| call.contains("taskbar=0")));
         h.page_hello();
-        h.sent();
+        h.ext(json!({"type":"page-state","consented":true,"micGranted":true}));
+        assert!(h.sent().iter().any(|message| message["type"] == "start"));
+        session(&mut h, json!({"kind":"started"}));
+        session(&mut h, json!({"kind":"ended","reason":"user"}));
         h.fake.take();
         // A taskbar-less speech window regaining focus must never be able to summon settings.
         h.ext(json!({"type":"open-settings"}));

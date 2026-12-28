@@ -257,6 +257,17 @@ describe("the speech page and the desktop app", () => {
     expect(FakeSpeechRecognition.instances.some((i) => i.startCalls > 0)).toBe(false);
   });
 
+  it("closes a superseded launch without retrying or starting recognition", async () => {
+    page = makePage(`${PAGE}?setup=1`, "prompt");
+    const s = FakeSocket.all[0]!;
+    s.open();
+    s.onclose?.({ code: 4001 });
+    await flush(vi, RETRY_FIRST_MS * 2);
+    expect(closed).toBe(1);
+    expect(FakeSocket.all).toHaveLength(1);
+    expect(page.offscreen.sessionId).toBeNull();
+  });
+
   it("a lost connection stops the recording and is retried", async () => {
     page = makePage();
     const s = await connected();

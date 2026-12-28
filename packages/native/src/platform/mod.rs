@@ -41,6 +41,14 @@ pub enum PlatformError {
     /// first field before that: all of it put in again later would double its beginning.
     #[error("the focused field changed during input")]
     FocusChanged { partly_in: bool },
+    /// The clipboard could not be preserved. Copying as a fallback would overwrite it.
+    #[cfg(windows)]
+    #[error("the clipboard could not be preserved")]
+    ClipboardUnavailable,
+    /// If the paste keys were sent, retrying could paste the text twice.
+    #[cfg(windows)]
+    #[error("the clipboard could not be restored")]
+    ClipboardRestoreFailed { paste_sent: bool },
 }
 
 impl PlatformError {

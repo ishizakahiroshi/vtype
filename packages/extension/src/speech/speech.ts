@@ -327,7 +327,7 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
     next.onmessage = (ev) => {
       if (socket === next) onDesktopMessage(ev.data);
     };
-    next.onclose = () => {
+    next.onclose = (event) => {
       if (socket !== next) return;
       socket = null;
       connected = false;
@@ -337,6 +337,13 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
         const id = sessionId;
         sessionId = null;
         toOffscreen({ target: "offscreen", type: "abort", sessionId: id });
+      }
+      // The user retried while this window was still loading. The daemon has given
+      // the newer window the recording request; reconnecting here would compete with it.
+      if (typeof event === "object" && event !== null && "code" in event && event.code === 4001) {
+        if (!closing) closeWindow();
+        closing = true;
+        return;
       }
       retry();
     };

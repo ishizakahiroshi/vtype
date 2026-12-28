@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Result};
 use serde_json::Value;
 use tungstenite::handshake::derive_accept_key;
-use tungstenite::protocol::Role;
+use tungstenite::protocol::{CloseFrame, Role};
 use tungstenite::{Message, WebSocket};
 
 use crate::about::AboutLink;
@@ -290,8 +290,19 @@ fn read_head(stream: &mut TcpStream, deadline: Instant) -> io::Result<Option<Hea
 }
 
 fn respond(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) -> io::Result<()> {
+    respond_with_revision(stream, status, content_type, body, None)
+}
+
+fn respond_with_revision(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    revision: Option<u64>,
+) -> io::Result<()> {
+    let etag = revision.map(|n| format!("ETag: \"{n}\"\r\n")).unwrap_or_default();
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{etag}Cache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         body.len()
     );
@@ -326,6 +337,8 @@ const LAUNCH_TTL: Duration = Duration::from_secs(30);
 
 struct LaunchNonce {
     name: String,
+    origin: String,
+    launch_id: u64,
     consented: bool,
     until: Instant,
 }
@@ -333,9 +346,12 @@ struct LaunchNonce {
 /// Launch addresses handed out and not yet used. Each is bound to the page it was made for.
 static LAUNCH_NONCES: Mutex<Vec<(String, LaunchNonce)>> = Mutex::new(Vec::new());
 
+#[derive(Clone)]
 struct PageSession {
     key: String,
     name: String,
+    origin: String,
+    launch_id: u64,
 }
 
 /// Pages served from a spent launch nonce. The key is embedded in the HTML response, not the URL.
@@ -372,41 +388,38 @@ fn logical_page(url: &str) -> Option<(&'static str, Option<&str>, &str)> {
 /// The address to give the browser's command line for a logical page URL: a single-use,
 /// short-lived `/b/<nonce>/<page>` address. Anything else is returned unchanged.
 pub fn launch_url(url: &str) -> String {
+    launch_url_for(url, 0)
+}
+
+pub fn launch_url_for(url: &str, launch_id: u64) -> String {
     let Some((name, query, hash)) = logical_page(url) else { return url.to_string() };
     let Some((origin, _)) = url.split_once(&format!("/{name}")) else { return url.to_string() };
     let Ok(nonce) = new_token() else { return url.to_string() };
     let now = Instant::now();
     let consented = query.is_some_and(|q| q.split('&').any(|part| part == "consent=1"));
     let mut live = LAUNCH_NONCES.lock().unwrap_or_else(|e| e.into_inner());
-    live.retain(|(_, launch)| launch.until > now);
-    live.push((nonce.clone(), LaunchNonce { name: name.into(), consented, until: now + LAUNCH_TTL }));
+    // Remember recently expired addresses just long enough to close a late app window.
+    // They cannot be exchanged for a page session after the original deadline.
+    live.retain(|(_, launch)| launch.until + LAUNCH_TTL > now);
+    live.push((
+        nonce.clone(),
+        LaunchNonce { name: name.into(), origin: origin.into(), launch_id, consented, until: now + LAUNCH_TTL },
+    ));
     let query = query.map(|q| format!("?{q}")).unwrap_or_default();
     format!("{origin}/b/{nonce}/{name}{query}{hash}")
 }
 
-/// Uses up a launch address for its own page. Some(consented) once, and only before it expires.
-fn take_launch_nonce(nonce: &str, name: &str) -> Option<bool> {
-    let now = Instant::now();
+/// Take the address once. The caller checks the expiry before issuing a session.
+fn take_launch_nonce(nonce: &str, name: &str, origin: &str) -> Option<LaunchNonce> {
     let mut live = LAUNCH_NONCES.lock().unwrap_or_else(|e| e.into_inner());
-    live.retain(|(_, launch)| launch.until > now);
-    let i = live.iter().position(|(n, launch)| n == nonce && launch.name == name)?;
+    let i = live.iter().position(|(n, launch)| n == nonce && launch.name == name && launch.origin == origin)?;
     let (_, launch) = live.swap_remove(i);
-    Some(launch.consented)
+    Some(launch)
 }
 
-fn session(nonce: &str) -> Option<(String, String)> {
+fn session(nonce: &str, origin: &str) -> Option<PageSession> {
     let sessions = PAGE_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
-    sessions.get(nonce).map(|s| (s.key.clone(), s.name.clone()))
-}
-
-fn query_session(head: &Head, nonce: &str) -> bool {
-    let Some((key, _)) = session(nonce) else { return false };
-    query_has(head.query.as_deref(), &format!("session={key}"))
-}
-
-fn header_session(head: &Head, nonce: &str) -> bool {
-    let Some((key, _)) = session(nonce) else { return false };
-    head.headers.get("x-vtype-session").is_some_and(|v| v == &key)
+    sessions.get(nonce).filter(|s| s.origin == origin).cloned()
 }
 
 fn bootstrap_html(name: &str, session_key: &str, channel_key: &str, consented: bool) -> Option<Vec<u8>> {
@@ -501,39 +514,57 @@ fn serve(
     // served at the launch address rather than a redirect: browser history then contains only a
     // nonce that cannot be used again, while the session key stays in the page's memory.
     if (name == "speech" || name == "settings") && head.method == "GET" {
-        let Some(consented) = take_launch_nonce(nonce, name) else {
+        let Some(launch) = take_launch_nonce(nonce, name, origin) else {
             // Usually the window reloaded by its user: the settings, or the first-run window.
             let text = if name == "settings" { t("native_pageOpensOnce") } else { t("native_speechPageOpensOnce") };
             return respond(&mut stream, "404 Not Found", "text/plain; charset=utf-8", text.as_bytes());
         };
+        if launch.until <= Instant::now() {
+            if name == "speech" {
+                return respond(
+                    &mut stream,
+                    "410 Gone",
+                    "text/html; charset=utf-8",
+                    b"<!doctype html><script>window.close()</script>",
+                );
+            }
+            return not_found(&mut stream);
+        }
         let Ok(key) = new_token() else { return unavailable(&mut stream) };
-        PAGE_SESSIONS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(nonce.to_string(), PageSession { key: key.clone(), name: name.into() });
-        let Some(body) = bootstrap_html(name, &key, channel_key, consented) else { return not_found(&mut stream) };
+        let Some(body) = bootstrap_html(name, &key, channel_key, launch.consented) else {
+            return not_found(&mut stream);
+        };
         drop(unchecked);
         let Some(_place) = take_place(active) else { return unavailable(&mut stream) };
-        return respond(&mut stream, "200 OK", "text/html; charset=utf-8", &body);
+        PAGE_SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            nonce.to_string(),
+            PageSession { key, name: name.into(), origin: origin.into(), launch_id: launch.launch_id },
+        );
+        let result = respond(&mut stream, "200 OK", "text/html; charset=utf-8", &body);
+        if result.is_err() {
+            PAGE_SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).remove(nonce);
+        }
+        return result;
     }
 
     // Everything below belongs to a page already served at this nonce. The nonce in the URL is not
     // a credential after the first GET: sensitive endpoints need the session key embedded in that
     // page; static assets are public but are not served without a live page session.
-    let Some((_key, _session_name)) = session(nonce) else { return not_found(&mut stream) };
+    let Some(page) = session(nonce, origin) else { return not_found(&mut stream) };
     drop(unchecked);
     let Some(_place) = take_place(active) else {
         tracing::warn!("speech page connection refused: max connections reached");
         return unavailable(&mut stream);
     };
     if name == "ws" {
-        if !query_session(&head, nonce) {
+        if page.name != "speech" || !query_has(head.query.as_deref(), &format!("session={}", page.key)) {
             return respond(&mut stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden");
         }
-        return serve_socket(stream, head, origin, tx);
+        let nonce = nonce.to_owned();
+        return serve_socket(stream, head, origin, tx, page.launch_id, &nonce);
     }
     if name.starts_with("api/") {
-        if !header_session(&head, nonce) {
+        if page.name != "settings" || head.headers.get("x-vtype-session") != Some(&page.key) {
             return respond(&mut stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden");
         }
         if name == "api/config" {
@@ -606,24 +637,43 @@ fn unavailable(stream: &mut TcpStream) -> io::Result<()> {
     respond(stream, "503 Service Unavailable", "text/plain; charset=utf-8", b"unavailable")
 }
 
-/// `GET` / `POST /t/<token>/api/config`: the settings page reads and changes the desktop app's
-/// settings.
+/// The settings page replaces the whole configuration, conditional on the revision it read.
+/// Only the daemon can compare that revision and apply the change in a single operation.
 fn serve_config(mut stream: TcpStream, head: Head, origin: &str, tx: Sender<Event>) -> io::Result<()> {
     let req = match head.method.as_str() {
         "GET" => Request::GetConfig,
         "POST" => {
             let Some(body) = page_post_body(&mut stream, &head, origin)? else { return Ok(()) };
+            let Some(tag) = head.headers.get("if-match") else {
+                return respond(
+                    &mut stream,
+                    "428 Precondition Required",
+                    "text/plain; charset=utf-8",
+                    b"read settings first",
+                );
+            };
+            let Some(revision) =
+                tag.strip_prefix('"').and_then(|s| s.strip_suffix('"')).and_then(|n| n.parse::<u64>().ok())
+            else {
+                return respond(&mut stream, "400 Bad Request", "text/plain; charset=utf-8", b"bad revision");
+            };
             match serde_json::from_slice(&body) {
-                Ok(config) => Request::SetConfig { config },
+                Ok(config) => Request::SetConfig { config, if_match: Some(revision) },
                 Err(_) => return respond(&mut stream, "400 Bad Request", "text/plain; charset=utf-8", b"bad config"),
             }
         }
         _ => return not_found(&mut stream),
     };
     match ask(&tx, req) {
-        Some(Reply::Config { config }) => {
+        Some(Reply::Config { config, revision }) => {
             let body = serde_json::to_vec(&config).map_err(io::Error::other)?;
-            respond(&mut stream, "200 OK", "application/json; charset=utf-8", &body)
+            respond_with_revision(&mut stream, "200 OK", "application/json; charset=utf-8", &body, Some(revision))
+        }
+        Some(Reply::Error { code, .. }) if code == "config_changed" => {
+            respond(&mut stream, "412 Precondition Failed", "text/plain; charset=utf-8", b"settings changed")
+        }
+        Some(Reply::Error { code, .. }) if code == "config_save_failed" => {
+            respond(&mut stream, "500 Internal Server Error", "text/plain; charset=utf-8", b"could not save settings")
         }
         _ => unavailable(&mut stream),
     }
@@ -676,7 +726,14 @@ fn serve_autostart(mut stream: TcpStream, head: Head, origin: &str, tx: Sender<E
     }
 }
 
-fn serve_socket(mut stream: TcpStream, head: Head, origin: &str, tx: Sender<Event>) -> io::Result<()> {
+fn serve_socket(
+    mut stream: TcpStream,
+    head: Head,
+    origin: &str,
+    tx: Sender<Event>,
+    launch_id: u64,
+    nonce: &str,
+) -> io::Result<()> {
     let header = |name: &str| head.headers.get(name).map(String::as_str).unwrap_or_default();
     if header("origin") != origin {
         tracing::warn!(origin = header("origin"), "speech page socket refused: foreign origin");
@@ -697,16 +754,16 @@ fn serve_socket(mut stream: TcpStream, head: Head, origin: &str, tx: Sender<Even
     )?;
     stream.set_read_timeout(Some(POLL))?;
     let mut ws = WebSocket::from_partially_read(stream, head.rest, Role::Server, None);
-    relay(&mut ws, origin, tx);
+    relay(&mut ws, origin, tx, launch_id, nonce);
     Ok(())
 }
 
 /// One page connection: `HostHello` first,
 /// then the page's messages in and `ToExtension` replies out, until either side goes away.
-fn relay(ws: &mut WebSocket<TcpStream>, origin: &str, tx: Sender<Event>) {
+fn relay(ws: &mut WebSocket<TcpStream>, origin: &str, tx: Sender<Event>, launch_id: u64, nonce: &str) {
     let conn = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
     let (out_tx, out_rx) = mpsc::channel::<Reply>();
-    let hello = Request::HostHello { origin: origin.to_string() };
+    let hello = Request::HostHello { origin: origin.to_string(), launch_id };
     if tx.send(Event::Request { conn, req: hello, out: out_tx.clone() }).is_ok() {
         tracing::info!(conn, "speech page connected");
         'relay: loop {
@@ -731,6 +788,12 @@ fn relay(ws: &mut WebSocket<TcpStream>, origin: &str, tx: Sender<Event>) {
                         if ws.send(Message::text(message.to_string())).is_err() {
                             break 'relay;
                         }
+                    }
+                    Ok(Reply::Error { code, .. }) if code == "page_superseded" => {
+                        // Private close code shared with speech.ts: the window must not reconnect.
+                        PAGE_SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).remove(nonce);
+                        let _ = ws.close(Some(CloseFrame { code: 4001.into(), reason: "superseded".into() }));
+                        break 'relay;
                     }
                     Ok(_) => {} // replies meant for the command line
                     Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
@@ -789,8 +852,12 @@ mod tests {
 
     /// Serves a page through the launch flow as Chrome uses it. Returns (nonce, session key, HTML).
     fn bootstrapped(h: &SpeechHost, page: &str) -> (String, String, String) {
+        bootstrapped_for(h, page, 0)
+    }
+
+    fn bootstrapped_for(h: &SpeechHost, page: &str, launch_id: u64) -> (String, String, String) {
         let logical = if page == "speech" { h.page_url() } else { format!("{}/{page}", h.origin()) };
-        let launch = launch_url(&logical);
+        let launch = launch_url_for(&logical, launch_id);
         let path = launch.strip_prefix(&h.origin()).unwrap().to_string();
         let nonce = path.strip_prefix("/b/").and_then(|r| r.split('/').next()).unwrap().to_string();
         let (head, body) = get(h, &path);
@@ -942,12 +1009,43 @@ mod tests {
     }
 
     #[test]
+    fn an_expired_speech_window_closes_without_a_new_session() {
+        let (h, _) = host();
+        let address = launch_url_for(&h.page_url(), 1);
+        let path = address.strip_prefix(&h.origin()).unwrap();
+        let nonce = path.strip_prefix("/b/").unwrap().split('/').next().unwrap();
+        {
+            let mut live = LAUNCH_NONCES.lock().unwrap();
+            live.iter_mut().find(|(n, _)| n == nonce).unwrap().1.until = Instant::now();
+        }
+        let (head, body) = get(&h, path);
+        assert!(head.starts_with("HTTP/1.1 410"));
+        let html = String::from_utf8(body).unwrap();
+        assert!(html.contains("window.close()") && !html.contains("sessionKey"));
+        assert!(session(nonce, &h.origin()).is_none());
+    }
+
+    #[test]
+    fn a_superseded_speech_socket_is_closed_without_retry() {
+        let (h, rx) = host();
+        let (nonce, key, _) = bootstrapped_for(&h, "speech", 7);
+        let mut ws = socket(&h, &ws_path(&nonce, &key), &h.origin()).unwrap();
+        let Event::Request { req: Request::HostHello { launch_id: 7, .. }, out, .. } = next(&rx) else {
+            panic!("expected the native launch id");
+        };
+        out.send(Reply::error("page_superseded", "superseded")).unwrap();
+        let Message::Close(Some(frame)) = ws.read().unwrap() else { panic!("expected close frame") };
+        assert_eq!(u16::from(frame.code), 4001);
+        assert!(session(&nonce, &h.origin()).is_none());
+    }
+
+    #[test]
     fn the_page_socket_relays_both_ways() {
         let (h, rx) = host();
         let (nonce, key, _) = bootstrapped(&h, "speech");
         let mut ws = socket(&h, &ws_path(&nonce, &key), &h.origin()).unwrap();
         let (conn, out) = match next(&rx) {
-            Event::Request { conn, req: Request::HostHello { origin }, out } => {
+            Event::Request { conn, req: Request::HostHello { origin, .. }, out } => {
                 assert_eq!(origin, h.origin());
                 (conn, out)
             }
@@ -975,6 +1073,8 @@ mod tests {
             match next(&rx) {
                 Event::Closed { conn: c } => {
                     assert_eq!(c, conn);
+                    // A normal disconnect keeps the current page's reconnect path.
+                    assert!(session(&nonce, &h.origin()).is_some());
                     break;
                 }
                 _ => continue,
@@ -991,13 +1091,17 @@ mod tests {
                 if let Event::Request { req, out, .. } = ev {
                     match req {
                         Request::GetConfig => {}
-                        Request::SetConfig { config } => {
+                        Request::SetConfig { config, if_match } => {
+                            if if_match != Some(set.len() as u64) {
+                                let _ = out.send(Reply::error("config_changed", "settings changed"));
+                                continue;
+                            }
                             set.push(config.clone());
                             current = config;
                         }
                         _ => continue,
                     }
-                    let _ = out.send(Reply::Config { config: current.clone() });
+                    let _ = out.send(Reply::Config { config: current.clone(), revision: set.len() as u64 });
                 }
             }
             set
@@ -1046,16 +1150,52 @@ mod tests {
         let (head, body) = get_auth(&h, &path, &key);
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         assert!(head.contains("application/json"));
+        let revision = head.lines().find_map(|line| line.strip_prefix("ETag: ")).unwrap();
+        assert_eq!(revision, "\"0\"");
         let got: crate::config::NativeConfig = serde_json::from_slice(&body).unwrap();
         assert_eq!(got, crate::config::NativeConfig::default());
 
         let change = crate::config::NativeConfig { hotkey: Some("Ctrl+Alt+V".into()), ..Default::default() };
-        let (head, body) =
-            post_key(&h, &path, &h.origin(), "application/json", &serde_json::to_string(&change).unwrap(), Some(&key));
+        let data = serde_json::to_string(&change).unwrap();
+        let (missing, _) = post_key(&h, &path, &h.origin(), "application/json", &data, Some(&key));
+        assert!(missing.starts_with("HTTP/1.1 428"));
+        let (head, body) = post_config(&h, &path, &key, revision, &data);
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(head.contains("ETag: \"1\""));
+        let (stale, _) = post_config(&h, &path, &key, revision, &data);
+        assert!(stale.starts_with("HTTP/1.1 412"));
         let applied: crate::config::NativeConfig = serde_json::from_slice(&body).unwrap();
         assert_eq!(applied.hotkey.as_deref(), Some("Ctrl+Alt+V"));
         assert_eq!(core.join().unwrap(), vec![change]);
+    }
+
+    fn post_config(h: &SpeechHost, path: &str, key: &str, revision: &str, body: &str) -> (String, Vec<u8>) {
+        raw(
+            h,
+            &format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {}\r\nX-Vtype-Session: {key}\r\n\
+             If-Match: {revision}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                h.origin(),
+                body.len()
+            ),
+        )
+    }
+
+    #[test]
+    fn a_failed_settings_write_is_not_reported_as_saved() {
+        let (h, rx) = host();
+        let (nonce, key, _) = bootstrapped(&h, "settings");
+        let answer = thread::spawn(move || {
+            let Event::Request { req: Request::SetConfig { if_match: Some(2), .. }, out, .. } = next(&rx) else {
+                panic!("expected a conditional save");
+            };
+            out.send(Reply::error("config_save_failed", "internal file error")).unwrap();
+        });
+        let json = serde_json::to_string(&crate::config::NativeConfig::default()).unwrap();
+        let (head, body) = post_config(&h, &api_path(&nonce, "config"), &key, "\"2\"", &json);
+        answer.join().unwrap();
+        assert!(head.starts_with("HTTP/1.1 500"));
+        assert!(!String::from_utf8_lossy(&body).contains("internal file error"));
     }
 
     #[test]
@@ -1071,7 +1211,7 @@ mod tests {
         let full = NativeConfig { templates, ..Default::default() };
         let body = serde_json::to_string(&full).unwrap();
         let path = api_path(&nonce, "config");
-        let (head, _) = post_key(&h, &path, &h.origin(), "application/json", &body, Some(&key));
+        let (head, _) = post_config(&h, &path, &key, "\"0\"", &body);
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         assert_eq!(core.join().unwrap(), vec![full]);
     }

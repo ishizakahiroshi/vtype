@@ -52,6 +52,9 @@ pub enum Request {
     /// The settings page changes them; the reply is the settings as applied.
     SetConfig {
         config: crate::config::NativeConfig,
+        /// For the settings page's read/modify/write only. IPC clients retain the original format.
+        #[serde(skip)]
+        if_match: Option<u64>,
     },
     /// The settings page's "About vtype": open this link in the usual browser.
     OpenLink {
@@ -66,6 +69,9 @@ pub enum Request {
     /// A recognizer connected: the speech page, with `origin` `http://127.0.0.1:<port>`.
     HostHello {
         origin: String,
+        /// Internal launch order from the native host. Never supplied by a page or IPC client.
+        #[serde(skip)]
+        launch_id: u64,
     },
     /// A message the speech page sent, relayed unchanged.
     FromExtension {
@@ -93,6 +99,8 @@ pub enum Reply {
     },
     Config {
         config: crate::config::NativeConfig,
+        #[serde(skip)]
+        revision: u64,
     },
     Autostart {
         autostart: crate::platform::Autostart,
@@ -231,7 +239,7 @@ mod tests {
             json!({"type":"open-link","link":"privacy"}),
         );
         round_trip_request(
-            Request::HostHello { origin: "chrome-extension://abc/".into() },
+            Request::HostHello { origin: "chrome-extension://abc/".into(), launch_id: 0 },
             json!({"type":"host-hello","origin":"chrome-extension://abc/"}),
         );
         round_trip_request(

@@ -32,6 +32,8 @@ import { formatReplacementText, parseReplacementText } from "../shared/replaceme
 
 type Fetch = (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => Promise<{
   ok: boolean;
+  status?: number;
+  headers?: { get(name: string): string | null };
   json(): Promise<unknown>;
 }>;
 
@@ -376,6 +378,11 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
   let editingScale = false;
   let savesPending = 0;
   let nextScale: number | null = null;
+  let nextScaleSequence = 0;
+  let saveSequence = 0;
+  let errorBarrier = 0;
+  let latchedFailureMessage = t("settings_saveFailed");
+  let successfulAfterError = false;
 
   function fillScale(c: NativeConfig): void {
     if (editingScale) return;
@@ -479,34 +486,45 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     if (area !== null && text !== undefined) area.value = text;
   }
 
-  /** Read the form at submit time, then apply those fields to the latest config when our turn comes. */
+  /** Read only user-edited fields at submit time, then apply them to the latest config. */
   function nativeChange(): (base: NativeConfig) => NativeConfig {
-    const hotkey = el("nc-hotkey", HTMLInputElement)?.value.trim() ?? "";
-    const inject = el("nc-inject", HTMLSelectElement)?.value;
-    const terminalNewlines = el("nc-terminal-newlines", HTMLSelectElement)?.value;
-    const trigger = el("nc-beside-trigger", HTMLSelectElement)?.value;
-    const sendKey = el("nc-send-key", HTMLSelectElement)?.value;
-    const silenceStop = Number.parseInt(el("nc-silence-stop", HTMLSelectElement)?.value ?? "", 10);
-    const visible = el("nc-icon-visible", HTMLInputElement)?.checked;
-    const hideOnFullscreen = el("nc-icon-fullscreen", HTMLInputElement)?.checked;
-    const enabled = el("nc-beside", HTMLInputElement)?.checked;
-    const inChrome = el("nc-beside-chrome", HTMLInputElement)?.checked;
+    // Snapshot edits now. A focus refresh may have advanced config while the form
+    // still shows the values from its last fill. Compare against that last fill.
+    const edited = (id: string) => {
+      const value = fieldValue(id);
+      return value === filled.get(id) ? null : value;
+    };
+    const checked = (id: string) => {
+      const value = edited(id);
+      return typeof value === "boolean" ? value : undefined;
+    };
+    const hotkey = edited("nc-hotkey");
+    const inject = edited("nc-inject");
+    const newlines = edited("nc-terminal-newlines");
+    const sendKey = edited("nc-send-key");
+    const seconds = edited("nc-silence-stop");
+    const silenceStop = typeof seconds === "string" ? Number.parseInt(seconds, 10) : NaN;
+    const visible = checked("nc-icon-visible");
+    const hideOnFullscreen = checked("nc-icon-fullscreen");
+    const enabled = checked("nc-beside");
+    const trigger = edited("nc-beside-trigger");
+    const inChrome = checked("nc-beside-chrome");
     return (base) => ({
       ...base,
-      hotkey: hotkey === "" ? null : hotkey,
+      hotkey: typeof hotkey === "string" ? hotkey.trim() || null : base.hotkey,
       icon: {
         ...base.icon,
         visible: visible ?? base.icon.visible,
         hideOnFullscreen: hideOnFullscreen ?? base.icon.hideOnFullscreen,
-        // Size is saved separately. The mic menu may have changed it since the form was filled.
+        // Size and position may have changed in the mic menu or while dragging.
         scale: base.icon.scale ?? ICON_SCALE_DEFAULT,
       },
       inject: inject === "type" || inject === "paste" || inject === "auto" ? inject : base.inject,
-      terminalNewlines:
-        terminalNewlines === "allow" || terminalNewlines === "block" ? terminalNewlines : (base.terminalNewlines ?? "block"),
+      terminalNewlines: newlines === "allow" || newlines === "block" ? newlines : (base.terminalNewlines ?? "block"),
       sendKey: sendKey === "enter" || sendKey === "ctrl-enter" ? sendKey : (base.sendKey ?? "enter"),
       silenceStopSec: Number.isInteger(silenceStop) ? silenceStop : (base.silenceStopSec ?? SILENCE_STOP_DEFAULT),
       besideField: {
+        ...base.besideField,
         enabled: enabled ?? base.besideField.enabled,
         trigger: trigger === "hover" || trigger === "focus" ? trigger : base.besideField.trigger,
         inChrome: inChrome ?? base.besideField.inChrome ?? true,
@@ -514,12 +532,14 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     });
   }
 
-  /** The config as the desktop app has it now; null when it cannot be read. */
-  async function current(): Promise<NativeConfig | null> {
+  /** The config and its validator as the desktop app has them now. */
+  async function current(): Promise<{ config: NativeConfig; etag: string | null } | null> {
     try {
       const res = await fetchJson(url);
       const got = res.ok ? await res.json() : null;
-      return isNativeConfig(got) ? got : null;
+      if (!isNativeConfig(got)) return null;
+      const etag = res.headers?.get("ETag") ?? null;
+      return { config: got, etag: etag === "" ? null : etag };
     } catch {
       return null;
     }
@@ -545,26 +565,40 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     done: string,
     fields: readonly string[] = [],
     startAtSignIn?: boolean,
+    submittedSequence?: number,
   ): Promise<boolean> {
     const submitted = new Map(fields.map((id) => [id, fieldValue(id)] as const));
+    const sequence = submittedSequence ?? ++saveSequence;
     savesPending++;
     return inOrder(async () => {
       let applied: unknown = null;
-      try {
-        const base = await current();
-        if (base === null) throw new Error("not read");
-        const res = await fetchJson(url, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(change(base)),
-        });
-        if (res.ok) applied = await res.json();
-      } catch {
-        // Unreadable settings and a failed write both leave the last confirmed values in effect.
+      let failureMessage = t("settings_saveFailed");
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const latest = await current();
+          if (latest === null) {
+            failureMessage = t("settings_failed");
+            break;
+          }
+          if (latest.etag === null) break;
+          const res = await fetchJson(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "If-Match": latest.etag },
+            body: JSON.stringify(change(latest.config)),
+          });
+          if (res.status === 412 && attempt === 0) continue;
+          if (res.ok) applied = await res.json();
+        } catch {
+          // Unreadable settings and a failed write both leave the last confirmed values in effect.
+        }
+        break;
       }
       savesPending--;
       if (!isNativeConfig(applied)) {
-        setText("status", t("settings_failed"), "err");
+        errorBarrier = Math.max(errorBarrier, saveSequence);
+        successfulAfterError = false;
+        latchedFailureMessage = failureMessage;
+        setText("status", failureMessage, "err");
         // The form goes back to what is in effect; a table that was typed stays.
         submitted.delete("repl-text");
         if (config !== null) show(config, submitted);
@@ -572,7 +606,16 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
         return false;
       }
       show(applied, submitted);
-      if (savesPending === 0) setText("status", done, "ok");
+      if (sequence > errorBarrier) successfulAfterError = true;
+      if (savesPending === 0) {
+        if (successfulAfterError) {
+          errorBarrier = 0;
+          successfulAfterError = false;
+          setText("status", done, "ok");
+        } else {
+          setText("status", latchedFailureMessage, "err");
+        }
+      }
       if (startAtSignIn !== undefined) await saveAutostart(startAtSignIn);
       return true;
     });
@@ -676,23 +719,32 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
   // Leaving the number field to click Reset can request two sizes before the first save
   // returns. Finish that write first, then apply the user's latest choice.
   let savingScale = false;
-  async function saveScale(typed: string): Promise<void> {
+  async function saveScale(typed: string, explicit = false): Promise<void> {
     if (config === null) return;
     editingScale = false;
     const scale = clampIconScale(typed);
-    if (scale === null || (!savingScale && scale === (config.icon.scale ?? ICON_SCALE_DEFAULT))) {
+    if (scale === null || (!explicit && !savingScale && scale === (config.icon.scale ?? ICON_SCALE_DEFAULT))) {
       fillScale(config);
       return;
     }
+    nextScaleSequence = ++saveSequence;
     nextScale = scale;
     fillScale(config);
     if (savingScale) return;
     savingScale = true;
     while (nextScale !== null) {
       const chosen: number = nextScale;
+      const sequence: number = nextScaleSequence;
       nextScale = null;
-      const saved = await save((base) => ({ ...base, icon: { ...base.icon, scale: chosen } }), t("optionsSaved"));
-      setText("nc-icon-scale-hint", saved ? scaleHint : t("settings_failed"), saved ? "hint" : "hint err");
+      const saved = await save(
+        (base) => ({ ...base, icon: { ...base.icon, scale: chosen } }),
+        t("optionsSaved"),
+        [],
+        undefined,
+        sequence,
+      );
+      const message = saved ? scaleHint : (doc.getElementById("status")?.textContent ?? t("settings_saveFailed"));
+      setText("nc-icon-scale-hint", message, saved ? "hint" : "hint err");
     }
     savingScale = false;
   }
@@ -701,6 +753,15 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     editingScale = true;
     if (scaleNumber !== null) scaleNumber.value = scaleRange.value;
   });
+  const releaseScaleEdit = () => {
+    if (!editingScale) return;
+    editingScale = false;
+    const saved = String(config?.icon.scale ?? ICON_SCALE_DEFAULT);
+    if (config !== null && scaleRange?.value === saved) fillScale(config);
+  };
+  scaleRange?.addEventListener("pointerup", releaseScaleEdit);
+  scaleRange?.addEventListener("pointercancel", releaseScaleEdit);
+  scaleRange?.addEventListener("blur", releaseScaleEdit);
   scaleNumber?.addEventListener("input", () => {
     editingScale = true;
   });
@@ -713,7 +774,7 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
   scaleNumber?.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && !event.isComposing) scaleNumber.blur();
   });
-  doc.getElementById("nc-icon-scale-reset")?.addEventListener("click", () => saveScale(String(ICON_SCALE_DEFAULT)));
+  doc.getElementById("nc-icon-scale-reset")?.addEventListener("click", () => saveScale(String(ICON_SCALE_DEFAULT), true));
 
   // Ctrl+wheel over the mic resizes it (and a drag moves it), the templates menu adds and deletes
   // templates, and the tray switches the mode while this page is open: show that when the page
@@ -727,11 +788,11 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
       const keepTemplates = editing !== null;
       config = {
         ...config,
-        icon: got.icon,
-        inputMode: got.inputMode,
-        removeJapaneseSpaces: got.removeJapaneseSpaces,
-        templateSendImmediate: got.templateSendImmediate,
-        templates: keepTemplates ? config.templates : got.templates,
+        icon: got.config.icon,
+        inputMode: got.config.inputMode,
+        removeJapaneseSpaces: got.config.removeJapaneseSpaces,
+        templateSendImmediate: got.config.templateSendImmediate,
+        templates: keepTemplates ? config.templates : got.config.templates,
       };
       fillChoices(config);
       if (!keepTemplates) renderTemplates(config.templates ?? []);
