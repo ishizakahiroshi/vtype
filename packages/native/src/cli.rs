@@ -26,7 +26,7 @@ pub struct Cli {
 }
 
 /// The Store's StartupTask and Start menu both run a bare `vtype`. Neither is a request for
-/// settings. On Windows let the launcher exit and keep a single detached resident process.
+/// settings. Keep a single resident process and return promptly to interactive terminals.
 pub fn command_or_default(command: Option<Command>, daemon_answers: impl FnOnce() -> bool) -> Command {
     match command {
         Some(command) => command,

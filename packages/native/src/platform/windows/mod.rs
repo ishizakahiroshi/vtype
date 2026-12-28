@@ -249,15 +249,46 @@ impl Platform for WindowsPlatform {
     }
 }
 
+fn console_process_count() -> u32 {
+    use windows_sys::Win32::System::Console::GetConsoleProcessList;
+    let mut ids = [0u32; 2];
+    unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) }
+}
+
+/// A Start menu or Explorer launch can itself stay resident. An interactive command must
+/// return to its caller. A console-free Store StartupTask already runs in the right place.
+pub fn resident_launch() -> bool {
+    use windows_sys::Win32::System::Console::FreeConsole;
+    run_here(
+        console_process_count(),
+        || unsafe { FreeConsole() != 0 },
+        || std::env::current_exe().is_ok_and(|exe| crate::install::is_msix_install(&exe)),
+    )
+}
+
+fn run_here(console_processes: u32, detach: impl FnOnce() -> bool, packaged: impl FnOnce() -> bool) -> bool {
+    match console_processes {
+        0 => packaged(),
+        1 => detach(),
+        _ => false,
+    }
+}
+
+#[test]
+fn a_store_startup_or_own_console_can_stay_resident_without_detaching_a_shared_terminal() {
+    assert!(run_here(0, || unreachable!(), || true));
+    assert!(!run_here(0, || unreachable!(), || false));
+    assert!(run_here(1, || true, || unreachable!()));
+    assert!(!run_here(1, || false, || unreachable!()));
+    assert!(!run_here(2, || unreachable!(), || unreachable!()));
+}
+
 /// A daemon started from the Run key or by double-click gets a console window of its own
 /// (vtype is a console program, so that `vtype status` prints). When this process is the only one
 /// on its console, start a detached copy without a window and let this one end.
 /// Returns true when the caller should exit.
 pub fn leave_own_console() -> bool {
-    use windows_sys::Win32::System::Console::GetConsoleProcessList;
-    let mut ids = [0u32; 2];
-    let count = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) };
-    if count != 1 {
+    if console_process_count() != 1 {
         return false;
     }
     match crate::ipc::spawn_daemon() {

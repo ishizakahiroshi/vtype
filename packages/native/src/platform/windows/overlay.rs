@@ -23,7 +23,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
+    GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, GetCursorPos, KillTimer, LoadCursorW, PostMessageW,
@@ -31,8 +31,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     UnhookWindowsHookEx, UpdateLayeredWindow, WindowFromPoint, HC_ACTION, HHOOK, HWND_TOPMOST, IDC_HAND, MA_NOACTIVATE,
     MOUSEWHEEL_ROUTING_FOCUS, MOUSEWHEEL_ROUTING_HYBRID, MSLLHOOKSTRUCT, NONCLIENTMETRICSW, SPI_GETMOUSEWHEELROUTING,
     SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WH_MOUSE_LL,
-    WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_CANCELMODE, WM_CAPTURECHANGED, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::beside_field::{follow_position, home_position, keep_on_screen, Anchor, BESIDE_SIZE};
@@ -95,6 +96,7 @@ struct IconShared {
 
 /// The ripple's timer, on the mic's own window.
 const TIMER_RIPPLE: usize = 1;
+const TIMER_WHEEL_TARGET: usize = 2;
 
 thread_local! {
     static ICON: RefCell<Option<Rc<IconShared>>> = const { RefCell::new(None) };
@@ -220,6 +222,14 @@ impl IconShared {
         }
     }
 
+    /// Removes the completed gesture before releasing capture, which can synchronously notify us
+    /// that capture changed.
+    fn take_press(&self) -> Option<(Press, Option<MicButton>)> {
+        let press = self.press.take();
+        let button = self.press_button.take();
+        press.map(|press| (press, button))
+    }
+
     fn start_wheel_hook_if_needed(&self) {
         if !self.wheel_hook.get().is_null() {
             return;
@@ -229,7 +239,15 @@ impl IconShared {
             if SystemParametersInfoW(SPI_GETMOUSEWHEELROUTING, 0, (&mut routing as *mut u32).cast(), 0) != 0
                 && matches!(routing, MOUSEWHEEL_ROUTING_FOCUS | MOUSEWHEEL_ROUTING_HYBRID)
             {
-                self.wheel_hook.set(SetWindowsHookExW(WH_MOUSE_LL, Some(wheel_proc), GetModuleHandleW(null()), 0));
+                // A menu or a change of capture can swallow the leave notification. Check the
+                // actual window under the pointer only while this fallback is installed.
+                let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(wheel_proc), GetModuleHandleW(null()), 0);
+                if !hook.is_null() {
+                    self.wheel_hook.set(hook);
+                    if SetTimer(self.hwnd.get(), TIMER_WHEEL_TARGET, 250, None) == 0 {
+                        self.stop_wheel_hook();
+                    }
+                }
             }
         }
     }
@@ -237,7 +255,10 @@ impl IconShared {
     fn stop_wheel_hook(&self) {
         let hook = self.wheel_hook.replace(null_mut());
         if !hook.is_null() {
-            unsafe { UnhookWindowsHookEx(hook) };
+            unsafe {
+                KillTimer(self.hwnd.get(), TIMER_WHEEL_TARGET);
+                UnhookWindowsHookEx(hook);
+            }
         }
     }
 
@@ -352,10 +373,15 @@ unsafe extern "system" fn icon_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             0
         }
         WM_LBUTTONUP => {
-            ReleaseCapture();
-            if let Some(press) = s.press.take() {
+            // ReleaseCapture can synchronously send WM_CAPTURECHANGED. Take the gesture first so
+            // that notification cannot erase a valid click or drag which has just finished.
+            let press = s.take_press();
+            if GetCapture() == hwnd {
+                ReleaseCapture();
+            }
+            if let Some((press, button)) = press {
                 let event = match press.release(cursor()) {
-                    Gesture::Click => match s.press_button.take() {
+                    Gesture::Click => match button {
                         Some(button) => PlatformEvent::MicButton(button),
                         None => PlatformEvent::ToggleRequested,
                     },
@@ -385,13 +411,34 @@ unsafe extern "system" fn icon_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             s.pointer_left();
             0
         }
+        WM_CAPTURECHANGED => {
+            // A normal release has already taken the press and sets no new capture window.
+            if s.take_press().is_some() || lparam != 0 {
+                s.pointer_left();
+            }
+            0
+        }
+        WM_CANCELMODE | WM_RBUTTONUP => {
+            s.take_press();
+            s.pointer_left();
+            if GetCapture() == hwnd {
+                ReleaseCapture();
+            }
+            if msg == WM_RBUTTONUP {
+                // The menu belongs to the UI state, which may be borrowed right now.
+                PostMessageW(s.msg_hwnd, super::ui::WM_APP_MENU, 0, 0);
+            }
+            0
+        }
         WM_DESTROY => {
             s.stop_wheel_hook();
             0
         }
-        WM_RBUTTONUP => {
-            // The menu belongs to the UI state, which may be borrowed right now.
-            PostMessageW(s.msg_hwnd, super::ui::WM_APP_MENU, 0, 0);
+        WM_TIMER if wparam == TIMER_WHEEL_TARGET => {
+            let mut point = POINT::default();
+            if !s.wheel_hook.get().is_null() && (GetCursorPos(&mut point) == 0 || WindowFromPoint(point) != hwnd) {
+                s.pointer_left();
+            }
             0
         }
         WM_TIMER if wparam == TIMER_RIPPLE => {
@@ -984,11 +1031,31 @@ mod tests {
         assert_eq!(unsafe { SendMessageW(hwnd, WM_MOUSEACTIVATE, 0, 0) }, MA_NOACTIVATE as LRESULT);
         let mut msg = MSG::default();
         let menu = super::super::ui::WM_APP_MENU;
-        unsafe {
-            // A null message window in this test posts the request to this thread's own queue.
-            SendMessageW(hwnd, WM_RBUTTONUP, 0, 0);
-            assert_ne!(PeekMessageW(&mut msg, null_mut(), menu, menu, PM_REMOVE), 0);
+        let s = &overlay.icon;
+        s.pointer.set(Some(MicPart::Mic));
+        s.press.set(Some(Press::new((10, 10))));
+        s.press_button.set(Some(MicButton::Send));
+        let completed = s.take_press();
+        unsafe { SendMessageW(hwnd, WM_CAPTURECHANGED, 0, 0) };
+        assert!(matches!(completed, Some((_, Some(MicButton::Send)))));
+        assert!(s.press.get().is_none());
+        assert!(s.press_button.get().is_none());
+        assert!(s.pointer.get().is_some());
+        assert!(rx.try_recv().is_err());
+
+        // Exercise cancellation without taking real mouse capture.
+        for reason in [WM_CAPTURECHANGED, WM_CANCELMODE, WM_RBUTTONUP] {
+            s.pointer.set(Some(MicPart::Mic));
+            s.press.set(Some(Press::new((10, 10))));
+            s.press_button.set(Some(MicButton::Send));
+            unsafe { SendMessageW(hwnd, reason, 0, 0) };
+            assert!(s.press.get().is_none());
+            assert!(s.press_button.get().is_none());
+            assert!(s.pointer.get().is_none());
+            assert!(matches!(rx.try_recv(), Ok(PlatformEvent::MicHover(None))));
         }
+        // A null message window in this test posts the menu request to this thread's own queue.
+        assert_ne!(unsafe { PeekMessageW(&mut msg, null_mut(), menu, menu, PM_REMOVE) }, 0);
         let data = |delta: i16| u32::from(delta as u16) << 16;
         let wheel = |delta, keys| unsafe { SendMessageW(hwnd, WM_MOUSEWHEEL, data(delta) as usize | keys, 0) };
         wheel(120, 0);
@@ -996,7 +1063,6 @@ mod tests {
         assert!(rx.try_recv().is_err());
         wheel(60, MK_CONTROL);
         assert!(matches!(rx.try_recv(), Ok(PlatformEvent::IconZoom { steps: 1 })));
-        let s = &overlay.icon;
         assert!(!s.forward_wheel(hwnd, true, data(120)));
         s.pointer.set(Some(MicPart::Mic));
         assert!(!s.forward_wheel(overlay.bubble, true, data(120)));

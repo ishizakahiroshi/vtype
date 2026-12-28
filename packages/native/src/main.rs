@@ -50,6 +50,10 @@ fn main() -> ExitCode {
     let command = cli::command_or_default(cli.command, || ipc::daemon_answers(&paths::ipc_endpoint()));
     let result = match command {
         Command::Daemon => daemon::run(),
+        // Keep the packaged launch alive for the lifetime of the resident app. In particular,
+        // a StartupTask need not spawn a child that outlives the launcher's Windows job.
+        #[cfg(windows)]
+        Command::EnsureRunning if platform::windows::resident_launch() => daemon::run(),
         Command::Install => install::install(),
         Command::Uninstall => install::uninstall(),
         other => {
