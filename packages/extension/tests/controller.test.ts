@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startContentScript, type ContentScript } from "../src/content/index";
-import { STOP_TIMEOUT_MS } from "../src/content/controller";
+import { START_TIMEOUT_MS, STOP_TIMEOUT_MS } from "../src/content/controller";
 import { COMPOSITION_TIMEOUT_MS } from "../src/content/insert";
 import { createStartGuard, type StartGuard, type VisibilityEntry } from "../src/content/visibility";
 import { FakeChromeHub, FakeSpeechRecognition, flush } from "./fake-chrome";
@@ -707,6 +707,18 @@ describe("[C7g] a field that was never clicked", () => {
 });
 
 describe("silence and stop timeout", () => {
+  it("withdraws a timed-out start before the offscreen document becomes ready", async () => {
+    hub.holdCreate = true;
+    const s = start();
+    pick<HTMLInputElement>(mount('<input id="f">'), "#f").focus();
+    await pressMic(s);
+    await flush(vi, START_TIMEOUT_MS + 10);
+    expect(s.controller.phase).toBe("idle");
+    hub.release();
+    await flush(vi);
+    expect(hub.offscreen?.sessionId).toBeNull();
+  });
+
   it("a session that ends in silence leaves the text in the field and says so", async () => {
     const s = start();
     const field = pick<HTMLInputElement>(mount(`<input id="f" type="text" value="">`), "#f");
