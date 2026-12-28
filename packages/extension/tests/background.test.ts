@@ -48,6 +48,86 @@ describe("offscreen document lifecycle", () => {
     expect(hub.createDocumentCalls).toHaveLength(1);
   });
 
+  it.each(["stop", "close"])("cancels a start still waiting for the document on %s", async (action) => {
+    hub.startBackground();
+    listen(1, 0);
+    hub.holdCreate = true;
+    await send(1, 0, { target: "background", type: "start", sessionId: "a" });
+    if (action === "stop") await send(1, 0, { target: "background", type: "stop", sessionId: "a" });
+    else hub.closeTab(1);
+    if (action === "close") await flush(vi, 31_000);
+    hub.release();
+    await flush(vi);
+    expect(kinds(1, 0)).toEqual(action === "stop" ? ["ended:user"] : []);
+    expect(FakeSpeechRecognition.instances.some((sr) => sr.startCalls > 0)).toBe(false);
+    await flush(vi, 31_000);
+    expect(hub.offscreenOpen).toBe(false);
+  });
+
+  it("a slow document check cannot supersede a newer start", async () => {
+    hub.openOffscreen();
+    const chrome = hub.backgroundChrome();
+    let release!: () => void;
+    const wait = new Promise<void>((resolve) => (release = resolve));
+    chrome.runtime.getContexts = async () => {
+      chrome.runtime.getContexts = async () => [{}];
+      await wait;
+      return [{}];
+    };
+    const { createBackground } = await import("../src/background/index");
+    createBackground(chrome);
+    listen(1, 0);
+    listen(2, 0);
+    await send(1, 0, { target: "background", type: "start", sessionId: "a" });
+    await send(2, 0, { target: "background", type: "start", sessionId: "b" });
+    release();
+    await flush(vi);
+    expect(hub.offscreen?.sessionId).toBe("b");
+    expect(kinds(1, 0)).toEqual(["ended:superseded"]);
+  });
+
+  it.each(["restart", "late stop", "both"])("keeps the next session open after %s", async (action) => {
+    hub.startBackground();
+    listen(1, 0);
+    listen(2, 0);
+    await send(1, 0, { target: "background", type: "start", sessionId: "a" });
+    FakeSpeechRecognition.started().fireStart();
+    await flush(vi);
+    if (action === "restart") {
+      hub.backgroundListeners.length = 0;
+      hub.startBackground();
+    } else await send(1, 0, { target: "background", type: "stop", sessionId: "a" });
+    await send(2, 0, { target: "background", type: "start", sessionId: "b" });
+    FakeSpeechRecognition.started().fireStart();
+    await flush(vi);
+    if (action === "both") {
+      hub.backgroundListeners.length = 0;
+      hub.startBackground();
+    }
+    if (action !== "restart") await send(1, 0, { target: "background", type: "stop", sessionId: "a" });
+    FakeSpeechRecognition.started().fireResult("active", true);
+    await flush(vi, 31_000);
+    expect(hub.offscreen?.sessionId).toBe("b");
+    await send(2, 0, { target: "background", type: "stop", sessionId: "b" });
+    await flush(vi, 31_000);
+    expect(hub.offscreenOpen).toBe(false);
+  });
+
+  it.each(["stop", "start"])("ends a lost document's session on the next %s", async (action) => {
+    hub.startBackground();
+    listen(1, 0);
+    await send(1, 0, { target: "background", type: "start", sessionId: "a" });
+    FakeSpeechRecognition.started().fireStart();
+    await flush(vi);
+    await hub.backgroundChrome().offscreen.closeDocument!();
+    if (action === "stop") await send(1, 0, { target: "background", type: "stop", sessionId: "a" });
+    await send(1, 0, { target: "background", type: "start", sessionId: "b" });
+    expect(kinds(1, 0)).toEqual(["started", action === "stop" ? "ended:user" : "ended:error"]);
+    await send(1, 0, { target: "background", type: "stop", sessionId: "b" });
+    await flush(vi, 31_000);
+    expect(hub.offscreenOpen).toBe(false);
+  });
+
   it("two starts racing the creation create one document", async () => {
     const bg = hub.startBackground();
     listen(1, 0);

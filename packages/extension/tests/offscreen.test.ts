@@ -91,6 +91,47 @@ describe("offscreen recognition session", () => {
     expect(events(2).length).toBe(before);
   });
 
+  it.each(["stop", "supersede", "error"])("isolates a pending recognition after %s", async (action) => {
+    await hub.contentRuntime(1, 0).sendMessage({ target: "background", type: "start", sessionId: "s1" });
+    await flush(vi);
+    const old = FakeSpeechRecognition.started(); // no native start event yet
+    if (action === "stop") await stopSession(1, "s1");
+    if (action === "error") old.fireError("audio-capture");
+    const next = await startSession(2, "s2");
+    old.fireResult("同文", true);
+    old.fireEnd();
+    next.fireResult("同文", true);
+    await flush(vi);
+    expect(events(2).filter((e) => e.kind === "result").map((e) => e.transcript)).toEqual(["同文"]);
+    expect(FakeSpeechRecognition.started()).toBe(next);
+  });
+
+  it.each([1, 2])("ignores a late error after cancelling at cycle %i", async (cycles) => {
+    const old = await startSession(1, "s1");
+    if (cycles === 2) {
+      old.fireEnd();
+      await flush(vi);
+      FakeSpeechRecognition.started().fireStart();
+    }
+    const next = await startSession(2, "s2");
+    old.fireError("aborted");
+    old.fireEnd();
+    await flush(vi);
+    expect(FakeSpeechRecognition.started()).toBe(next);
+    expect(hub.offscreen?.recognizer.isRecording()).toBe(true);
+  });
+
+  it("a late final cannot clear the next recording's processing state", async () => {
+    const old = await startSession(1, "s1");
+    await stopSession(1, "s1");
+    const next = await startSession(2, "s2");
+    next.onaudioend?.({});
+    old.fireResult("old", true);
+    await flush(vi);
+    expect(hub.offscreen?.recognizer.getState().processing).toBe(true);
+    expect(events(2).some((e) => e.kind === "result")).toBe(false);
+  });
+
   it("user stop with nothing pending ends at once with reason user", async () => {
     const sr = await startSession(1, "s1");
     sr.fireResult("done", true);
@@ -110,6 +151,27 @@ describe("offscreen recognition session", () => {
     const tail = events(1).slice(-2);
     expect(tail[0]).toMatchObject({ kind: "result", transcript: "こんにちは", isFinal: true, isCurrent: false });
     expect(tail[1]).toEqual({ kind: "ended", reason: "user" });
+  });
+
+  it.each(["before", "after"])("keeps both finals when the newer one arrives %s stop", async (when) => {
+    const first = await startSession(1, "s1");
+    first.fireResult("同", false);
+    first.fireEnd();
+    await flush(vi);
+    const second = FakeSpeechRecognition.started();
+    second.fireStart();
+    second.fireResult("同", false);
+    if (when === "before") second.fireResult("同文", true);
+    await stopSession(1, "s1");
+    if (when === "after") second.fireResult("同文", true);
+    await flush(vi, 10);
+    first.fireResult("同文", true);
+    await flush(vi);
+    expect(events(1).slice(-3)).toMatchObject([
+      { kind: "result", isFinal: true, transcript: "同文", recognitionId: 2 },
+      { kind: "result", isFinal: true, transcript: "同文", recognitionId: 1 },
+      { kind: "ended", reason: "user" },
+    ]);
   });
 
   it("the grace period is bounded", async () => {

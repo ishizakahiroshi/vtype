@@ -100,7 +100,8 @@ export function createBackground(chrome: BackgroundChrome, options: BackgroundOp
   const idleCloseMs = options.idleCloseMs ?? 30_000;
   let creating: Promise<void> | null = null;
   let lastOffscreenCheck: Background["lastOffscreenCheck"] = null;
-  let activeSessions = 0;
+  const activeSessions = new Map<string, Owner>();
+  let preparing: { sessionId: string; owner: TabOwner } | null = null;
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
 
   function cancelIdleClose(): void {
@@ -115,7 +116,7 @@ export function createBackground(chrome: BackgroundChrome, options: BackgroundOp
     cancelIdleClose();
     idleTimer = setTimeout(() => {
       idleTimer = null;
-      if (activeSessions === 0 && typeof chrome.offscreen.closeDocument === "function") {
+      if (activeSessions.size === 0 && typeof chrome.offscreen.closeDocument === "function") {
         void chrome.offscreen.closeDocument().catch(() => undefined);
       }
     }, idleCloseMs);
@@ -156,6 +157,13 @@ export function createBackground(chrome: BackgroundChrome, options: BackgroundOp
         url: offscreenUrl,
         reasons: ["USER_MEDIA"],
         justification: "Run the browser's speech recognition for voice input into web text fields.",
+      })
+      .then(() => {
+        // A newly created document cannot report the end of a lost document's sessions.
+        for (const [id, owner] of activeSessions) {
+          if (id !== preparing?.sessionId) unavailable(id, owner);
+        }
+        if (preparing === null) scheduleIdleClose();
       })
       .catch(async (err: unknown) => {
         // A restarted worker can race a document that already exists; that is fine.
@@ -241,13 +249,40 @@ export function createBackground(chrome: BackgroundChrome, options: BackgroundOp
     void chrome.tabs.create({ url: chrome.runtime.getURL(PERMISSION_PATH) }).catch(() => undefined);
   }
 
+  function finished(sessionId: string): void {
+    activeSessions.delete(sessionId);
+    if (activeSessions.size === 0) scheduleIdleClose();
+  }
+
+  function unavailable(sessionId: string, owner: Owner): void {
+    finished(sessionId);
+    void toContent(owner, sessionId, { kind: "ended", reason: "error", code: "offscreen-unavailable" }).catch(
+      () => undefined,
+    );
+  }
+
+  // A stop, a closed tab or a newer start can arrive before the document or settings are ready.
+  function withdraw(reason: "user" | "aborted" | "superseded"): void {
+    if (preparing === null) return;
+    const { sessionId, owner } = preparing;
+    preparing = null;
+    finished(sessionId);
+    if (reason !== "aborted") void toContent(owner, sessionId, { kind: "ended", reason }).catch(() => undefined);
+  }
+
   async function start(sessionId: string, owner: TabOwner): Promise<void> {
+    if (activeSessions.has(sessionId)) return;
+    withdraw("superseded");
     cancelIdleClose();
-    activeSessions++;
+    activeSessions.set(sessionId, owner);
+    const request = { sessionId, owner };
+    preparing = request;
     diag(`start requested tab=${owner.tabId} frame=${owner.frameId}`);
     try {
       await ensureOffscreen();
       await inputSettingsRead;
+      if (preparing !== request) return;
+      preparing = null;
       await toOffscreen({
         target: "offscreen",
         type: "start",
@@ -258,21 +293,21 @@ export function createBackground(chrome: BackgroundChrome, options: BackgroundOp
         removeJapaneseSpaces: japaneseSpaces,
       });
     } catch {
-      activeSessions = Math.max(0, activeSessions - 1);
-      if (activeSessions === 0) scheduleIdleClose();
-      await toContent(owner, sessionId, { kind: "ended", reason: "error", code: "offscreen-unavailable" }).catch(
-        () => undefined,
-      );
+      if (!activeSessions.has(sessionId)) return;
+      if (preparing === request) preparing = null;
+      unavailable(sessionId, owner);
     }
   }
 
   async function stop(sessionId: string, owner: Owner): Promise<void> {
     diag("stop requested");
+    if (preparing?.sessionId === sessionId) return withdraw("user");
     try {
       await toOffscreen({ target: "offscreen", type: "stop", sessionId });
     } catch {
       // No offscreen document is listening: there is no recording to stop. Let the content
       // script finish with what it already has instead of waiting.
+      finished(sessionId);
       await toContent(owner, sessionId, { kind: "ended", reason: "user" }).catch(() => undefined);
     }
   }
@@ -296,10 +331,8 @@ export function createBackground(chrome: BackgroundChrome, options: BackgroundOp
       if (sender.tab !== undefined) return;
       const { sessionId, owner, event } = message;
       diag(describeSessionEvent(event));
-      if (event.kind === "ended") {
-        activeSessions = Math.max(0, activeSessions - 1);
-        if (activeSessions === 0) scheduleIdleClose();
-      }
+      if (event.kind === "ended") finished(sessionId);
+      else activeSessions.set(sessionId, owner); // the worker may have restarted during recognition
       toContent(owner, sessionId, event).catch(() => {
         // The tab navigated away or its frame is gone: nobody will ever stop this session.
         if (event.kind !== "ended") void toOffscreen({ target: "offscreen", type: "abort", sessionId }).catch(() => undefined);
@@ -341,6 +374,7 @@ export function createBackground(chrome: BackgroundChrome, options: BackgroundOp
   });
 
   chrome.tabs.onRemoved.addListener((tabId) => {
+    if (preparing?.owner.tabId === tabId) withdraw("aborted");
     void toOffscreen({ target: "offscreen", type: "abort", tabId }).catch(() => undefined);
   });
 
