@@ -86,8 +86,8 @@ interface Session {
   silentCycles: number;
   heardTextThisCycle: boolean;
   lastError: SpeechRecognizerError | null;
-  /** recognitionId of an interim result not yet followed by its final, or null. */
-  pendingInterimId: number | null;
+  /** Several cycles may still have a final in flight when the user stops. */
+  readonly pendingInterimIds: Set<number>;
   graceTimer: ReturnType<typeof setTimeout> | null;
 }
 
@@ -115,6 +115,8 @@ export function createOffscreen(options: OffscreenOptions): Offscreen {
   const chrome = options.chrome;
   const baseLang = options.baseLang ?? (() => globalThis.navigator?.language || "en-US");
   let session: Session | null = null;
+  // A repeated stop must not answer ahead of a final still waiting for the dictionary.
+  const ending = new Set<string>();
   const langOf = (s: Session | null): string => recognitionLangFor(s?.mode ?? "normal", baseLang());
   const lang = (): string => langOf(session);
   // A result that arrives with no session open is dropped anyway; on is vtype-core's default.
@@ -169,7 +171,9 @@ export function createOffscreen(options: OffscreenOptions): Offscreen {
     if (s.graceTimer !== null) clearTimeout(s.graceTimer);
     s.graceTimer = null;
     if (session === s) session = null;
+    ending.add(s.id);
     post(s, code === undefined ? { kind: "ended", reason } : { kind: "ended", reason, code });
+    void s.outbox.then(() => ending.delete(s.id));
   }
 
   function startCycle(s: Session): void {
@@ -208,9 +212,9 @@ export function createOffscreen(options: OffscreenOptions): Offscreen {
         s.heardTextThisCycle = true;
         s.silentCycles = 0;
       }
-      if (s.pendingInterimId === r.recognitionId) s.pendingInterimId = null;
+      s.pendingInterimIds.delete(r.recognitionId);
     } else if (r.transcript !== "") {
-      s.pendingInterimId = r.recognitionId;
+      s.pendingInterimIds.add(r.recognitionId);
     }
     postResult(s, {
       kind: "result",
@@ -219,7 +223,7 @@ export function createOffscreen(options: OffscreenOptions): Offscreen {
       transcript: r.transcript,
       isFinal: r.isFinal,
     });
-    if (s.userStopping && s.pendingInterimId === null) end(s, "user");
+    if (s.userStopping && s.pendingInterimIds.size === 0) end(s, "user");
   });
 
   recognizer.on("error", (e) => {
@@ -292,7 +296,7 @@ export function createOffscreen(options: OffscreenOptions): Offscreen {
       silentCycles: 0,
       heardTextThisCycle: false,
       lastError: null,
-      pendingInterimId: null,
+      pendingInterimIds: new Set(),
       graceTimer: null,
     };
     session = s;
@@ -304,6 +308,7 @@ export function createOffscreen(options: OffscreenOptions): Offscreen {
   }
 
   function onStop(sessionId: string, owner: Owner | null): void {
+    if (ending.has(sessionId)) return;
     const s = session;
     if (s === null || s.id !== sessionId) {
       // Unknown session (already ended, or this document was recreated): let the requester
@@ -324,7 +329,7 @@ export function createOffscreen(options: OffscreenOptions): Offscreen {
     if (s.userStopping) return;
     s.userStopping = true;
     recognizer.stop();
-    if (s.pendingInterimId === null) {
+    if (s.pendingInterimIds.size === 0) {
       end(s, "user");
       return;
     }

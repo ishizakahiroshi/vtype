@@ -299,7 +299,9 @@ export function createController(options: ControllerOptions): Controller {
     send({ target: "background", type: "start", sessionId: id });
     if (sessionId !== id) return; // failed synchronously
     startTimer = setTimeout(() => {
-      if (sessionId === id && phase === "recording") failLocally(t("panelDidNotStart"));
+      if (sessionId !== id || phase !== "recording") return;
+      failLocally(t("panelDidNotStart"));
+      send({ target: "background", type: "stop", sessionId: id });
     }, START_TIMEOUT_MS);
   }
 
