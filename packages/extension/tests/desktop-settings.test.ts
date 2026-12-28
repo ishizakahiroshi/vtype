@@ -73,8 +73,8 @@ function fakeApp(initial: unknown = CONFIG, startup: Autostart = { enabled: true
     changeElsewhere: (part: object) => {
       stored = { ...(stored as object), ...part };
     },
-    fail: () => {
-      failing = true;
+    fail: (enabled = true) => {
+      failing = enabled;
     },
     failAutostart: () => {
       autostartFailing = true;
@@ -404,6 +404,33 @@ describe("the desktop settings page", () => {
     expect(select.value).toBe("10");
   });
 
+  it("puts mic size first and focuses the percentage only when opened from the size menu", async () => {
+    const app = fakeApp({ ...CONFIG, icon: { ...CONFIG.icon, scale: 175 } });
+    await initSettingsPage({ href: PAGE, fetch: app.fetch, language: "en" }).loaded;
+    expect(document.activeElement).not.toBe($("nc-icon-scale"));
+    expect(document.querySelector("fieldset input")).toBe($("nc-icon-scale-range"));
+    expect($("resident-hint").textContent).toContain(translate("native_trayQuit", "en"));
+
+    mount();
+    await initSettingsPage({ href: PAGE + "#nc-icon-scale", fetch: app.fetch, language: "ja" }).loaded;
+    const number = $<HTMLInputElement>("nc-icon-scale");
+    expect(document.activeElement).toBe(number);
+    expect(number.value).toBe("175");
+    expect($("resident-hint").textContent).toContain(translate("native_trayQuit", "ja"));
+    expect(posts(app)).toEqual([]);
+  });
+
+  it("keeps a size chosen from the tray when saving an unrelated field without a focus change", async () => {
+    const app = fakeApp();
+    await initSettingsPage({ href: PAGE, fetch: app.fetch }).loaded;
+    app.changeElsewhere({ icon: { ...CONFIG.icon, scale: 200, x: 24 } });
+    $<HTMLInputElement>("nc-hotkey").value = "Ctrl+Alt+V";
+    $("nc-form").dispatchEvent(new Event("submit", { cancelable: true }));
+    await flush();
+    expect(posts(app)[0]!.body).toMatchObject({ hotkey: "Ctrl+Alt+V", icon: { scale: 200, x: 24 } });
+    expect($<HTMLInputElement>("nc-icon-scale").value).toBe("200");
+  });
+
   it("saves the mic's size at once, within 50-500 %, and puts it back to 100 %", async () => {
     const app = fakeApp({ ...CONFIG, icon: { ...CONFIG.icon, scale: 120 } });
     await initSettingsPage({ href: PAGE, fetch: app.fetch, language: "en" }).loaded;
@@ -448,6 +475,38 @@ describe("the desktop settings page", () => {
     expect(number.value).toBe("100");
     // The rest of the config goes along unchanged.
     expect(app.calls.at(-1)!.body).toEqual({ ...CONFIG, icon: { ...CONFIG.icon, scale: 100 } });
+  });
+
+  it("honours a reset clicked while the number field is still being saved", async () => {
+    const app = fakeApp();
+    await initSettingsPage({ href: PAGE, fetch: app.fetch }).loaded;
+    const number = $<HTMLInputElement>("nc-icon-scale");
+    number.value = "200";
+    number.dispatchEvent(new Event("change"));
+    $("nc-icon-scale-reset").click();
+    await flush();
+    expect(posts(app).at(-1)!.body).toMatchObject({ icon: { scale: 100 } });
+    expect(number.value).toBe("100");
+    expect($<HTMLInputElement>("nc-icon-scale-range").value).toBe("100");
+  });
+
+  it("shows a failed save beside the size, and clears it after the next successful save", async () => {
+    const app = fakeApp();
+    await initSettingsPage({ href: PAGE, fetch: app.fetch, language: "en" }).loaded;
+    const number = $<HTMLInputElement>("nc-icon-scale");
+    const hint = $("nc-icon-scale-hint");
+    app.fail();
+    number.value = "200";
+    number.dispatchEvent(new Event("change"));
+    await flush();
+    expect(number.value).toBe("100");
+    expect(hint.textContent).toBe(translate("settings_failed", "en"));
+    app.fail(false);
+    number.value = "150";
+    number.dispatchEvent(new Event("change"));
+    await flush();
+    expect(number.value).toBe("150");
+    expect(hint.textContent).toBe(translate("settings_iconScaleHint", "en", { min: 50, max: 500 }));
   });
 
   it("takes in a size changed with Ctrl+wheel when the page comes back to the front", async () => {

@@ -89,6 +89,8 @@ pub enum MenuAction {
     /// Start or stop recording (the menu item exists where the tray cannot be clicked).
     ToggleRecording,
     ToggleIconVisible,
+    SetIconScale(u16),
+    OpenIconScale,
     ToggleHideOnFullscreen,
     SetMode(InputMode),
     /// Put the template at this index (of the config's list) into the foreground app.
@@ -113,13 +115,28 @@ pub enum MenuAction {
 }
 
 /// What the tray menu shows.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrayState {
     pub connected: bool,
     pub recording: bool,
     pub mode: InputMode,
     pub icon_visible: bool,
+    pub icon_scale: u16,
     pub hide_on_fullscreen: bool,
+}
+
+impl Default for TrayState {
+    fn default() -> Self {
+        let icon = crate::config::IconConfig::default();
+        Self {
+            connected: false,
+            recording: false,
+            mode: InputMode::default(),
+            icon_visible: icon.visible,
+            icon_scale: icon.scale,
+            hide_on_fullscreen: icon.hide_on_fullscreen,
+        }
+    }
 }
 
 /// How long a message (`Platform::tell`) stays in the bubble.

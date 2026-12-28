@@ -2,6 +2,7 @@
 //! these, so the items, their order and their strings are the same everywhere.
 
 use crate::i18n::{t, t_with};
+use crate::overlay_logic::{SCALE_DEFAULT, SCALE_MAX, SCALE_MIN};
 use crate::platform::{MenuAction, TrayState};
 use crate::protocol::InputMode;
 
@@ -10,6 +11,7 @@ pub enum MenuItem {
     Check { action: MenuAction, label: String, checked: bool },
     Radio { action: MenuAction, label: String, checked: bool },
     Action { action: MenuAction, label: String },
+    Submenu { label: String, items: Vec<MenuItem> },
     Separator,
 }
 
@@ -28,6 +30,25 @@ pub fn tray_menu(state: &TrayState) -> Vec<MenuItem> {
     menu_items(state, MENU_STARTS_RECORDING, MENU_CHECKS_FIELDS)
 }
 
+/// Common sizes are one click away without opening the settings window. Its number field
+/// still accepts every percentage, including in between these presets.
+fn mic_size_menu(current: u16) -> MenuItem {
+    let mut items: Vec<_> = [SCALE_MIN, 75, SCALE_DEFAULT, 125, 150, 200, 300, 400, SCALE_MAX]
+        .into_iter()
+        .map(|percent| {
+            let label = if percent == SCALE_DEFAULT {
+                t_with("native_trayMicSizeDefault", &[("percent", &percent.to_string())])
+            } else {
+                format!("{percent}%")
+            };
+            MenuItem::Radio { action: MenuAction::SetIconScale(percent), label, checked: current == percent }
+        })
+        .collect();
+    items.push(MenuItem::Separator);
+    items.push(MenuItem::Action { action: MenuAction::OpenIconScale, label: t("native_trayMicSizeCustom") });
+    MenuItem::Submenu { label: t("native_trayMicSize"), items }
+}
+
 pub fn menu_items(state: &TrayState, with_record_item: bool, with_field_check: bool) -> Vec<MenuItem> {
     let mode = |m: InputMode, label: String| MenuItem::Radio {
         action: MenuAction::SetMode(m),
@@ -39,12 +60,15 @@ pub fn menu_items(state: &TrayState, with_record_item: bool, with_field_check: b
         items.push(MenuItem::Action { action: MenuAction::ToggleRecording, label: t("native_trayToggleRecording") });
         items.push(MenuItem::Separator);
     }
+    items.push(MenuItem::Check {
+        action: MenuAction::ToggleIconVisible,
+        label: t("native_trayShowIcon"),
+        checked: state.icon_visible,
+    });
+    if cfg!(windows) {
+        items.push(mic_size_menu(state.icon_scale));
+    }
     items.extend([
-        MenuItem::Check {
-            action: MenuAction::ToggleIconVisible,
-            label: t("native_trayShowIcon"),
-            checked: state.icon_visible,
-        },
         MenuItem::Check {
             action: MenuAction::ToggleHideOnFullscreen,
             label: t("native_trayHideOnFullscreen"),

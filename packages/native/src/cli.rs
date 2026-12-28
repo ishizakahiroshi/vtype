@@ -6,12 +6,18 @@ use clap::{Parser, Subcommand};
 use crate::ipc;
 use crate::protocol::{InputMode, Reply, Request};
 
+const LAUNCH_HELP: &str = if cfg!(windows) {
+    "Without a command, vtype starts the resident app if needed. Use `vtype settings` to open settings."
+} else {
+    "Without a command, vtype starts the resident app, or opens its settings page if it is already running."
+};
+
 #[derive(Parser, Debug)]
 #[command(
     name = "vtype",
     version,
     about = "vtype desktop: voice input into any app",
-    after_help = "Without a command, vtype starts the resident app, or opens its settings page if it is already running."
+    after_help = LAUNCH_HELP
 )]
 pub struct Cli {
     /// None for a bare `vtype`: see `command_or_default`.
@@ -19,12 +25,12 @@ pub struct Cli {
     pub command: Option<Command>,
 }
 
-/// What a bare `vtype` does (a double-click on the exe, the Store's StartupTask or Start menu
-/// tile): start the resident app, or open its settings page when one already answers, so a second
-/// double-click shows something. `daemon_answers` is asked only when there is no subcommand.
+/// The Store's StartupTask and Start menu both run a bare `vtype`. Neither is a request for
+/// settings. On Windows let the launcher exit and keep a single detached resident process.
 pub fn command_or_default(command: Option<Command>, daemon_answers: impl FnOnce() -> bool) -> Command {
     match command {
         Some(command) => command,
+        None if cfg!(windows) => Command::EnsureRunning,
         None if daemon_answers() => Command::Settings,
         None => Command::Daemon,
     }
@@ -32,6 +38,9 @@ pub fn command_or_default(command: Option<Command>, daemon_answers: impl FnOnce(
 
 #[derive(Subcommand, Debug, PartialEq)]
 pub enum Command {
+    /// Internal launch action, not a CLI subcommand.
+    #[command(skip)]
+    EnsureRunning,
     /// Run the resident app (tray, shortcut, mic icon).
     Daemon,
     /// Start dictation, or stop it if it is running.
@@ -116,6 +125,7 @@ fn expect_ok(reply: Reply) -> Result<()> {
 
 pub fn run_client(command: Command) -> Result<()> {
     match command {
+        Command::EnsureRunning => ipc::ensure_daemon(&endpoint()),
         Command::Toggle { mode } => expect_ok(send(Request::Toggle { mode }, true)?),
         Command::Start { mode } => expect_ok(send(Request::Start { mode }, true)?),
         Command::Stop => expect_ok(send(Request::Stop, false)?),
@@ -234,12 +244,19 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_vtype_starts_the_app_or_opens_its_settings() {
+    fn a_bare_vtype_keeps_windows_resident_and_only_opens_settings_elsewhere() {
         let bare = Cli::try_parse_from(["vtype"]).unwrap().command;
         assert_eq!(bare, None);
-        assert_eq!(command_or_default(bare, || false), Command::Daemon);
-        assert_eq!(command_or_default(None, || true), Command::Settings);
+        for running in [false, true] {
+            let launch = command_or_default(None, || running);
+            if cfg!(windows) {
+                assert_eq!(launch, Command::EnsureRunning);
+            } else {
+                assert_eq!(launch, if running { Command::Settings } else { Command::Daemon });
+            }
+        }
         // A subcommand is followed as given, without asking the daemon.
+        assert_eq!(command_or_default(Some(Command::Settings), || unreachable!("asked the daemon")), Command::Settings);
         assert_eq!(command_or_default(Some(Command::Status), || unreachable!("asked the daemon")), Command::Status);
         assert_eq!(command_or_default(Some(Command::Daemon), || unreachable!("asked the daemon")), Command::Daemon);
         // `--help` and `--version` are still clap's, and the help says what a bare `vtype` does.

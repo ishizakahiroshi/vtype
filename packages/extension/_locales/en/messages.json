@@ -311,6 +311,18 @@
     "message": "Open settings",
     "description": "Desktop app: tray menu item that opens the extension's settings page in Chrome"
   },
+  "native_trayMicSize": {
+    "message": "Mic size",
+    "description": "Desktop app (Windows): submenu for mic size presets and a custom size"
+  },
+  "native_trayMicSizeDefault": {
+    "message": "{percent}% (default)",
+    "description": "Desktop app (Windows): tray submenu preset that restores the standard mic size"
+  },
+  "native_trayMicSizeCustom": {
+    "message": "Custom size…",
+    "description": "Desktop app (Windows): opens settings at the mic size field"
+  },
   "native_trayReportBug": {
     "message": "Report a problem",
     "description": "Desktop app: tray menu item that opens the GitHub issue form"
@@ -461,6 +473,10 @@
   "native_hintMic": {
     "message": "Click to dictate\nCtrl+wheel to resize",
     "description": "Desktop app: bubble when the pointer rests on the floating mic. Two lines"
+  },
+  "native_hintMicWindows": {
+    "message": "Click to dictate\nRight-click to change the mic size",
+    "description": "Desktop app (Windows): bubble when the pointer rests on the floating mic"
   },
   "native_hintTemplates": {
     "message": "Templates (put in saved text)",
@@ -726,6 +742,10 @@
     "message": "It stays as chosen until you change it. The tray menu switches it too.",
     "description": "Desktop app settings page: under the input mode title. The desktop app keeps the mode until changed; its tray menu switches it too"
   },
+  "settings_residentHint": {
+    "message": "You can keep dictating after closing this window. To exit, choose “{quit}” from the menu.",
+    "description": "Desktop settings: closing the window leaves the app running. {quit} is the menu item"
+  },
   "settings_iconScale": {
     "message": "Mic size",
     "description": "Desktop app settings page: label of the floating mic's size, in percent"
@@ -735,7 +755,7 @@
     "description": "Desktop app settings page: button that puts the floating mic's size back to 100%"
   },
   "settings_iconScaleHint": {
-    "message": "{min}–{max}%. You can also hold Ctrl and turn the mouse wheel over the mic (⌘ works too on macOS).",
+    "message": "Choose a size from {min} to {max}%. Changes are saved automatically.",
     "description": "Desktop app settings page: hint under the floating mic's size. {min} and {max} are the limits in percent"
   },
   "settings_silenceStop": {

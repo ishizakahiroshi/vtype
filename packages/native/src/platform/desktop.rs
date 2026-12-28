@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::Icon;
 
 use crate::hotkey::{HotkeySpec, Key};
@@ -103,35 +103,46 @@ pub fn tray_icons() -> (Option<Icon>, Option<Icon>) {
 
 /// The tray menu, with each entry's id noted in `actions` so a menu event can be told apart.
 pub fn build_menu(actions: &Mutex<HashMap<String, MenuAction>>) -> (Menu, Vec<(MenuAction, CheckMenuItem)>) {
-    build_items(tray_menu(&TrayState::default()), actions)
-}
-
-fn build_items(
-    items: Vec<Item>,
-    actions: &Mutex<HashMap<String, MenuAction>>,
-) -> (Menu, Vec<(MenuAction, CheckMenuItem)>) {
     let menu = Menu::new();
     let mut checks = Vec::new();
     let mut actions = actions.lock().unwrap_or_else(|e| e.into_inner());
+    append_items(tray_menu(&TrayState::default()), &mut actions, &mut checks, &|item| {
+        let _ = menu.append(item);
+    });
+    (menu, checks)
+}
+
+fn append_items(
+    items: Vec<Item>,
+    actions: &mut HashMap<String, MenuAction>,
+    checks: &mut Vec<(MenuAction, CheckMenuItem)>,
+    append: &dyn Fn(&dyn IsMenuItem),
+) {
     for item in items {
         match item {
             Item::Check { action, label, checked } | Item::Radio { action, label, checked } => {
                 let entry = CheckMenuItem::new(label, true, checked, None);
                 actions.insert(entry.id().0.clone(), action);
-                let _ = menu.append(&entry);
+                append(&entry);
                 checks.push((action, entry));
             }
             Item::Action { action, label } => {
                 let entry = MenuItem::new(label, true, None);
                 actions.insert(entry.id().0.clone(), action);
-                let _ = menu.append(&entry);
+                append(&entry);
+            }
+            Item::Submenu { label, items } => {
+                let submenu = Submenu::new(label, true);
+                append_items(items, actions, checks, &|item| {
+                    let _ = submenu.append(item);
+                });
+                append(&submenu);
             }
             Item::Separator => {
-                let _ = menu.append(&PredefinedMenuItem::separator());
+                append(&PredefinedMenuItem::separator());
             }
         }
     }
-    (menu, checks)
 }
 
 /// Copies the foreground app's selection with `press_copy` (Ctrl+C / Cmd+C) and puts the
@@ -176,6 +187,7 @@ pub fn update_checks(checks: &[(MenuAction, CheckMenuItem)], state: &TrayState) 
     for (action, item) in checks {
         let checked = match action {
             MenuAction::ToggleIconVisible => state.icon_visible,
+            MenuAction::SetIconScale(percent) => state.icon_scale == *percent,
             MenuAction::ToggleHideOnFullscreen => state.hide_on_fullscreen,
             MenuAction::SetMode(m) => state.mode == *m,
             _ => continue,
@@ -260,6 +272,45 @@ impl<W> BesideControl<W> {
 mod tests {
     use super::*;
     use crate::hotkey::parse;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_mic_and_tray_menu_maps_each_size_and_tracks_the_current_one() {
+        use tray_icon::menu::{ContextMenu, MenuItemKind};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetMenuItemCount, GetMenuState, GetSubMenu, HMENU, MF_BYPOSITION, MF_CHECKED,
+        };
+
+        let actions = Mutex::new(HashMap::new());
+        let (menu, checks) = build_menu(&actions);
+        let actions = actions.lock().unwrap();
+        let (index, sizes) = menu
+            .items()
+            .into_iter()
+            .enumerate()
+            .find_map(|(index, item)| match item {
+                MenuItemKind::Submenu(sub) if sub.text() == crate::i18n::t("native_trayMicSize") => Some((index, sub)),
+                _ => None,
+            })
+            .expect("mic size submenu");
+        let items = sizes.items();
+        let native = unsafe { GetSubMenu(menu.hpopupmenu() as HMENU, index as i32) };
+        assert!(!native.is_null());
+        assert_eq!(unsafe { GetMenuItemCount(native) } as usize, items.len());
+        let presets = [50, 75, 100, 125, 150, 200, 300, 400, 500];
+        for (i, percent) in presets.into_iter().enumerate() {
+            assert_eq!(actions[&items[i].id().0], MenuAction::SetIconScale(percent));
+        }
+        assert_eq!(actions[&items.last().unwrap().id().0], MenuAction::OpenIconScale);
+        for current in [100, 150, 137, 500, 100] {
+            update_checks(&checks, &TrayState { icon_scale: current, ..TrayState::default() });
+            for (i, percent) in presets.into_iter().enumerate() {
+                let flags = unsafe { GetMenuState(native, i as u32, MF_BYPOSITION) };
+                assert_ne!(flags, u32::MAX);
+                assert_eq!(flags & MF_CHECKED != 0, current == percent);
+            }
+        }
+    }
 
     #[test]
     fn maps_the_default_shortcuts() {

@@ -198,6 +198,7 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
   doc.documentElement.lang = pageLang(options.language ?? globalThis.navigator?.language);
   doc.title = t("optionsTitle");
   setText("title", t("optionsTitle"));
+  setText("resident-hint", t("settings_residentHint", { quit: t("native_trayQuit") }));
   setText("mode-legend", t("optionsModeLegend"));
   setText("mode-lead", t("settings_modeLead"));
   setText("mode-normal-label", t("optionsModeNormalLabel"));
@@ -220,7 +221,8 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
   setText("nc-icon-fullscreen-label", t("optionsNativeIconFullscreen"));
   setText("nc-icon-scale-label", t("settings_iconScale"));
   setText("nc-icon-scale-reset", t("settings_iconScaleReset"));
-  setText("nc-icon-scale-hint", t("settings_iconScaleHint", { min: ICON_SCALE_MIN, max: ICON_SCALE_MAX }));
+  const scaleHint = t("settings_iconScaleHint", { min: ICON_SCALE_MIN, max: ICON_SCALE_MAX });
+  setText("nc-icon-scale-hint", scaleHint);
   setText("nc-inject-label", t("optionsNativeInject"));
   setText("nc-inject-auto", t("optionsNativeInjectAuto"));
   setText("nc-inject-type", t("optionsNativeInjectType"));
@@ -481,7 +483,8 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
         ...base.icon,
         visible: el("nc-icon-visible", HTMLInputElement)?.checked ?? base.icon.visible,
         hideOnFullscreen: el("nc-icon-fullscreen", HTMLInputElement)?.checked ?? base.icon.hideOnFullscreen,
-        scale: clampIconScale(scaleNumber?.value ?? "") ?? base.icon.scale ?? ICON_SCALE_DEFAULT,
+        // Size is saved separately. The mic menu may have changed it since the form was filled.
+        scale: base.icon.scale ?? ICON_SCALE_DEFAULT,
       },
       inject: inject === "type" || inject === "paste" || inject === "auto" ? inject : base.inject,
       terminalNewlines:
@@ -636,15 +639,27 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     void save((base) => ({ ...base, templateSendImmediate: sendNow }), t("optionsSaved"));
   });
 
-  /** The mic's size goes to the desktop app at once, so the mic can be watched while choosing. */
-  function saveScale(typed: string): void {
+  // Leaving the number field to click Reset can request two sizes before the first save
+  // returns. Finish that write first, then apply the user's latest choice.
+  let savingScale = false;
+  let nextScale: number | null = null;
+  async function saveScale(typed: string): Promise<void> {
     if (config === null) return;
     const scale = clampIconScale(typed);
-    if (scale === null || scale === (config.icon.scale ?? ICON_SCALE_DEFAULT)) {
+    if (scale === null || (!savingScale && scale === (config.icon.scale ?? ICON_SCALE_DEFAULT))) {
       fillScale(config);
       return;
     }
-    void save((base) => ({ ...base, icon: { ...base.icon, scale } }), t("optionsSaved"));
+    nextScale = scale;
+    if (savingScale) return;
+    savingScale = true;
+    while (nextScale !== null) {
+      const chosen: number = nextScale;
+      nextScale = null;
+      const saved = await save((base) => ({ ...base, icon: { ...base.icon, scale: chosen } }), t("optionsSaved"));
+      setText("nc-icon-scale-hint", saved ? scaleHint : t("settings_failed"), saved ? "hint" : "hint err");
+    }
+    savingScale = false;
   }
 
   scaleRange?.addEventListener("input", () => {
@@ -652,6 +667,9 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
   });
   scaleRange?.addEventListener("change", () => saveScale(scaleRange.value));
   scaleNumber?.addEventListener("change", () => saveScale(scaleNumber.value));
+  scaleNumber?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.isComposing) scaleNumber.blur();
+  });
   doc.getElementById("nc-icon-scale-reset")?.addEventListener("click", () => saveScale(String(ICON_SCALE_DEFAULT)));
 
   // Ctrl+wheel over the mic resizes it (and a drag moves it), the templates menu adds and deletes
@@ -711,6 +729,10 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
         const area = doc.querySelector<HTMLTextAreaElement>("#tpl-list textarea.tpl-edit");
         area?.scrollIntoView?.({ block: "center" });
         area?.focus();
+      } else if (href.endsWith("#nc-icon-scale")) {
+        scaleNumber?.scrollIntoView?.({ block: "center" });
+        scaleNumber?.focus();
+        scaleNumber?.select();
       }
     } catch {
       setText("status", t("settings_failed"), "err");

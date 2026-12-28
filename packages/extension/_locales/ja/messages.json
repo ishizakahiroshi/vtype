@@ -311,6 +311,18 @@
     "message": "設定を開く",
     "description": "Desktop app: tray menu item that opens the extension's settings page in Chrome"
   },
+  "native_trayMicSize": {
+    "message": "マイクの大きさ",
+    "description": "Desktop app (Windows): submenu for mic size presets and a custom size"
+  },
+  "native_trayMicSizeDefault": {
+    "message": "{percent}%（標準）",
+    "description": "Desktop app (Windows): tray submenu preset that restores the standard mic size"
+  },
+  "native_trayMicSizeCustom": {
+    "message": "細かく設定…",
+    "description": "Desktop app (Windows): opens settings at the mic size field"
+  },
   "native_trayReportBug": {
     "message": "不具合を報告",
     "description": "Desktop app: tray menu item that opens the GitHub issue form"
@@ -461,6 +473,10 @@
   "native_hintMic": {
     "message": "クリックで音声入力\nCtrl+ホイールで大きさを変える",
     "description": "Desktop app: bubble when the pointer rests on the floating mic. Two lines"
+  },
+  "native_hintMicWindows": {
+    "message": "クリックで音声入力\n右クリックでマイクの大きさを変更",
+    "description": "Desktop app (Windows): bubble when the pointer rests on the floating mic"
   },
   "native_hintTemplates": {
     "message": "テンプレート（定型文を入れる）",
@@ -726,6 +742,10 @@
     "message": "変えるまでそのままです。トレイのメニューからも切り替えられます。",
     "description": "Desktop app settings page: under the input mode title. The desktop app keeps the mode until changed; its tray menu switches it too"
   },
+  "settings_residentHint": {
+    "message": "この画面を閉じても音声入力は使えます。終了するにはメニューの「{quit}」を選びます。",
+    "description": "Desktop settings: closing the window leaves the app running. {quit} is the menu item"
+  },
   "settings_iconScale": {
     "message": "マイクの大きさ",
     "description": "Desktop app settings page: label of the floating mic's size, in percent"
@@ -735,7 +755,7 @@
     "description": "Desktop app settings page: button that puts the floating mic's size back to 100%"
   },
   "settings_iconScaleHint": {
-    "message": "{min}〜{max}%。マイクの上で Ctrl を押しながらマウスのホイールを回しても変えられます（macOS は ⌘ でも）。",
+    "message": "{min}〜{max}% の範囲で変更できます。大きさは自動で保存されます。",
     "description": "Desktop app settings page: hint under the floating mic's size. {min} and {max} are the limits in percent"
   },
   "settings_silenceStop": {

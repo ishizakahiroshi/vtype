@@ -138,7 +138,8 @@ please tell me in an [issue](https://github.com/ishizakahiroshi/vtype/issues).
 1. Start vtype. From the Microsoft Store: open it from the Start menu. From the zip: double-click
    `vtype.exe` (or run `vtype`). From npm, Homebrew or the tar.gz: run `vtype` in a terminal
    (`./vtype` in the unpacked folder for the tar.gz). From the `.deb`: it starts at your next
-   sign-in, or run `vtype`. Starting it again while it runs opens the settings page.
+   sign-in, or run `vtype`. Starting vtype again while it runs leaves it in the background on
+   Windows. On macOS and Linux, it opens the settings page.
 2. Press the shortcut (or the mic icon). A small Chrome window opens once: read what vtype sends
    where and press **Agree and start** (if Chrome asks for the microphone, allow it). The window then closes itself, and
    from then on Chrome runs off screen.
@@ -156,6 +157,13 @@ adds an entry that is not there. The Store version always starts its own copy.
 
 `vtype settings` (or **Open settings** in the tray menu) opens vtype's own settings page in that
 Chrome: the shortcut, the input mode, the replacement table, and how text is typed.
+
+On Windows, you can keep dictating after closing the settings window with **×**. To quit vtype,
+right-click the tray icon and choose **Quit vtype**.
+
+To make the mic larger on Windows, right-click the mic or tray icon and choose **Mic size** →
+**150%**, for example. Choose **100% (default)** to restore the original size or **Custom size…**
+to enter any value from 50% to 500% in settings.
 
 ### Commands
 

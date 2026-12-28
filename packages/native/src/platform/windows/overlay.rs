@@ -23,14 +23,16 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetCursorPos, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SetCursor,
-    SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, UpdateLayeredWindow, HWND_TOPMOST, IDC_HAND,
-    MA_NOACTIVATE, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
-    ULW_ALPHA, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, GetCursorPos, KillTimer, LoadCursorW, PostMessageW,
+    RegisterClassExW, SetCursor, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
+    UnhookWindowsHookEx, UpdateLayeredWindow, WindowFromPoint, HC_ACTION, HHOOK, HWND_TOPMOST, IDC_HAND, MA_NOACTIVATE,
+    MOUSEWHEEL_ROUTING_FOCUS, MOUSEWHEEL_ROUTING_HYBRID, MSLLHOOKSTRUCT, NONCLIENTMETRICSW, SPI_GETMOUSEWHEELROUTING,
+    SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WH_MOUSE_LL,
+    WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::beside_field::{follow_position, home_position, keep_on_screen, Anchor, BESIDE_SIZE};
@@ -87,6 +89,8 @@ struct IconShared {
     /// the next start would put the mic beside a field that is not there.
     at_field: Cell<bool>,
     wheel: Cell<WheelSteps>,
+    /// Only while hovering on a system which sends the wheel to the focused window.
+    wheel_hook: Cell<HHOOK>,
 }
 
 /// The ripple's timer, on the mic's own window.
@@ -208,10 +212,46 @@ impl IconShared {
     }
 
     fn pointer_left(&self) {
+        self.stop_wheel_hook();
+        self.wheel.set(WheelSteps::default());
         if self.pointer.take().is_some() {
             self.render();
             let _ = self.events.send(PlatformEvent::MicHover(None));
         }
+    }
+
+    fn start_wheel_hook_if_needed(&self) {
+        if !self.wheel_hook.get().is_null() {
+            return;
+        }
+        let mut routing = 0u32;
+        unsafe {
+            if SystemParametersInfoW(SPI_GETMOUSEWHEELROUTING, 0, (&mut routing as *mut u32).cast(), 0) != 0
+                && matches!(routing, MOUSEWHEEL_ROUTING_FOCUS | MOUSEWHEEL_ROUTING_HYBRID)
+            {
+                self.wheel_hook.set(SetWindowsHookExW(WH_MOUSE_LL, Some(wheel_proc), GetModuleHandleW(null()), 0));
+            }
+        }
+    }
+
+    fn stop_wheel_hook(&self) {
+        let hook = self.wheel_hook.replace(null_mut());
+        if !hook.is_null() {
+            unsafe { UnhookWindowsHookEx(hook) };
+        }
+    }
+
+    fn forward_wheel(&self, target: HWND, ctrl: bool, data: u32) -> bool {
+        if !ctrl
+            || target.is_null()
+            || target != self.hwnd.get()
+            || self.pointer.get().is_none()
+            || self.press.get().is_some()
+        {
+            return false;
+        }
+        let wparam = (data as usize & 0xffff_0000) | MK_CONTROL;
+        unsafe { PostMessageW(target, WM_MOUSEWHEEL, wparam, 0) != 0 }
     }
 
     /// The corner button under the screen point `at`, among those on screen now.
@@ -250,6 +290,21 @@ impl IconShared {
     }
 }
 
+/// With "scroll inactive windows" off, the mic would have to steal focus to receive the wheel.
+/// Instead, relay just Ctrl+wheel over the mic to its normal handler. Consume the original only
+/// when queued, so the foreground application does not zoom as well.
+unsafe extern "system" fn wheel_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && wparam == WM_MOUSEWHEEL as usize && lparam != 0 {
+        if let Some(s) = icon_shared() {
+            let wheel = &*(lparam as *const MSLLHOOKSTRUCT);
+            if s.forward_wheel(WindowFromPoint(wheel.pt), GetAsyncKeyState(VK_CONTROL as i32) < 0, wheel.mouseData) {
+                return 1;
+            }
+        }
+    }
+    CallNextHookEx(null_mut(), code, wparam, lparam)
+}
+
 unsafe extern "system" fn icon_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let Some(s) = icon_shared() else {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -277,7 +332,10 @@ unsafe extern "system" fn icon_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                     hwndTrack: hwnd,
                     dwHoverTime: 0,
                 };
-                TrackMouseEvent(&mut track);
+                // Never install without the matching leave notification.
+                if TrackMouseEvent(&mut track) != 0 {
+                    s.start_wheel_hook_if_needed();
+                }
             }
             s.point_at(cursor());
             if let Some(mut press) = s.press.get() {
@@ -312,8 +370,7 @@ unsafe extern "system" fn icon_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             }
             0
         }
-        // Ctrl+wheel resizes the mic. (Windows sends the wheel to the window under the pointer
-        // unless "scroll inactive windows" is switched off.)
+        // Both normal delivery and the focus-routing fallback use the same wheel accumulator.
         WM_MOUSEWHEEL if wparam & MK_CONTROL != 0 => {
             let delta = f64::from(((wparam >> 16) & 0xFFFF) as u16 as i16);
             let mut wheel = s.wheel.get();
@@ -326,6 +383,10 @@ unsafe extern "system" fn icon_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         }
         WM_MOUSELEAVE => {
             s.pointer_left();
+            0
+        }
+        WM_DESTROY => {
+            s.stop_wheel_hook();
             0
         }
         WM_RBUTTONUP => {
@@ -409,6 +470,12 @@ pub struct Overlay {
     bubble_shown: bool,
 }
 
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        self.icon.stop_wheel_hook();
+    }
+}
+
 impl Overlay {
     pub fn new(events: Sender<PlatformEvent>, msg_hwnd: HWND) -> Overlay {
         register_class(ICON_CLASS, icon_proc);
@@ -434,6 +501,7 @@ impl Overlay {
             at_default: Cell::new(true),
             at_field: Cell::new(false),
             wheel: Cell::new(WheelSteps::default()),
+            wheel_hook: Cell::new(null_mut()),
         });
         ICON.with(|slot| *slot.borrow_mut() = Some(icon.clone()));
         Overlay { icon, bubble, shown: false, bubble_shown: false }
@@ -507,6 +575,7 @@ impl Overlay {
     }
 
     pub fn hide(&mut self) {
+        self.icon.pointer_left();
         unsafe { ShowWindow(self.icon.hwnd.get(), SW_HIDE) };
         self.shown = false;
         self.hide_bubble();
@@ -891,6 +960,64 @@ impl BesideMic {
 mod tests {
     use super::*;
     use crate::i18n::{lookup, Lang};
+
+    #[test]
+    fn windows_mic_window_resizes_without_activation_and_accepts_only_its_ctrl_wheel() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, DispatchMessageW, GetWindowRect, IsWindowVisible, PeekMessageW, SendMessageW, MSG, PM_REMOVE,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut overlay = Overlay::new(tx, null_mut());
+        let hwnd = overlay.hwnd();
+        assert!(!hwnd.is_null());
+        // Render to a real, hidden layered window. Do not move the mouse or install a hook.
+        overlay.shown = true;
+        let dpi = f64::from(scale_for(hwnd));
+        for percent in [150, 200, 100] {
+            overlay.set_scale(percent);
+            let mut rect = RECT::default();
+            assert_ne!(unsafe { GetWindowRect(hwnd, &mut rect) }, 0);
+            assert_eq!(rect.right - rect.left, scaled_size(percent, dpi));
+            assert_eq!(rect.bottom - rect.top, scaled_size(percent, dpi));
+            assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
+        }
+        assert_eq!(unsafe { SendMessageW(hwnd, WM_MOUSEACTIVATE, 0, 0) }, MA_NOACTIVATE as LRESULT);
+        let mut msg = MSG::default();
+        let menu = super::super::ui::WM_APP_MENU;
+        unsafe {
+            // A null message window in this test posts the request to this thread's own queue.
+            SendMessageW(hwnd, WM_RBUTTONUP, 0, 0);
+            assert_ne!(PeekMessageW(&mut msg, null_mut(), menu, menu, PM_REMOVE), 0);
+        }
+        let data = |delta: i16| u32::from(delta as u16) << 16;
+        let wheel = |delta, keys| unsafe { SendMessageW(hwnd, WM_MOUSEWHEEL, data(delta) as usize | keys, 0) };
+        wheel(120, 0);
+        wheel(60, MK_CONTROL);
+        assert!(rx.try_recv().is_err());
+        wheel(60, MK_CONTROL);
+        assert!(matches!(rx.try_recv(), Ok(PlatformEvent::IconZoom { steps: 1 })));
+        let s = &overlay.icon;
+        assert!(!s.forward_wheel(hwnd, true, data(120)));
+        s.pointer.set(Some(MicPart::Mic));
+        assert!(!s.forward_wheel(overlay.bubble, true, data(120)));
+        assert!(!s.forward_wheel(hwnd, false, data(120)));
+        s.press.set(Some(Press::new((0, 0))));
+        assert!(!s.forward_wheel(hwnd, true, data(120)));
+        s.press.set(None);
+        assert!(s.forward_wheel(hwnd, true, data(-120)));
+        unsafe {
+            assert_ne!(PeekMessageW(&mut msg, hwnd, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE), 0);
+            DispatchMessageW(&msg);
+        }
+        assert!(matches!(rx.try_recv(), Ok(PlatformEvent::IconZoom { steps: -1 })));
+        assert!(rx.try_recv().is_err());
+        overlay.hide();
+        assert!(!overlay.icon.forward_wheel(hwnd, true, data(120)));
+        unsafe {
+            DestroyWindow(overlay.bubble);
+            DestroyWindow(hwnd);
+        }
+    }
 
     /// Draws the kept words' bubble into a PNG to look at: `VTYPE_KEPT_PNG=<path> cargo test --
     /// --ignored kept_bubble_png`. Japanese at 150 % above English at 100 %, each on a grey

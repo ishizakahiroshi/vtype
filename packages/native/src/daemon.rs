@@ -375,6 +375,7 @@ impl Core {
             recording: self.recording,
             mode: self.mode,
             icon_visible: self.config.icon.visible,
+            icon_scale: self.config.icon.scale,
             hide_on_fullscreen: self.config.icon.hide_on_fullscreen,
         }
     }
@@ -617,6 +618,7 @@ impl Core {
     /// What the bubble says for the part of the floating mic the pointer rests on.
     fn hint_text(&self, part: MicPart) -> String {
         match part {
+            MicPart::Mic if cfg!(windows) => t("native_hintMicWindows"),
             MicPart::Mic => t("native_hintMic"),
             MicPart::Button(MicButton::Templates) => t("native_hintTemplates"),
             MicPart::Button(MicButton::Mode) => {
@@ -833,7 +835,7 @@ impl Core {
     }
 
     /// The settings page at `part` when there is one: `template-<index>` opens that template for
-    /// editing, `about` shows "About vtype".
+    /// editing, `nc-icon-scale` focuses the mic size, `about` shows "About vtype".
     fn open_settings_at(&mut self, part: Option<&str>) -> Reply {
         let Some(page) = self.speech_page.as_deref() else {
             return Reply::error("speech_page_unavailable", "the settings page is not being served");
@@ -972,7 +974,11 @@ impl Core {
                 self.errors.push(code);
             }
             FromExtension::OpenSettings => {
-                let _ = self.open_settings();
+                // Only a taskbar or Dock click can request settings from the speech page.
+                // Closing the settings window can give that page focus again on Windows.
+                if self.platform.hidden_page_has_taskbar_button() {
+                    let _ = self.open_settings();
+                }
             }
         }
     }
@@ -1405,6 +1411,19 @@ impl Core {
         self.last_field_check = Some((diag::utc_now(), check));
     }
 
+    /// Both wheel steps and menu choices update the same saved percentage. Clicking an
+    /// already checked preset also needs a tray refresh: native check items toggle on click.
+    fn resize_mic(&mut self, percent: u16) {
+        let scale = overlay_logic::clamp_scale(percent.into());
+        if scale != self.config.icon.scale {
+            self.config.icon.scale = scale;
+            self.save_config();
+            self.platform.set_icon_scale(scale);
+        }
+        self.update_tray();
+        self.show_kept();
+    }
+
     fn handle_platform(&mut self, ev: PlatformEvent) -> Flow {
         match ev {
             PlatformEvent::MicHover(_) | PlatformEvent::FieldChanged { .. } => {}
@@ -1437,15 +1456,16 @@ impl Core {
             PlatformEvent::IconZoom { steps } => {
                 let scale = overlay_logic::zoom_scale(self.config.icon.scale, steps);
                 if scale != self.config.icon.scale {
-                    self.config.icon.scale = scale;
-                    self.save_config();
-                    self.platform.set_icon_scale(scale);
-                    self.show_kept();
+                    self.resize_mic(scale);
                 }
             }
             PlatformEvent::Menu(action) => match action {
                 MenuAction::ToggleRecording => {
                     let _ = self.toggle(None);
+                }
+                MenuAction::SetIconScale(percent) => self.resize_mic(percent),
+                MenuAction::OpenIconScale => {
+                    let _ = self.open_settings_at(Some("nc-icon-scale"));
                 }
                 MenuAction::ToggleIconVisible => {
                     let mut c = self.config.clone();
@@ -1670,6 +1690,8 @@ pub mod tests {
         pub icon_follows: Mutex<bool>,
         /// Acts like Wayland: no mic to keep words above.
         pub cannot_keep: Mutex<bool>,
+        /// On Windows a focus change on the speech page is never a taskbar click.
+        pub no_taskbar_button: bool,
         /// Whether vtype starts at sign-in (off, and changeable, until set).
         pub autostart: Mutex<Option<Autostart>>,
         /// Switching starting at sign-in fails.
@@ -1706,6 +1728,9 @@ pub mod tests {
             Ok(())
         }
         fn quit(&self) {}
+        fn hidden_page_has_taskbar_button(&self) -> bool {
+            !self.no_taskbar_button
+        }
         fn set_tray(&self, state: &TrayState) {
             self.log(format!("tray connected={} recording={}", state.connected, state.recording));
         }
@@ -1860,7 +1885,11 @@ pub mod tests {
 
     impl Harness {
         pub fn new() -> Harness {
-            let fake = Arc::new(FakePlatform::default());
+            Self::with_platform(FakePlatform::default())
+        }
+
+        fn with_platform(platform: FakePlatform) -> Harness {
+            let fake = Arc::new(platform);
             let mut core = Core::new(fake.clone(), NativeConfig::default(), None);
             core.set_speech_page(PAGE.into());
             core.profile_dir = PathBuf::from("/p");
@@ -2240,7 +2269,8 @@ pub mod tests {
         assert!(h.fake.take().is_empty());
         h.advance(Duration::from_millis(1));
         h.core.tick();
-        assert_eq!(h.fake.take(), vec![hint_call(&t("native_hintMic"))]);
+        let hint = if cfg!(windows) { t("native_hintMicWindows") } else { t("native_hintMic") };
+        assert_eq!(h.fake.take(), vec![hint_call(&hint)]);
         assert!(h.core.next_deadline().is_none());
         hover(&mut h, None);
         assert_eq!(h.fake.take(), vec!["hide bubble"]);
@@ -2329,13 +2359,39 @@ pub mod tests {
     }
 
     #[test]
+    fn mic_size_presets_persist_without_opening_settings_or_starting_dictation() {
+        let mut h = Harness::new();
+        let path = std::env::temp_dir().join(format!("vtype-test-mic-size-{}.json", std::process::id()));
+        h.core.config_path = Some(path.clone());
+        h.core.config.icon.visible = false;
+        h.core.start();
+        h.fake.take();
+        let preset = || Event::Platform(PlatformEvent::Menu(MenuAction::SetIconScale(150)));
+        assert_eq!(h.core.handle(preset()), Flow::Continue);
+        assert_eq!(h.fake.take(), vec!["icon scale 150", "tray connected=false recording=false"]);
+        assert_eq!(h.core.tray_state().icon_scale, 150);
+        let (saved, outcome) = config::load(&path);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(outcome, config::LoadOutcome::Loaded);
+        assert_eq!(saved.icon.scale, 150);
+        assert!(!saved.icon.visible);
+        assert_eq!(h.core.handle(preset()), Flow::Continue);
+        assert_eq!(h.fake.take(), vec!["tray connected=false recording=false"]);
+        h.core.handle(Event::Platform(PlatformEvent::Menu(MenuAction::OpenIconScale)));
+        let calls = h.fake.take();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].contains("/settings#nc-icon-scale"));
+    }
+
+    #[test]
     fn ctrl_wheel_and_the_settings_page_resize_the_mic_within_the_limits() {
         let mut h = Harness::new();
         h.core.start();
         assert!(h.fake.take().contains(&"icon scale 100".to_string()));
         h.core.handle(Event::Platform(PlatformEvent::IconZoom { steps: 2 }));
         assert_eq!(h.core.config.icon.scale, 120);
-        assert_eq!(h.fake.take(), vec!["icon scale 120"]);
+        assert_eq!(h.fake.take(), vec!["icon scale 120", "tray connected=false recording=false"]);
+        assert_eq!(h.core.tray_state().icon_scale, 120);
         h.core.handle(Event::Platform(PlatformEvent::IconZoom { steps: -20 }));
         assert_eq!(h.core.config.icon.scale, 50);
         h.fake.take();
@@ -2348,6 +2404,7 @@ pub mod tests {
         h.ext(json!({"type":"set-native-config","config": c}));
         assert!(h.fake.take().contains(&"icon scale 100".to_string()));
         assert_eq!(h.core.config.icon.scale, 100);
+        assert_eq!(h.core.tray_state().icon_scale, 100);
     }
 
     #[test]
@@ -3180,6 +3237,8 @@ pub mod tests {
         assert_eq!(h.fake.take().last().map(String::as_str), Some("kept hello"));
         h.core.handle(Event::Platform(PlatformEvent::IconZoom { steps: 1 }));
         assert_eq!(h.fake.take().last().map(String::as_str), Some("kept hello"));
+        h.core.handle(Event::Platform(PlatformEvent::Menu(MenuAction::SetIconScale(200))));
+        assert_eq!(h.fake.take().last().map(String::as_str), Some("kept hello"));
     }
 
     #[test]
@@ -3337,6 +3396,38 @@ pub mod tests {
         h.connect();
         h.cli(Request::OpenSettings);
         assert!(h.sent().is_empty());
+    }
+
+    #[test]
+    fn windows_focus_after_closing_settings_does_not_reopen_it_or_quit() {
+        let mut h = Harness::with_platform(FakePlatform { no_taskbar_button: true, ..Default::default() });
+        h.core.config.consented = true;
+        h.core.start();
+        assert!(!h.fake.take().iter().any(|call| call.starts_with("chrome ")));
+        h.cli(Request::Start { mode: None });
+        assert!(h.fake.take().iter().any(|call| call.contains("taskbar=0")));
+        h.page_hello();
+        h.sent();
+        h.fake.take();
+        // A taskbar-less speech window regaining focus must never be able to summon settings.
+        h.ext(json!({"type":"open-settings"}));
+        assert!(h.fake.take().is_empty());
+        assert_eq!(h.core.handle(Event::Platform(PlatformEvent::Menu(MenuAction::OpenSettings))), Flow::Continue);
+        assert_eq!(h.fake.take().iter().filter(|call| call.contains("/settings")).count(), 1);
+        assert_eq!(h.core.handle(Event::Closed { conn: 999 }), Flow::Continue);
+        h.ext(json!({"type":"open-settings"}));
+        assert!(h.fake.take().is_empty());
+        assert!(h.core.connected());
+        assert_eq!(h.core.handle(Event::Platform(PlatformEvent::ToggleRequested)), Flow::Continue);
+        assert!(h.sent().iter().any(|message| message["type"] == "start"));
+        // Even losing the speech window itself leaves the launcher and shortcut available.
+        assert_eq!(h.core.handle(Event::Closed { conn: 1 }), Flow::Continue);
+        h.fake.take();
+        assert_eq!(h.core.handle(Event::Platform(PlatformEvent::ToggleRequested)), Flow::Continue);
+        let calls = h.fake.take();
+        assert!(calls.iter().any(|call| call.contains("taskbar=0")));
+        assert!(!calls.iter().any(|call| call.contains("/settings")));
+        assert_eq!(h.core.handle(Event::Platform(PlatformEvent::Menu(MenuAction::Quit))), Flow::Quit);
     }
 
     #[test]
