@@ -201,6 +201,85 @@ describe("the desktop settings page", () => {
     expect($("status").textContent).toBe(translate("optionsSaved", "en"));
   });
 
+  it("keeps mode, Japanese spaces and mic size when all three change before a save returns", async () => {
+    const app = fakeApp();
+    await initSettingsPage({ href: PAGE, fetch: app.fetch }).loaded;
+    const kana = $<HTMLInputElement>("mode-kana");
+    const spaces = $<HTMLInputElement>("ja-spaces");
+    const size = $<HTMLInputElement>("nc-icon-scale");
+    kana.checked = true;
+    kana.dispatchEvent(new Event("change"));
+    spaces.checked = false;
+    spaces.dispatchEvent(new Event("change"));
+    size.value = "175";
+    size.dispatchEvent(new Event("change"));
+    await flush();
+    expect(posts(app).at(-1)!.body).toMatchObject({
+      inputMode: "kana", removeJapaneseSpaces: false, icon: { scale: 175 },
+    });
+    expect([kana.checked, spaces.checked, size.value]).toEqual([true, false, "175"]);
+  });
+
+  it("does not overwrite a tray change if the fresh config cannot be read, and can save again", async () => {
+    const app = fakeApp();
+    await initSettingsPage({ href: PAGE, fetch: app.fetch }).loaded;
+    app.changeElsewhere({ icon: { ...CONFIG.icon, scale: 175 } });
+    app.fail();
+    const kana = $<HTMLInputElement>("mode-kana");
+    kana.checked = true;
+    kana.dispatchEvent(new Event("change"));
+    await flush();
+    expect(posts(app)).toHaveLength(0);
+    expect($("status").className).toBe("err");
+    app.fail(false);
+    kana.checked = true;
+    kana.dispatchEvent(new Event("change"));
+    await flush();
+    expect(posts(app).at(-1)!.body).toMatchObject({ inputMode: "kana", icon: { scale: 175 } });
+  });
+
+  it("saves the form as submitted and keeps typing that starts before the reply", async () => {
+    const app = fakeApp();
+    await initSettingsPage({ href: PAGE, fetch: app.fetch }).loaded;
+    const hotkey = $<HTMLInputElement>("nc-hotkey");
+    hotkey.value = "Ctrl+Alt+V";
+    $("nc-form").dispatchEvent(new Event("submit", { cancelable: true }));
+    hotkey.value = "Ctrl+Alt+B";
+    await flush();
+    expect(posts(app).at(-1)!.body).toMatchObject({ hotkey: "Ctrl+Alt+V" });
+    expect(hotkey.value).toBe("Ctrl+Alt+B");
+  });
+
+  it("does not flash an earlier mode or size while the latest choice is still being saved", async () => {
+    const app = fakeApp();
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    const fetch: typeof app.fetch = async (url, init) => {
+      if (init?.method === "POST" && posts(app).length === 1) await blocked;
+      return app.fetch(url, init);
+    };
+    const doc = secondWindow();
+    await initSettingsPage({ doc, href: PAGE, fetch }).loaded;
+    const en = doc.querySelector<HTMLInputElement>("#mode-en")!;
+    const kana = doc.querySelector<HTMLInputElement>("#mode-kana")!;
+    const number = doc.querySelector<HTMLInputElement>("#nc-icon-scale")!;
+    kana.checked = true;
+    kana.dispatchEvent(new Event("change"));
+    en.checked = true;
+    en.dispatchEvent(new Event("change"));
+    number.value = "175";
+    number.dispatchEvent(new Event("change"));
+    await flush();
+    try {
+      expect(posts(app)).toHaveLength(1);
+      expect([en.checked, number.value]).toEqual([true, "175"]);
+    } finally {
+      release();
+      await flush();
+    }
+    expect(posts(app).at(-1)!.body).toMatchObject({ inputMode: "en", icon: { scale: 175 } });
+  });
+
   it("saves the replacement table and reports lines it could not read", async () => {
     const app = fakeApp();
     await initSettingsPage({ href: PAGE, fetch: app.fetch, language: "en" }).loaded;

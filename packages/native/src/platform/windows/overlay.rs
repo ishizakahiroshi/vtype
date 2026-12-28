@@ -973,7 +973,7 @@ mod tests {
         // Render to a real, hidden layered window. Do not move the mouse or install a hook.
         overlay.shown = true;
         let dpi = f64::from(scale_for(hwnd));
-        for percent in [150, 200, 100] {
+        for percent in [50, 150, 175, 200, 500, 100] {
             overlay.set_scale(percent);
             let mut rect = RECT::default();
             assert_ne!(unsafe { GetWindowRect(hwnd, &mut rect) }, 0);

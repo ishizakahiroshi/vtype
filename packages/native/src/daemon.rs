@@ -202,8 +202,8 @@ pub struct Core {
     keep_visible: bool,
     /// Write the microphone grant into the profile before launching (off in tests).
     grant_in_profile: bool,
-    /// The mode of the last recording asked of a page, for a page started again in its place.
-    last_start_mode: Option<InputMode>,
+    /// A start sent to a hidden page may still need the microphone prompt. A stop cancels it.
+    retry_after_setup: Option<Pending>,
     /// Start Chrome again at this time, placed like this (after the setup window closed).
     relaunch: Option<(Instant, WindowPlacement)>,
     /// The daemon asked the connected page to start a recognition. Only that recognition may
@@ -260,7 +260,7 @@ impl Core {
             page_ready: false,
             keep_visible: false,
             grant_in_profile: false,
-            last_start_mode: None,
+            retry_after_setup: None,
             relaunch: None,
             start_offered: false,
             session_active: false,
@@ -385,7 +385,8 @@ impl Core {
     }
 
     fn send_start(&mut self, mode: Option<InputMode>) {
-        self.last_start_mode = mode;
+        self.retry_after_setup = (self.launched == Some(WindowPlacement::Hidden) && !self.page_ready)
+            .then_some(Pending { start_mode: mode, deadline: None });
         self.start_offered = true;
         self.send(&ToExtension::Start { mode });
     }
@@ -444,8 +445,8 @@ impl Core {
         }
     }
 
-    /// Starts the daemon's own Chrome on the speech page. On screen it waits for the user (no
-    /// deadline); off screen it waits CHROME_WAIT for the page to connect.
+    /// A page closed before it connects sends no Closed event. Limit the connection wait for
+    /// every launch, but give the user unlimited time once a visible page has said hello.
     fn launch_speech_page(&mut self, placement: WindowPlacement) {
         let Some(base) = self.speech_page.clone() else {
             self.fail_launch("speech_page_unavailable", &t("native_notifySpeechPageNotConnected"));
@@ -477,20 +478,20 @@ impl Core {
         }
         self.launched = Some(placement);
         self.page_ready = false;
-        let deadline = match placement {
+        let connect_wait = match placement {
             WindowPlacement::Visible | WindowPlacement::Kept => {
                 self.platform.tell(&t("native_bubbleConsent"), SETUP_HOLD, true);
-                None
+                SETUP_HOLD
             }
             WindowPlacement::Hidden => {
                 // Otherwise nothing shows for up to CHROME_WAIT. Held a little past it, so the bubble
                 // is still up when the outcome replaces it; no notification for a passing state.
                 self.platform.tell(&t("native_bubbleConnecting"), CHROME_WAIT + Duration::from_secs(2), false);
-                Some((self.now)() + CHROME_WAIT)
+                CHROME_WAIT
             }
         };
         if let Some(p) = self.pending.as_mut() {
-            p.deadline = deadline;
+            p.deadline = Some((self.now)() + connect_wait);
         }
     }
 
@@ -774,9 +775,13 @@ impl Core {
     /// missing comes back on screen: for consent as the first-run window, for the microphone as a
     /// window that stays (the grant did not hold, so hiding it again would only ask again).
     fn page_closed(&mut self) {
+        let retry = self.retry_after_setup.take();
         let next = match self.launched.take() {
             Some(WindowPlacement::Visible) if self.config.consented => Some(WindowPlacement::Hidden),
             Some(WindowPlacement::Hidden) if self.needs_setup => {
+                if self.pending.is_none() {
+                    self.pending = retry;
+                }
                 if self.config.consented {
                     self.keep_visible = true;
                     Some(WindowPlacement::Kept)
@@ -794,11 +799,9 @@ impl Core {
             _ => None,
         };
         self.page_ready = false;
-        if let Some(placement) = next {
-            if self.pending.is_none() {
-                // The page that went away may have been asked to record: its replacement is.
-                self.pending = Some(Pending { start_mode: self.last_start_mode, deadline: None });
-            }
+        self.needs_setup = false;
+        // Consent or a permission prompt can arrive after a stop or timeout. Neither renews it.
+        if let Some(placement) = next.filter(|_| self.pending.is_some()) {
             self.relaunch = Some(((self.now)() + RELAUNCH_DELAY, placement));
         }
     }
@@ -806,7 +809,8 @@ impl Core {
     fn stop_recording(&mut self) -> Reply {
         self.silence_stop_at = None;
         self.stop_sent = true;
-        if self.pending.take().is_some() {
+        let cancelled_setup = self.retry_after_setup.take().is_some() && self.needs_setup;
+        if self.pending.take().is_some() || cancelled_setup {
             self.relaunch = None;
             self.platform.hide_bubble(); // "connecting…"
         }
@@ -897,6 +901,9 @@ impl Core {
                         self.platform.hide_bubble(); // "connecting…"
                         self.send_start(p.start_mode);
                     }
+                } else if let Some(p) = self.pending.as_mut() {
+                    // Connected to the setup or microphone window: wait for the user.
+                    p.deadline = None;
                 }
                 self.update_tray();
             }
@@ -920,7 +927,9 @@ impl Core {
                 tracing::info!(consented, mic_granted, "speech page state");
                 self.page_ready = consented && mic_granted;
                 self.needs_setup = !self.page_ready;
-                if self.launched == Some(WindowPlacement::Hidden) && self.needs_setup {
+                if self.page_ready {
+                    self.retry_after_setup = None;
+                } else if self.retry_after_setup.is_some() {
                     // The page closes itself; page_closed() starts it again on screen.
                     self.platform.tell(&t("native_bubbleConsent"), SETUP_HOLD, true);
                 }
@@ -2067,11 +2076,11 @@ pub mod tests {
         let calls = h.fake.take();
         assert!(calls.contains(&chrome_call(&format!("{PAGE}?setup=1"), WindowPlacement::Visible)), "{calls:?}");
         assert!(calls.contains(&format!("tell {} 30s notify=true", t("native_bubbleConsent"))), "{calls:?}");
-        // The user takes as long as they take: no 10-second wait.
-        assert!(h.core.next_deadline().is_none());
-
+        assert_eq!(h.core.next_deadline(), Some(now(&h) + SETUP_HOLD));
         // The first-run page connects: it is not asked to record.
         h.page_hello();
+        // The user takes as long as they take: no deadline after connection.
+        assert!(h.core.next_deadline().is_none());
         assert!(!h.sent().iter().any(|m| m["type"] == "start"));
         h.ext(json!({"type":"consent"}));
         assert!(h.core.config().consented);
@@ -2147,6 +2156,73 @@ pub mod tests {
         h.fake.take();
         h.cli(Request::Start { mode: None });
         assert!(h.fake.take().contains(&kept));
+    }
+
+    #[test]
+    fn an_unconnected_setup_or_microphone_window_can_be_retried() {
+        for kept in [false, true] {
+            let mut h = Harness::new();
+            h.core.config.consented = kept;
+            h.core.keep_visible = kept;
+            h.cli(Request::Start { mode: None });
+            let launch = h.fake.take().into_iter().find(|call| call.starts_with("chrome ")).unwrap();
+            // Closed before the first connection: there will be no Closed event for the daemon.
+            h.advance(SETUP_HOLD);
+            h.core.tick();
+            let notice = format!("tell {} 6s notify=true", t("native_notifySpeechPageNotConnected"));
+            assert!(h.fake.take().contains(&notice));
+            h.cli(Request::Start { mode: None });
+            assert!(h.fake.take().contains(&launch));
+            h.page_hello();
+            h.advance(SETUP_HOLD + CHROME_WAIT);
+            h.core.tick();
+            assert!(h.core.pending.is_some());
+            assert!(h.core.next_deadline().is_none());
+            assert!(!h.sent().iter().any(|m| m["type"] == "start"));
+        }
+    }
+
+    #[test]
+    fn consent_does_not_restart_a_cancelled_recording() {
+        let mut h = Harness::new();
+        h.cli(Request::Start { mode: None });
+        h.page_hello();
+        h.cli(Request::Stop);
+        h.ext(json!({"type":"consent"}));
+        h.core.handle(Event::Closed { conn: 1 });
+        h.fake.take();
+        h.advance(RELAUNCH_DELAY);
+        h.core.tick();
+        assert!(h.core.config().consented);
+        assert!(!h.fake.take().iter().any(|call| call.starts_with("chrome ")));
+        assert!(h.core.pending.is_none());
+    }
+
+    #[test]
+    fn stopping_before_a_microphone_prompt_does_not_relaunch_or_resume() {
+        for stop_first in [true, false] {
+            let mut h = Harness::new();
+            h.core.config.consented = true;
+            h.cli(Request::Start { mode: None });
+            h.page_hello();
+            h.sent();
+            if stop_first {
+                h.cli(Request::Stop);
+            }
+            h.ext(json!({"type":"page-state","consented":true,"micGranted":false}));
+            if !stop_first {
+                h.cli(Request::Stop);
+            }
+            h.core.handle(Event::Closed { conn: 1 });
+            h.fake.take();
+            h.advance(RELAUNCH_DELAY);
+            h.core.tick();
+            assert!(!h.fake.take().iter().any(|call| call.starts_with("chrome ")));
+            assert!(h.core.pending.is_none());
+            // Only a new user request may ask for the permission window again.
+            h.cli(Request::Start { mode: None });
+            assert!(h.fake.take().iter().any(|call| call.contains("stay=1")));
+        }
     }
 
     #[test]

@@ -373,19 +373,32 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
 
   const scaleNumber = el("nc-icon-scale", HTMLInputElement);
   const scaleRange = el("nc-icon-scale-range", HTMLInputElement);
+  let editingScale = false;
+  let savesPending = 0;
+  let nextScale: number | null = null;
 
   function fillScale(c: NativeConfig): void {
-    const scale = String(c.icon.scale ?? ICON_SCALE_DEFAULT);
+    if (editingScale) return;
+    const scale = String(nextScale ?? c.icon.scale ?? ICON_SCALE_DEFAULT);
     if (scaleNumber !== null) scaleNumber.value = scale;
     if (scaleRange !== null) scaleRange.value = scale;
   }
 
   const jaSpaces = el("ja-spaces", HTMLInputElement);
 
-  function fill(c: NativeConfig): void {
+  // An earlier response must not put an older value back under the user's pointer.
+  function fillChoices(c: NativeConfig): void {
+    if (savesPending !== 0) return;
     const mode: InputMode = c.inputMode ?? "normal";
     for (const radio of modeRadios()) radio.checked = radio.value === mode;
     if (jaSpaces !== null) jaSpaces.checked = c.removeJapaneseSpaces ?? true;
+    const sendNow = el("tpl-send", HTMLInputElement);
+    if (sendNow !== null) sendNow.checked = c.templateSendImmediate ?? false;
+    fillScale(c);
+  }
+
+  function fill(c: NativeConfig): void {
+    fillChoices(c);
     const rules = c.replacements ?? [];
     if (replText !== null && doc.activeElement !== replText) replText.value = formatReplacementText(rules);
     setText("repl-count", t("optionsReplCount", { count: rules.length }));
@@ -395,7 +408,6 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     if (visible !== null) visible.checked = c.icon.visible;
     const fullscreen = el("nc-icon-fullscreen", HTMLInputElement);
     if (fullscreen !== null) fullscreen.checked = c.icon.hideOnFullscreen;
-    fillScale(c);
     const inject = el("nc-inject", HTMLSelectElement);
     if (inject !== null) inject.value = c.inject;
     const terminalNewlines = el("nc-terminal-newlines", HTMLSelectElement);
@@ -410,8 +422,6 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     if (trigger !== null) trigger.value = c.besideField.trigger;
     const inChrome = el("nc-beside-chrome", HTMLInputElement);
     if (inChrome !== null) inChrome.checked = c.besideField.inChrome ?? true;
-    const sendNow = el("tpl-send", HTMLInputElement);
-    if (sendNow !== null) sendNow.checked = c.templateSendImmediate ?? false;
     renderTemplates(c.templates ?? []);
     filled.clear();
     for (const id of NATIVE_FIELDS) filled.set(id, id === "nc-hotkey" ? (c.hotkey ?? "") : fieldValue(id));
@@ -443,13 +453,14 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
   /**
    * Shows `next` as the config, and keeps what the user edited and has not saved: many settings
    * are saved as soon as they are changed, and that must not empty the fields that wait for
-   * their own button. `saved` are the fields this save was for.
+   * their own button. Even a submitted field may have changed again while we waited.
    */
-  function show(next: NativeConfig, saved: readonly string[] = []): void {
+  function show(next: NativeConfig, submitted: ReadonlyMap<string, string | boolean | null>): void {
     const edits: Array<[string, string | boolean]> = [];
     for (const [id, was] of filled) {
       const now = fieldValue(id);
-      if (now !== null && now !== was && !saved.includes(id)) edits.push([id, now]);
+      const before = submitted.has(id) ? submitted.get(id) : was;
+      if (now !== null && now !== before) edits.push([id, now]);
     }
     const original = editing === null ? undefined : templates()[editing];
     const text = editing === null ? undefined : editArea()?.value;
@@ -468,21 +479,25 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     if (area !== null && text !== undefined) area.value = text;
   }
 
-  /** The desktop app's own settings from the form, on top of `base`. */
-  function readNative(base: NativeConfig): NativeConfig {
+  /** Read the form at submit time, then apply those fields to the latest config when our turn comes. */
+  function nativeChange(): (base: NativeConfig) => NativeConfig {
     const hotkey = el("nc-hotkey", HTMLInputElement)?.value.trim() ?? "";
     const inject = el("nc-inject", HTMLSelectElement)?.value;
     const terminalNewlines = el("nc-terminal-newlines", HTMLSelectElement)?.value;
     const trigger = el("nc-beside-trigger", HTMLSelectElement)?.value;
     const sendKey = el("nc-send-key", HTMLSelectElement)?.value;
     const silenceStop = Number.parseInt(el("nc-silence-stop", HTMLSelectElement)?.value ?? "", 10);
-    return {
+    const visible = el("nc-icon-visible", HTMLInputElement)?.checked;
+    const hideOnFullscreen = el("nc-icon-fullscreen", HTMLInputElement)?.checked;
+    const enabled = el("nc-beside", HTMLInputElement)?.checked;
+    const inChrome = el("nc-beside-chrome", HTMLInputElement)?.checked;
+    return (base) => ({
       ...base,
       hotkey: hotkey === "" ? null : hotkey,
       icon: {
         ...base.icon,
-        visible: el("nc-icon-visible", HTMLInputElement)?.checked ?? base.icon.visible,
-        hideOnFullscreen: el("nc-icon-fullscreen", HTMLInputElement)?.checked ?? base.icon.hideOnFullscreen,
+        visible: visible ?? base.icon.visible,
+        hideOnFullscreen: hideOnFullscreen ?? base.icon.hideOnFullscreen,
         // Size is saved separately. The mic menu may have changed it since the form was filled.
         scale: base.icon.scale ?? ICON_SCALE_DEFAULT,
       },
@@ -492,11 +507,11 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
       sendKey: sendKey === "enter" || sendKey === "ctrl-enter" ? sendKey : (base.sendKey ?? "enter"),
       silenceStopSec: Number.isInteger(silenceStop) ? silenceStop : (base.silenceStopSec ?? SILENCE_STOP_DEFAULT),
       besideField: {
-        enabled: el("nc-beside", HTMLInputElement)?.checked ?? base.besideField.enabled,
+        enabled: enabled ?? base.besideField.enabled,
         trigger: trigger === "hover" || trigger === "focus" ? trigger : base.besideField.trigger,
-        inChrome: el("nc-beside-chrome", HTMLInputElement)?.checked ?? base.besideField.inChrome ?? true,
+        inChrome: inChrome ?? base.besideField.inChrome ?? true,
       },
-    };
+    });
   }
 
   /** The config as the desktop app has it now; null when it cannot be read. */
@@ -510,37 +525,57 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     }
   }
 
+  // The API replaces the entire config. Queue the read as well as the write so two quick
+  // changes never start from the same old copy. A failed request must not block later ones.
+  let pending = Promise.resolve();
+  function inOrder<T>(operation: () => Promise<T>): Promise<T> {
+    const result = pending.then(operation);
+    pending = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
   /**
    * Saves `change` made to the config as the desktop app has it now. The desktop app changes
    * the config itself while this page is open (the templates menu, the tray's mode, the mic's
    * size and place), so a change made to what this page read earlier would put those back.
    * `fields` are the ones that hold what is being saved (see `show`).
    */
-  async function save(
+  function save(
     change: (base: NativeConfig) => NativeConfig,
     done: string,
     fields: readonly string[] = [],
+    startAtSignIn?: boolean,
   ): Promise<boolean> {
-    try {
-      const base = (await current()) ?? config;
-      if (base === null) throw new Error("not read");
-      const next = change(base);
-      const res = await fetchJson(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(next),
-      });
-      const applied = res.ok ? await res.json() : null;
-      if (!isNativeConfig(applied)) throw new Error("not saved");
-      show(applied, fields);
-      setText("status", done, "ok");
+    const submitted = new Map(fields.map((id) => [id, fieldValue(id)] as const));
+    savesPending++;
+    return inOrder(async () => {
+      let applied: unknown = null;
+      try {
+        const base = await current();
+        if (base === null) throw new Error("not read");
+        const res = await fetchJson(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(change(base)),
+        });
+        if (res.ok) applied = await res.json();
+      } catch {
+        // Unreadable settings and a failed write both leave the last confirmed values in effect.
+      }
+      savesPending--;
+      if (!isNativeConfig(applied)) {
+        setText("status", t("settings_failed"), "err");
+        // The form goes back to what is in effect; a table that was typed stays.
+        submitted.delete("repl-text");
+        if (config !== null) show(config, submitted);
+        if (startAtSignIn !== undefined && autostartBox?.checked === startAtSignIn) fillAutostart();
+        return false;
+      }
+      show(applied, submitted);
+      if (savesPending === 0) setText("status", done, "ok");
+      if (startAtSignIn !== undefined) await saveAutostart(startAtSignIn);
       return true;
-    } catch {
-      setText("status", t("settings_failed"), "err");
-      // The settings of the form go back to what is in effect; a table that was typed stays.
-      if (config !== null) show(config, fields.filter((id) => id !== "repl-text"));
-      return false;
-    }
+    });
   }
 
   const autostartBox = el("nc-autostart", HTMLInputElement);
@@ -562,9 +597,8 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
   }
 
   /** Switches starting at sign-in when the checkbox was changed, and shows what the desktop app answers. */
-  async function saveAutostart(): Promise<void> {
-    if (!autostartEdited()) return;
-    const wanted = autostartBox!.checked;
+  async function saveAutostart(wanted: boolean): Promise<void> {
+    if (!autostart?.canChange || wanted === autostart.enabled) return;
     try {
       const res = await fetchJson(autostartUrl, {
         method: "POST",
@@ -579,7 +613,7 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     } catch {
       setText("status", t("settings_autostartFailed"), "err");
     }
-    fillAutostart();
+    if (!autostart.canChange || autostartBox?.checked === wanted) fillAutostart();
   }
 
   for (const radio of modeRadios()) {
@@ -642,15 +676,16 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
   // Leaving the number field to click Reset can request two sizes before the first save
   // returns. Finish that write first, then apply the user's latest choice.
   let savingScale = false;
-  let nextScale: number | null = null;
   async function saveScale(typed: string): Promise<void> {
     if (config === null) return;
+    editingScale = false;
     const scale = clampIconScale(typed);
     if (scale === null || (!savingScale && scale === (config.icon.scale ?? ICON_SCALE_DEFAULT))) {
       fillScale(config);
       return;
     }
     nextScale = scale;
+    fillScale(config);
     if (savingScale) return;
     savingScale = true;
     while (nextScale !== null) {
@@ -663,7 +698,15 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
   }
 
   scaleRange?.addEventListener("input", () => {
+    editingScale = true;
     if (scaleNumber !== null) scaleNumber.value = scaleRange.value;
+  });
+  scaleNumber?.addEventListener("input", () => {
+    editingScale = true;
+  });
+  // A change back to the original value can blur without firing a change event.
+  scaleNumber?.addEventListener("blur", () => {
+    editingScale = false;
   });
   scaleRange?.addEventListener("change", () => saveScale(scaleRange.value));
   scaleNumber?.addEventListener("change", () => saveScale(scaleNumber.value));
@@ -678,7 +721,7 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
   // edits not saved yet. The templates stay as shown while one is being edited.
   doc.defaultView?.addEventListener("focus", () => {
     if (config === null) return;
-    void (async () => {
+    void inOrder(async () => {
       const got = await current();
       if (got === null || config === null) return;
       const keepTemplates = editing !== null;
@@ -686,23 +729,20 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
         ...config,
         icon: got.icon,
         inputMode: got.inputMode,
+        removeJapaneseSpaces: got.removeJapaneseSpaces,
         templateSendImmediate: got.templateSendImmediate,
         templates: keepTemplates ? config.templates : got.templates,
       };
-      fillScale(config);
-      const mode: InputMode = config.inputMode ?? "normal";
-      for (const radio of modeRadios()) radio.checked = radio.value === mode;
-      const sendNow = el("tpl-send", HTMLInputElement);
-      if (sendNow !== null) sendNow.checked = config.templateSendImmediate ?? false;
+      fillChoices(config);
       if (!keepTemplates) renderTemplates(config.templates ?? []);
-    })();
+    });
   });
 
   doc.getElementById("nc-form")?.addEventListener("submit", (e) => {
     e.preventDefault();
     if (config === null) return;
     // Starting at sign-in after the config; when the config was not saved, it is put back too.
-    void save(readNative, t("optionsSaved"), NATIVE_FIELDS).then((saved) => (saved ? saveAutostart() : fillAutostart()));
+    void save(nativeChange(), t("optionsSaved"), NATIVE_FIELDS, autostart?.canChange ? autostartBox?.checked : undefined);
   });
 
   const autostartLoaded = (async () => {
@@ -781,7 +821,7 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     if (replText !== null && replText.value !== formatReplacementText(config.replacements ?? [])) {
       d.replacements = replText.value;
     }
-    const form = readNative(config);
+    const form = nativeChange()(config);
     const nativeEdited =
       form.hotkey !== (config.hotkey ?? null) ||
       form.icon.visible !== config.icon.visible ||

@@ -453,6 +453,40 @@ mod tests {
     }
 
     #[test]
+    fn the_store_0_1_config_keeps_the_mic_and_consent_across_an_update() {
+        let dir = temp_dir("store-update");
+        let path = dir.join("config.json");
+        // 0.1.0 omitted consent until granted, and had neither terminalNewlines nor removeJapaneseSpaces.
+        for consented in [false, true] {
+            let mut old = serde_json::json!({
+                "hotkey": "Ctrl+Shift+F9",
+                "icon": { "visible": true, "x": -360, "y": 40, "hideOnFullscreen": false, "scale": 175 },
+                "inject": "auto",
+                "besideField": { "enabled": true, "trigger": "focus", "inChrome": false },
+                "extraExtensionIds": [], "inputMode": "kana", "replacements": [],
+                "sendKey": "enter", "silenceStopSec": 5, "templates": ["hello"], "templateSendImmediate": false
+            });
+            if consented {
+                old["consented"] = true.into();
+            }
+            fs::write(&path, old.to_string()).unwrap();
+            let (cfg, outcome) = load(&path);
+            assert_eq!(outcome, LoadOutcome::Loaded);
+            assert_eq!(cfg.consented, consented);
+            assert_eq!((cfg.icon.x, cfg.icon.y, cfg.icon.scale), (Some(-360), Some(40), 175));
+            assert!(!cfg.icon.hide_on_fullscreen);
+            assert_eq!(cfg.effective_hotkey(), "Ctrl+Shift+F9");
+            assert_eq!(cfg.input_mode, InputMode::Kana);
+            assert_eq!(cfg.templates, ["hello"]);
+            assert!(cfg.remove_japanese_spaces);
+            assert_eq!(cfg.terminal_newlines, TerminalNewlines::Block);
+            save(&path, &cfg).unwrap();
+            assert_eq!(load(&path), (cfg, LoadOutcome::Loaded));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn round_trips_through_the_file() {
         let dir = temp_dir("roundtrip");
         let path = dir.join("config.json");

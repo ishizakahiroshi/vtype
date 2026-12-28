@@ -114,3 +114,73 @@ pub fn window_field(hwnd: isize) -> FieldInfo {
 pub fn focused_field() -> FieldInfo {
     focused_element().map(|e| describe(&e)).unwrap_or_default()
 }
+
+/// Exercise the same UI Automation provider as a native password box without focusing an app,
+/// entering text or looking at the user's current input field.
+#[cfg(test)]
+#[test]
+fn hidden_windows_edits_report_password_and_distinct_focus_keys() {
+    use std::ptr::{null, null_mut};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, IsWindowVisible, PeekMessageW, ES_PASSWORD, MSG, PM_REMOVE,
+        WS_CHILD, WS_POPUP, WS_VISIBLE,
+    };
+
+    unsafe {
+        let parent = CreateWindowExW(
+            0,
+            windows_sys::w!("STATIC"),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            240,
+            80,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null(),
+        );
+        assert!(!parent.is_null());
+        let edit = |style, y| {
+            CreateWindowExW(
+                0,
+                windows_sys::w!("EDIT"),
+                null(),
+                WS_CHILD | WS_VISIBLE | style,
+                0,
+                y,
+                200,
+                24,
+                parent,
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        let plain = edit(0, 0);
+        let password = edit(ES_PASSWORD as u32, 30);
+        assert!(!plain.is_null() && !password.is_null());
+        assert_eq!(IsWindowVisible(password), 0);
+
+        // UIA calls belong on the worker. Keep the owning thread responsive while it queries us.
+        let handles = [plain as isize, password as isize];
+        let worker = std::thread::spawn(move || handles.map(window_field));
+        let until = Instant::now() + Duration::from_secs(10);
+        while !worker.is_finished() && Instant::now() < until {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                DispatchMessageW(&msg);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        DestroyWindow(parent);
+        assert!(worker.is_finished(), "UI Automation did not answer");
+        let [plain, password] = worker.join().unwrap();
+        assert_eq!(plain.is_password, Some(false));
+        assert_eq!(password.is_password, Some(true));
+        assert!(plain.focus_key.is_some() && password.focus_key.is_some());
+        assert_ne!(plain.focus_key, password.focus_key);
+    }
+}
