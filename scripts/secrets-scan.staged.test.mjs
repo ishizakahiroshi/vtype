@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync, symlinkSync, unlinkSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -90,5 +91,19 @@ test('missing staged blob is a coverage failure, not an empty success',()=>fixtu
  const oid='1'.repeat(40);git(root,['update-index','--add','--cacheinfo',`100644,${oid},missing.txt`]);unchanged(root,()=>assert.throws(()=>stagedSnapshot(root)));
 }));
 test('newline filenames fail closed instead of truncating target list',()=>fixture(root=>{
- writeFileSync(join(root,'line\nbreak.txt'),'synthetic');git(root,['add','--','line\nbreak.txt']);unchanged(root,()=>assert.throws(()=>stagedSnapshot(root),/unrepresentable/));
+ // Git for Windows rejects LF even with --index-info. Use an equal-length placeholder
+ // in this disposable fixture, as if the index had come from another OS.
+ const path='line\nbreak.txt';
+ const oid=gitE(root,['hash-object','-w','--stdin'],{},'synthetic');
+ gitE(root,['update-index','-z','--index-info'],{},`100644 ${oid} 0\tline_break.txt\0`);
+ const index=join(root,'.git','index');
+ const entries=readFileSync(index).subarray(0,-oid.length/2);
+ const offset=entries.indexOf('line_break.txt\0');
+ assert.ok(offset>=0);
+ entries.write(path,offset);
+ const checksum=createHash(git(root,['rev-parse','--show-object-format'])).update(entries).digest();
+ writeFileSync(index,Buffer.concat([entries,checksum]));
+ assert.ok(git(root,['ls-files','--stage','-z']).includes(`100644 ${oid} 0\t${path}\0`));
+ assert.equal(git(root,['diff','--cached','--name-only','-z']),`${path}\0`);
+ unchanged(root,()=>assert.throws(()=>stagedSnapshot(root),/unrepresentable index path/));
 }));
