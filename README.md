@@ -65,7 +65,12 @@ Step-by-step instructions, and what to check once it is loaded, are in
 
 - A faint mic on every visible text field, or only on the field you are using — your choice
 - Words land in the field as you speak, at the caret, leaving what is around them intact
-- A panel with three buttons: empty the field, submit the page, start and stop recording
+- A panel for clearing the field, submitting a form, and starting or stopping recording
+- From a text field, press **Ctrl+Alt+Shift+V** to focus the mic. **Enter** or **Space** starts
+  or stops recording. **Esc** returns to the field. Moving focus alone never starts recording.
+- If the field disappears or refuses a result, the panel keeps the words. To move them to another
+  field, place the caret there and choose **Insert**. With text selected, **Replace selected text**
+  replaces that selection. Check the result before submitting.
 - A waveform while recording, so you can see that you are being heard
 - Writing waits while a Japanese IME composition is in progress
 - Drag the mic aside where it collides with a button of the site's own; it stays where you put it
@@ -123,11 +128,18 @@ please tell me in an [issue](https://github.com/ishizakahiroshi/vtype/issues).
   (change it with `vtype settings`)
 - A small mic icon near the bottom right, and a tray / menu bar icon with the same controls
 - Three input modes that stay until you change them: normal, English, katakana
-- Templates: the button at the mic's top left lists saved texts and puts in the one you choose;
-  select text in any app and right-click the mic to save it as one
+- Use the button at the top left of the mic to insert a template. In supported apps, select
+  text and right-click the mic to save it. vtype reads the OS selection directly and does not
+  use the clipboard to register it. If vtype cannot verify the selection, add it manually under
+  **Templates** in Settings. You can save up to 100 templates of 8,000 characters each
 - Words said while no text field has the cursor are not typed into whatever is in front: they
   wait in a bubble above the mic, with **Copy** and **Insert** (click a field, then Insert).
-  So do words whose field you left at the moment they were to go in, when none of them went in
+  The same applies if you leave the field before any words go in. If an insertion stops partway
+  through and **Copy full text** appears, check the field and paste only the missing part. During
+  a recording, words held for manual paste are grouped into one notice when you stop. Check the
+  field before pasting them
+- Sending while recording and automatic sending after a template require a completed insertion
+  into the same identifiable field. If sending stops, check the draft and send it yourself
 - Nothing is typed into password fields (on Linux, wherever the desktop's accessibility service
   can tell that it is one). Where the system cannot say what kind of field it is, and in
   password prompts inside a terminal, vtype cannot tell and types
@@ -192,13 +204,12 @@ itself); a shortcut of your own under **Settings > Keyboard > Custom Shortcuts**
 
 - macOS: allow vtype in **System Settings > Privacy & Security > Accessibility**, or it cannot type
   into other apps. The binary is not signed, so after an update you may need to allow it again.
-- Linux on Wayland: apps may not send keystrokes, so vtype asks through the desktop's remote
-  desktop portal (the desktop asks you to allow it), then tries `ydotool` (English letters only),
-  and otherwise puts the
-  text on the clipboard and tells you to paste it. Text with line breaks goes through `ydotool`
-  only when the desktop's accessibility service says that the cursor is in a text field, because
-  in a terminal a line break runs the command line; otherwise it is left on the clipboard too
-  (unless **Line breaks into terminals** on the settings page is set to **Allow them**). There is
+- Linux on Wayland uses the desktop's accessibility service (AT-SPI) to verify the field.
+  The typing method setting has no effect here. vtype tries the remote desktop portal first
+  and stops if the field changes or cannot be confirmed after the permission prompt.
+  If pasting cannot start, vtype can try `ydotool` (ASCII only) and, when safe to copy,
+  offer manual paste. A line break can run a command in a terminal. With **Line breaks into
+  terminals** at its default, vtype skips `ydotool` for multiline text in possible terminals. There is
   no floating mic icon on Wayland; use the top bar icon.
 
 ## Reporting a problem

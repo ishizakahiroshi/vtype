@@ -9,15 +9,20 @@ the recording and opens the panel in one go (C7e); pressing it again stops. The 
 the field itself, at the caret, and are refined while you talk. The panel's mic does the same
 as the small one, and the text is already where it belongs when recognition ends. While the
 recording runs the panel does not close by itself, so the waveform and the stop button stay
-within reach. The settings page offers a second way to start: with "rest the mouse on the mic",
-the panel opening is itself the start, so you can speak without pressing anything. Send stops
-recognition and submits the page. × empties the field and is shown only while the field has
-text. The panel's text line is a fallback: it shows text that could not be written into the
-field (the field was removed, or an IME composition was in the way).
+within reach. If you choose "Rest the mouse on the mic" in settings, resting the pointer
+on the mic starts recording. Send and × require the caret in the same field as the panel.
+When a field disappears, recording stops. The panel holds results it could not write.
+
+From a text field, **Ctrl+Alt+Shift+V** moves focus to the mic. Keyboard focus alone leaves
+recording off even with hover enabled. Use **Enter** or **Space** to start or stop. **Esc**
+returns to the field. To recover words in another field, put the caret where you want them,
+focus its mic and press **Tab** to reach the retained text and **Insert**. Check the label.
+**Replace selected text** replaces the selection, which can include the whole field after Tab.
+You can also copy the selected transcript with the usual keyboard command.
 
 Recognition is the browser's own (Web Speech API), run in the extension's offscreen document,
 so the microphone is allowed once for the extension (a page opens for that on install) and no
-site ever asks. There is no keyboard shortcut in v1.
+site ever asks.
 
 Not published to npm. Users install it from the
 [Chrome Web Store](https://chromewebstore.google.com/detail/vtype/nngfilimeplngdjdmgkddlhbdjpmikgn);
@@ -151,8 +156,8 @@ form), count every microphone permission dialog you see. The expected count is z
 15. Press the small mic again (or the panel's mic): recognition stops, nothing is added a
     second time, and the text in the field stays exactly as it was. The panel stays open;
     pressing the mic once more starts a new recording.
-16. Start recording, then click another field and speak: the words go into the field where you
-    started, not the one you clicked.
+16. Start recording, then click another field and speak. The panel stays at the original field.
+    The second draft stays intact, and Send and × refuse to act until the caret returns.
 17. Start recording in one tab, then start it in another tab: the first tab stops and says so,
     and what it had already written stays in its field.
 18. With a Japanese IME, start composing in the field and keep speaking: the field is not
@@ -169,8 +174,10 @@ form), count every microphone permission dialog you see. The expected count is z
 ### The settings page
 
 Open it from `chrome://extensions` (Details -> Extension options), or right-click the
-extension and choose Options. It has two settings, "what starts recording" and "where the mic
-is shown" (items 38-39), and one action, "put the mic back on every site" (item 32):
+extension and choose Options. Check how recording starts, which fields have a mic (items 38–39)
+and how to reset mic positions (item 32). In the replacement table, try a duplicate left side,
+a missing arrow and more than 200 entries. Each should leave the previous table intact and
+show the error. Correct the table and save to apply all rows together.
 
 22. "Press the mic" (the default) is what items 4 and 12 describe.
 23. Switch to "Rest the mouse on the mic" and go back to a page **without reloading it**:

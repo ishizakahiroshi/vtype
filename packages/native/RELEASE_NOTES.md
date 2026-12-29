@@ -16,11 +16,18 @@ What's new in 0.3.0:
 - Press the mic or shortcut again to cancel a start while waiting for permission. If you retry
   after a slow launch, the older speech window closes when it connects. If you restart dictation
   immediately after stopping, the new recording waits for the previous one to finish.
+- Sending waits for the final words and a fresh check that the original field still has focus.
+  A cancelled, incomplete or failed insertion does not send the draft.
 - Changes in settings are saved in order, including when you resize the mic from the tray.
-  The page lets you know if a change could not be saved.
-- Words are no longer lost when you move to another field just as they go in. When none of them went
-  in, they wait in the bubble above the floating mic, with "Copy" and "Insert". When a part of them
-  is in the first field already, typing stops there, as before.
+  The page confirms the saved setting and lets you know if a change could not be saved.
+- If focus moves before any words go in, you can recover the text above the floating mic.
+  If you choose **Insert** and insertion stops partway through, **Copy full text** lets you
+  recover the original. Check the field and paste only the missing part.
+- Words left for manual paste during one recording are grouped together. When you stop,
+  vtype prompts you once. Check what is already in the field before pasting.
+- Saving a selected passage reads the OS selection directly on Windows, macOS and Linux (X11),
+  without using the clipboard for registration. If vtype cannot verify the selection, add it under
+  Templates in Settings instead.
 - Settings page: saving one thing no longer empties what you typed elsewhere on the page, and saving
   works again when your templates add up to more than 64 KB.
 - On Windows, vtype marks restored clipboard contents to stay out of clipboard history (Win+V)
@@ -31,15 +38,13 @@ What's new in 0.3.0:
   starting its second line.
 - Linux (X11): "Line breaks into terminals" now also covers terminals that do not say that they are
   one, such as kitty, Alacritty and xterm.
-- Linux (Wayland, where `ydotool` types): with "Line breaks into terminals" off, which is the
-  default, text with line breaks is typed only when the desktop says that the cursor is in a text
-  field. Otherwise it is left on the clipboard for you to paste, because in a terminal a line break
-  runs the command line. The words no longer appear in the list of running programs, and a backslash
-  in a template is typed as it is.
-- Security: on Linux, another user of the same computer can no longer open vtype's speech page in
-  Chrome's place. vtype does not start where the system gives no home folder, instead of keeping its
-  settings in the folder it was started in. Two libraries are updated with their security fixes
-  (serde_json, rustix).
+- On Wayland, vtype checks the field again after a permission prompt and stops if the field
+  changed or cannot be confirmed. When `ydotool` cannot safely type multiline text, vtype
+  offers manual paste only when it can protect the clipboard. Dictated words no longer appear
+  in the list of running programs, and a backslash in a template is typed as it is.
+- On Linux, another user of the same computer can no longer open vtype's speech page in
+  Chrome's place. If the system provides no home folder, vtype stops before saving any settings.
+  The updates to serde_json, rustix, glib and zbus include security and reliability fixes.
 - Screen readers: vtype's windows say which language they are in, and their text boxes have names.
 
 If you use Linux, please update: the speech page fix above matters on a computer that others use too.

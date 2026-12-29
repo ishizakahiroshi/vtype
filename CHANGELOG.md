@@ -14,6 +14,21 @@ app have version numbers of their own:
 
 ## [Unreleased]
 
+### Added
+
+- In a text field, Ctrl+Alt+Shift+V focuses the extension's mic. Use Enter or Space to start
+  or stop recording and Tab to reach the controls, including recovery of words left in the panel.
+
+### Fixed
+
+- Recording stays tied to the original field. Losing the field stops recording, and a different
+  form no longer inherits its words. A rejected write blocks submission.
+- Short utterances have time to finish after stopping. A withdrawn preview restores selected
+  text, and repeated previews in a rich text editor no longer accumulate.
+- The panel fits narrow windows and respects disabled groups of fields. Settings show the
+  actual recording trigger after a failed save, and invalid replacement tables stay editable
+  without overwriting saved entries. Microphone errors distinguish missing or busy devices.
+
 ## [0.2.0] - 2026-12-26
 
 The browser extension 0.2.0. The entries about the desktop app here came out before this, in the
@@ -165,14 +180,30 @@ Changes since desktop app 0.2.0. The planned tag is `native-v0.3.0`.
   that typing stopped, as before.
 - On Linux (Wayland) where `ydotool` types, with "Line breaks into terminals" off (the default),
   text with line breaks is typed only when the accessibility service says that the cursor is in a
-  text field. Otherwise it is left on the clipboard and vtype tells you to paste it. Until now, a
+  text field. If safe, vtype can leave it on the clipboard for manual paste. Until now, a
   line break could run the command line in terminals that do not say that they are one (kitty,
-  Alacritty, foot and others). Other text is typed as before.
+  Alacritty, foot and others). Wayland needs AT-SPI to confirm the field after permission prompts.
 
 ### Fixed
 
 - Pressing the mic or shortcut again cancels a pending start, including while waiting for consent
   or microphone access. Retrying a slow launch dismisses the older speech window when it connects.
+- Send waits for the final words and checks the field again. A cancelled, incomplete or failed
+  insertion no longer sends a draft. A missing stop reply no longer leaves the mic waiting forever.
+- The mic stays in recording mode between phrases. Words that need manual paste stay together and
+  are reported once when recording stops. Check the field before pasting. A partly completed retry
+  offers **Copy full text** so you can check what is already in the field.
+- The first-run page waits for the app to confirm consent and the start-at-sign-in setting.
+  An interrupted connection can be retried. Microphone errors give separate advice for access,
+  a missing device and a device in use.
+- The mic size slider matches the typed percentage. Narrow windows fit the controls. Switching
+  between templates keeps unfinished edits. Duplicate, incomplete and over-limit lists show
+  an error before replacing saved entries.
+- Saving a selection checks its source and rejects truncated text. Windows, macOS and X11 read the
+  OS selection directly through accessibility services, leaving the clipboard in place.
+- Typing rechecks focus during long runs and around navigation keys. An interruption after a
+  partial insert no longer retries the whole text. Temporary pastes preserve multiple formats
+  and leave newer copies alone when restoring the clipboard.
 - Quick changes in settings are saved in order. A change made from the tray while the page is
   saving is preserved, and a failed write is reported even if the next change succeeds.
 - On Windows, if vtype cannot safely save the previous clipboard for a paste, it leaves that
