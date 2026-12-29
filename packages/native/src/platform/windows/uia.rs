@@ -12,7 +12,9 @@ use windows::Win32::System::Ole::{
     SafeArrayUnaccessData,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern, UIA_TextPatternId,
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern, IUIAutomationTextRange,
+    SupportedTextSelection_Multiple, SupportedTextSelection_Single, TextPatternRangeEndpoint_End,
+    TextPatternRangeEndpoint_Start, UIA_TextPatternId,
 };
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
@@ -90,8 +92,8 @@ fn runtime_id(element: &IUIAutomationElement) -> Option<String> {
 /// A runtime id alone need not distinguish two processes or a change of foreground window.
 #[derive(PartialEq, Eq)]
 pub(super) struct InputSource {
-    pub window: HWND,
-    pub pid: u32,
+    window: HWND,
+    pid: u32,
     key: String,
 }
 
@@ -127,46 +129,241 @@ pub(super) fn input_source() -> Option<InputSource> {
     source_of(&focused_element()?)
 }
 
-/// Read just the focused element's selection. An empty range is a caret: Ctrl+C in some
-/// editors would copy the entire line. Only fall back when there is no text provider.
-pub(super) fn selection_or(
-    copy: impl FnOnce(&InputSource) -> Result<Option<String>, PlatformError>,
-) -> Result<Option<String>, PlatformError> {
-    let Some(element) = focused_element() else { return Ok(None) };
-    let Some(source) = source_of(&element) else { return Ok(None) };
-    let Ok(pattern) = (unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }) else {
-        return copy(&source);
+/// Only UIA can tie the text to a selection. A second copy in the same field is
+/// indistinguishable from a requested copy by clipboard owner or sequence number.
+pub(super) fn selected_text() -> Result<Option<String>, PlatformError> {
+    let element = focused_element().ok_or(PlatformError::Unsupported)?;
+    let source = source_of(&element).ok_or(PlatformError::Unsupported)?;
+    let trusted = |range: &IUIAutomationTextRange| unsafe {
+        let Ok(enclosing) = range.GetEnclosingElement() else { return false };
+        enclosing.CurrentProcessId().is_ok_and(|pid| u32::try_from(pid) == Ok(source.pid))
+            && enclosing.CurrentIsPassword().is_ok_and(|password| !password.as_bool())
+            && source.is_current()
     };
-    let read = || unsafe {
-        let ranges = pattern.GetSelection().ok()?;
-        if ranges.Length().ok()? != 1 {
+    let ranges = || unsafe {
+        let pattern: IUIAutomationTextPattern = element.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
+        let mode = pattern.SupportedTextSelection().ok()?;
+        if mode != SupportedTextSelection_Single && mode != SupportedTextSelection_Multiple {
             return None;
         }
-        let range = ranges.GetElement(0).ok()?;
-        // Ask for one extra UTF-16 code unit. A full-length emoji selection followed
-        // by more text must not look like an exact fit.
-        range.GetText((crate::config::MAX_TEMPLATE_CHARS * 2 + 1) as i32).ok()
+        let ranges = pattern.GetSelection().ok()?;
+        Some((ranges.Length().ok()?, ranges))
     };
-    let Some(text) = read().filter(|_| source.is_current()) else { return Ok(None) };
-    selection_text(&text)
+    verified_selection(
+        trusted,
+        ranges,
+        |ranges| unsafe { ranges.GetElement(0).ok()?.Clone().ok() },
+        |a, b| unsafe { a.Compare(b).is_ok_and(|same| same.as_bool()) },
+        |range| unsafe {
+            selection_text(
+                range.CompareEndpoints(TextPatternRangeEndpoint_Start, range, TextPatternRangeEndpoint_End).ok(),
+                |limit| range.GetText(limit).ok(),
+                || trusted(range),
+                // Some providers return a short prefix even below the requested limit.
+                |text| {
+                    range
+                        .FindText(text, false, false)
+                        .and_then(|found| range.Compare(&found))
+                        .is_ok_and(|b| b.as_bool())
+                },
+            )
+        },
+    )
 }
 
-fn selection_text(units: &[u16]) -> Result<Option<String>, PlatformError> {
-    if units.len() > crate::config::MAX_TEMPLATE_CHARS * 2 {
+fn verified_selection<L, R>(
+    mut current: impl FnMut(&R) -> bool,
+    mut ranges: impl FnMut() -> Option<(i32, L)>,
+    first: impl Fn(L) -> Option<R>,
+    same: impl Fn(&R, &R) -> bool,
+    mut read: impl FnMut(&R) -> Result<Option<String>, PlatformError>,
+) -> Result<Option<String>, PlatformError> {
+    let mut checked = |previous: Option<&R>| {
+        let Some((1, list)) = ranges() else { return Err(PlatformError::Unsupported) };
+        let range = first(list).ok_or(PlatformError::Unsupported)?;
+        if previous.is_some_and(|old| !same(old, &range)) || !current(&range) {
+            return Err(PlatformError::FocusChanged { partly_in: false });
+        }
+        Ok(range)
+    };
+    // Compare both endpoints and contents. Recheck focus and selection after each read.
+    let initial = checked(None)?;
+    let text = read(&initial)?;
+    let confirmation = checked(Some(&initial))?;
+    if read(&confirmation)? != text {
+        return Err(PlatformError::FocusChanged { partly_in: false });
+    }
+    checked(Some(&initial))?;
+    Ok(text)
+}
+
+fn selection_text<T: std::ops::Deref<Target = [u16]>>(
+    endpoints: Option<i32>,
+    read: impl FnOnce(i32) -> Option<T>,
+    mut still_trusted: impl FnMut() -> bool,
+    covers_range: impl FnOnce(&T) -> bool,
+) -> Result<Option<String>, PlatformError> {
+    match endpoints {
+        Some(0) => return Ok(None), // A confirmed caret. Do not ask the provider for text.
+        Some(..=-1) => {}
+        _ => return Err(PlatformError::Unsupported),
+    }
+    // CompareEndpoints calls the provider. Recheck the field before requesting any text.
+    if !still_trusted() {
+        return Err(PlatformError::FocusChanged { partly_in: false });
+    }
+    // One extra UTF-16 unit distinguishes an exact fit of emoji from a truncated selection.
+    const MAX_UNITS: usize = crate::config::MAX_TEMPLATE_CHARS * 2;
+    let units = read((MAX_UNITS + 1) as i32).ok_or(PlatformError::Unsupported)?;
+    // Check again before asking the provider to find the returned text in this range.
+    if !still_trusted() {
+        return Err(PlatformError::FocusChanged { partly_in: false });
+    }
+    if units.len() > MAX_UNITS {
         return Err(PlatformError::SelectionTooLong);
     }
-    Ok(String::from_utf16(units).ok().filter(|text| !text.is_empty()))
+    let text = String::from_utf16(&units).map_err(|_| PlatformError::Unsupported)?;
+    if text.chars().count() > crate::config::MAX_TEMPLATE_CHARS {
+        return Err(PlatformError::SelectionTooLong);
+    }
+    if text.is_empty() || !covers_range(&units) {
+        return Err(PlatformError::Unsupported);
+    }
+    Ok(Some(text))
 }
 
-#[test]
-fn a_bounded_selection_cannot_register_a_truncated_emoji_template() {
-    let text = "🎤".repeat(crate::config::MAX_TEMPLATE_CHARS);
-    let mut units: Vec<_> = text.encode_utf16().collect();
-    assert_eq!(selection_text(&units), Ok(Some(text)));
-    units.push(0xd83c);
-    assert_eq!(selection_text(&units), Err(PlatformError::SelectionTooLong));
-    assert_eq!(selection_text(&[0xd83c]), Ok(None));
-    assert_eq!(selection_text(&[]), Ok(None));
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    use crate::config::MAX_TEMPLATE_CHARS;
+    use PlatformError::{FocusChanged, SelectionTooLong, Unsupported};
+
+    fn selected(units: &[u16]) -> Result<Option<String>, PlatformError> {
+        selection_text(
+            Some(-1),
+            |limit| {
+                assert_eq!(limit as usize, MAX_TEMPLATE_CHARS * 2 + 1);
+                Some(&units[..units.len().min(limit as usize)])
+            },
+            || true,
+            |_| true,
+        )
+    }
+
+    #[test]
+    fn a_bounded_selection_cannot_register_a_truncated_emoji_template() {
+        let text = "🎤".repeat(MAX_TEMPLATE_CHARS);
+        let mut units: Vec<_> = text.encode_utf16().collect();
+        assert_eq!(selected(&units), Ok(Some(text)));
+        units.push(0xd83c);
+        assert_eq!(selected(&units), Err(SelectionTooLong));
+        units.push(0xdfa4);
+        assert_eq!(selected(&units), Err(SelectionTooLong));
+        assert_eq!(selected(&vec![65; MAX_TEMPLATE_CHARS + 1]), Err(SelectionTooLong));
+        assert_eq!(selected(&[0xd83c]), Err(Unsupported));
+        assert_eq!(selected(&[]), Err(Unsupported));
+        let mut trusted = [true].into_iter();
+        assert_eq!(
+            selection_text::<Vec<u16>>(Some(-1), |_| None, || trusted.next().unwrap(), |_| unreachable!()),
+            Err(Unsupported)
+        );
+        assert_eq!(trusted.next(), None);
+        assert_eq!(selection_text(Some(-1), |_| Some(vec![65]), || true, |_| false), Err(Unsupported));
+    }
+
+    #[test]
+    fn a_field_protected_during_the_endpoint_check_must_not_be_read() {
+        let result = selection_text::<Vec<u16>>(
+            Some(-1),
+            |_| panic!("must not request text"),
+            || false,
+            |_| panic!("must not search"),
+        );
+        assert_eq!(result, Err(FocusChanged { partly_in: false }));
+    }
+
+    #[test]
+    fn a_field_protected_during_the_read_must_not_be_searched() {
+        let mut trusted = [true, false].into_iter();
+        let result =
+            selection_text(Some(-1), |_| Some(vec![65]), || trusted.next().unwrap(), |_| panic!("must not search"));
+        assert_eq!(result, Err(FocusChanged { partly_in: false }));
+    }
+
+    #[test]
+    fn only_a_confirmed_caret_means_no_selection() {
+        for order in [Some(0), Some(1), None] {
+            let result = verified_selection(
+                |_| true,
+                || Some((1, 7)),
+                Some,
+                PartialEq::eq,
+                |_| {
+                    selection_text::<Vec<u16>>(
+                        order,
+                        |_| panic!("must not read text"),
+                        || unreachable!(),
+                        |_| unreachable!(),
+                    )
+                },
+            );
+            assert_eq!(result, if order == Some(0) { Ok(None) } else { Err(Unsupported) });
+        }
+    }
+
+    #[test]
+    fn missing_provider_or_ambiguous_ranges_never_read_text() {
+        for ranges in [None, Some((0, 7)), Some((2, 7))] {
+            let result = verified_selection(
+                |_| true,
+                || ranges,
+                |_| -> Option<u8> { panic!("must not pick a range") },
+                PartialEq::eq,
+                |_| panic!("must not read text"),
+            );
+            assert_eq!(result, Err(Unsupported));
+        }
+        let missing = verified_selection(
+            |_| true,
+            || Some((1, 7)),
+            |_| None::<u8>,
+            PartialEq::eq,
+            |_| panic!("must not read a missing range"),
+        );
+        assert_eq!(missing, Err(Unsupported));
+    }
+
+    #[test]
+    fn the_same_non_protected_field_range_and_contents_must_survive_both_reads() {
+        let capture = |focus: [bool; 3], positions: [u8; 3], words: [&str; 2]| {
+            let mut focus = focus.into_iter();
+            let mut positions = positions.into_iter();
+            let mut reads = 0;
+            let result = verified_selection(
+                |_| focus.next().unwrap(),
+                || Some((1, positions.next().unwrap())),
+                Some,
+                PartialEq::eq,
+                |_| {
+                    let text = words[reads];
+                    reads += 1;
+                    selected(&text.encode_utf16().collect::<Vec<_>>())
+                },
+            );
+            (result, reads)
+        };
+        let ok = [true; 3];
+        let same = [7; 3];
+        let text = ["選択🎤"; 2];
+        let changed = || Err(FocusChanged { partly_in: false });
+        assert_eq!(capture(ok, same, text), (Ok(Some(text[0].into())), 2));
+        assert_eq!(capture([false, true, true], same, text), (changed(), 0));
+        assert_eq!(capture([true, false, true], same, text), (changed(), 1));
+        assert_eq!(capture([true, true, false], same, text), (changed(), 2));
+        assert_eq!(capture(ok, [7, 8, 8], text), (changed(), 1));
+        assert_eq!(capture(ok, [7, 7, 8], text), (changed(), 2));
+        assert_eq!(capture(ok, same, ["first", "other"]), (changed(), 2));
+    }
 }
 
 pub fn describe(element: &IUIAutomationElement) -> FieldInfo {

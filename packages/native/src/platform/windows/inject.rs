@@ -306,12 +306,6 @@ fn chord(vk: VIRTUAL_KEY, ctrl: bool) -> Vec<INPUT> {
     inputs
 }
 
-/// Ctrl+C, to copy the foreground app's selection.
-pub fn press_copy() -> Result<(), PlatformError> {
-    let inputs = chord('C' as VIRTUAL_KEY, true);
-    check_sent(send(&inputs), inputs.len(), false, "Ctrl+C was blocked")
-}
-
 /// The floating mic's buttons: Ctrl+A then Backspace, or the send key.
 pub fn press_keys(keys: EditKeys) -> Result<(), PlatformError> {
     let inputs = match keys {

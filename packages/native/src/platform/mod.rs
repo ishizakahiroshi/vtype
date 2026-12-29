@@ -110,7 +110,7 @@ pub enum MenuAction {
     DeleteTemplate(usize),
     /// Put back the template deleted last.
     UndoDeleteTemplate,
-    /// Copy what is selected in the foreground app and keep it as a template.
+    /// Save the foreground app's selection as a template.
     AddSelectionAsTemplate,
     OpenSettings,
     ReportBug,
@@ -247,11 +247,11 @@ pub trait Platform: Send + Sync {
     fn press_keys(&self, _keys: EditKeys) -> Result<(), PlatformError> {
         Err(PlatformError::Failed("pressing keys is not implemented here".into()))
     }
-    /// The foreground app's selection, read directly where supported. A clipboard fallback
-    /// must verify the source before reading and preserve the user's clipboard.
-    /// `None` when nothing was selected.
+    /// Read only the foreground app's selection. This operation must never use a copy
+    /// shortcut or the clipboard, even when the app does not expose its selection.
+    /// Return `None` for an empty selection and an error if it cannot be verified.
     fn copy_selection(&self) -> Result<Option<String>, PlatformError> {
-        Err(PlatformError::Failed("copying is not implemented here".into()))
+        Err(PlatformError::Unsupported)
     }
     /// Opens the templates list (`crate::menu::template_list`) at the floating mic. A click on a
     /// row sends its `MenuAction`; deleting and putting back leave the list open

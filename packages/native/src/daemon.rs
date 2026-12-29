@@ -782,23 +782,19 @@ impl Core {
             self.platform.tell(&t("native_bubblePasswordCopy"), MESSAGE_HOLD, false);
             return;
         }
-        let copied = match self.platform.copy_selection() {
-            Ok(copied) => copied,
+        let selected = match self.platform.copy_selection() {
+            Ok(selected) => selected,
             Err(PlatformError::SelectionTooLong) => {
                 self.platform.tell(&t("native_bubbleTemplateTooLong"), MESSAGE_HOLD, false);
                 return;
             }
-            Err(PlatformError::ClipboardRestoreFailed { .. }) => {
-                self.notify_clipboard_restore_failed();
-                return;
-            }
             Err(e) => {
-                tracing::warn!(error = %e, "could not copy the selection");
+                tracing::warn!(error = %e, "could not verify the selection");
                 self.platform.tell(&t("native_bubbleSelectionUnavailable"), MESSAGE_HOLD, false);
                 return;
             }
         };
-        let text = copied.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let text = selected.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let message = match text {
             None => t("native_bubbleNoSelection"),
             Some(text) if text.chars().count() > config::MAX_TEMPLATE_CHARS => t("native_bubbleTemplateTooLong"),
@@ -3939,14 +3935,23 @@ pub mod tests {
     }
 
     #[test]
-    fn a_failed_selection_restore_reports_the_problem_without_saving_a_template() {
-        let mut h = Harness::new();
+    fn template_registration_never_consumes_or_overwrites_a_separate_copy() {
+        let (mut h, file) = setup_harness();
         h.connect();
-        *h.fake.selection_error.lock().unwrap() = Some(PlatformError::ClipboardRestoreFailed { paste_sent: false });
-        h.core.handle(Event::Platform(PlatformEvent::Menu(MenuAction::AddSelectionAsTemplate)));
-        let calls = h.fake.take();
-        assert!(calls.contains(&format!("tell {} 6s notify=true", t("native_notifyClipboardRestoreFailed"))));
-        assert!(h.core.config.templates.is_empty());
+        *h.fake.selection.lock().unwrap() = Some("selected words".into());
+        for (i, error) in
+            [None, Some(PlatformError::Unsupported), Some(PlatformError::FocusChanged { partly_in: false })]
+                .into_iter()
+                .enumerate()
+        {
+            let unrelated = format!("a separate copy {i}");
+            *h.fake.clipboard.lock().unwrap() = unrelated.clone();
+            *h.fake.selection_error.lock().unwrap() = error;
+            h.core.handle(Event::Platform(PlatformEvent::Menu(MenuAction::AddSelectionAsTemplate)));
+            assert_eq!(config::load(&file.0).0.templates, ["selected words"]);
+            assert_eq!(*h.fake.clipboard.lock().unwrap(), unrelated);
+            assert!(!h.fake.take().iter().any(|c| c.starts_with("keys ")));
+        }
     }
 
     #[test]

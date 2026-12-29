@@ -67,7 +67,7 @@ pub(super) fn bundle_id(element: &AXUIElement) -> Option<String> {
 
 fn password(role: Option<&str>, subrole: Option<&str>) -> Option<bool> {
     match (role, subrole) {
-        (_, Some(SECURE_TEXT_FIELD)) => Some(true),
+        (Some(SECURE_TEXT_FIELD), _) | (_, Some(SECURE_TEXT_FIELD)) => Some(true),
         // A text field whose secure subrole cannot be read may still be a custom-rendered
         // password field (Electron/Qt). Unknown must not turn into "safe".
         (Some("AXTextField") | None, None) => None,
@@ -249,9 +249,12 @@ mod tests {
 
     #[test]
     fn unknown_or_protected_elements_cannot_supply_a_selection() {
+        assert_eq!(password(Some(SECURE_TEXT_FIELD), None), Some(true));
+        assert_eq!(password(Some("AXTextField"), Some(SECURE_TEXT_FIELD)), Some(true));
         for (role, subrole) in [
             (None, None),
             (Some("AXUnknown"), None),
+            (Some(SECURE_TEXT_FIELD), None),
             (Some("AXTextField"), None),
             (Some("AXTextField"), Some(SECURE_TEXT_FIELD)),
             (Some("AXTextField"), Some("AXUnknown")),

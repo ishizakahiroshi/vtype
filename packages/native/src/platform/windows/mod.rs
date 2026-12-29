@@ -107,7 +107,7 @@ impl Platform for WindowsPlatform {
     }
 
     fn copy_selection(&self) -> Result<Option<String>, PlatformError> {
-        uia::selection_or(|source| clipboard::copy_selection_with_snapshot(source, inject::press_copy))
+        uia::selected_text()
     }
 
     fn show_templates(&self, list: &crate::menu::TemplateList) {
