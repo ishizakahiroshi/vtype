@@ -83,13 +83,29 @@ fn send(inputs: &[INPUT]) -> usize {
     unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) as usize }
 }
 
+/// Only a completely blocked first attempt is safe to offer for manual paste.
+fn check_sent(sent: usize, expected: usize, started: bool, blocked: &str) -> Result<(), PlatformError> {
+    if sent == expected {
+        Ok(())
+    } else if started || sent != 0 {
+        Err(PlatformError::FocusChanged { partly_in: true })
+    } else {
+        Err(PlatformError::Failed(blocked.into()))
+    }
+}
+
 /// Events sent in one batch before the focused element is checked again. Large enough not to
 /// make normal dictation slow, small enough that a long template cannot all go somewhere else.
 const TYPE_CHECK_EVENTS: usize = 40;
 
 /// Types the text in batches, checking before each batch that insertion should still continue.
 pub fn type_text(text: &str, should_continue: &dyn Fn() -> bool) -> Result<(), PlatformError> {
-    type_text_with(text, should_continue, send)
+    if !text.contains(['\t', '\r', '\n']) {
+        return type_text_with(text, should_continue, send);
+    }
+    // Tab and Enter can move within the same app. Two unknown focus keys cannot prove it stayed.
+    let source = super::uia::input_source().ok_or(PlatformError::FocusChanged { partly_in: false })?;
+    type_text_with(text, &|| should_continue() && source.is_current(), send)
 }
 
 fn type_text_with(
@@ -97,17 +113,31 @@ fn type_text_with(
     should_continue: &dyn Fn() -> bool,
     send: impl Fn(&[INPUT]) -> usize,
 ) -> Result<(), PlatformError> {
-    let inputs = inputs_for(&plan_keys(text));
-    for (sent, chunk) in inputs.chunks(TYPE_CHECK_EVENTS).enumerate() {
+    let plan = plan_keys(text);
+    let mut rest = plan.as_slice();
+    let mut started = false;
+    while !rest.is_empty() {
+        let mut count = rest.len().min(TYPE_CHECK_EVENTS / 2);
+        // Isolate each real key. A UTF-16 surrogate pair must also travel in one SendInput call.
+        if let Some(i) = rest[..count].iter().position(|key| matches!(key, KeyAction::Virtual(_))) {
+            count = i.max(1);
+        } else if matches!(rest[count - 1], KeyAction::Unit(0xD800..=0xDBFF)) {
+            count -= 1;
+        }
+        let inputs = inputs_for(&rest[..count]);
         if !should_continue() {
-            return Err(PlatformError::FocusChanged { partly_in: sent > 0 });
+            return Err(PlatformError::FocusChanged { partly_in: started });
         }
-        if send(chunk) != chunk.len() {
-            return Err(PlatformError::Failed("typing was blocked".into()));
+        check_sent(send(&inputs), inputs.len(), started, "typing was blocked")?;
+        started = true;
+        if matches!(rest[0], KeyAction::Virtual(_)) {
+            // SendInput queues the key. Give the target a turn before querying focus again.
+            thread::sleep(Duration::from_millis(30));
         }
+        rest = &rest[count..];
     }
     if !should_continue() {
-        return Err(PlatformError::FocusChanged { partly_in: true });
+        return Err(PlatformError::FocusChanged { partly_in: started });
     }
     Ok(())
 }
@@ -207,7 +237,7 @@ pub fn paste_text(text: &str, should_continue: &dyn Fn() -> bool) -> Result<(), 
     let clipboard = TemporaryClipboardText::install(text)?;
     let keys = paste_keys_for_app(foreground_app_id().as_deref());
     let inputs = paste_inputs(keys);
-    paste_with(clipboard, || send(&inputs) == inputs.len(), should_continue)
+    paste_with(clipboard, || check_sent(send(&inputs), inputs.len(), false, "Ctrl+V was blocked"), should_continue)
 }
 
 trait TemporaryPaste {
@@ -227,7 +257,7 @@ impl TemporaryPaste for TemporaryClipboardText {
 
 fn paste_with(
     clipboard: impl TemporaryPaste,
-    press_paste: impl FnOnce() -> bool,
+    press_paste: impl FnOnce() -> Result<(), PlatformError>,
     should_continue: &dyn Fn() -> bool,
 ) -> Result<(), PlatformError> {
     if !should_continue() {
@@ -242,16 +272,24 @@ fn paste_with(
     let pressed = press_paste();
     thread::sleep(PASTE_RESTORE_DELAY);
     // If another copy changed the sequence during the delay, this leaves it in place.
-    let restored =
-        clipboard.restore_if_unchanged().map_err(|_| PlatformError::ClipboardRestoreFailed { paste_sent: pressed })?;
-    if pressed {
-        Ok(())
-    } else if !restored {
-        // A new user copy won the race. A fallback copy would replace it.
-        Err(PlatformError::ClipboardUnavailable)
-    } else {
-        Err(PlatformError::Failed("Ctrl+V was blocked".into()))
+    let restored = clipboard.restore_if_unchanged();
+    if matches!(pressed, Err(PlatformError::FocusChanged { partly_in: true })) {
+        // Even a key-down without its key-up may have pasted. Never retry or send Enter.
+        if restored.is_err() {
+            tracing::warn!("could not restore the clipboard after a partial shortcut");
+        }
+        return pressed;
     }
+    let restored = restored.map_err(|_| PlatformError::ClipboardRestoreFailed { paste_sent: pressed.is_ok() })?;
+    if pressed.is_err() && !restored {
+        // A new user copy won the race. A fallback copy would replace it.
+        return Err(PlatformError::ClipboardUnavailable);
+    }
+    pressed?;
+    if !should_continue() {
+        return Err(PlatformError::FocusChanged { partly_in: true });
+    }
+    Ok(())
 }
 
 /// Presses `vk` with Ctrl held when `ctrl`.
@@ -271,11 +309,7 @@ fn chord(vk: VIRTUAL_KEY, ctrl: bool) -> Vec<INPUT> {
 /// Ctrl+C, to copy the foreground app's selection.
 pub fn press_copy() -> Result<(), PlatformError> {
     let inputs = chord('C' as VIRTUAL_KEY, true);
-    if send(&inputs) == inputs.len() {
-        Ok(())
-    } else {
-        Err(PlatformError::Failed("Ctrl+C was blocked".into()))
-    }
+    check_sent(send(&inputs), inputs.len(), false, "Ctrl+C was blocked")
 }
 
 /// The floating mic's buttons: Ctrl+A then Backspace, or the send key.
@@ -285,11 +319,7 @@ pub fn press_keys(keys: EditKeys) -> Result<(), PlatformError> {
         EditKeys::Send(SendKey::Enter) => chord(VK_RETURN, false),
         EditKeys::Send(SendKey::CtrlEnter) => chord(VK_RETURN, true),
     };
-    if send(&inputs) == inputs.len() {
-        Ok(())
-    } else {
-        Err(PlatformError::Failed("the keys were blocked".into()))
-    }
+    check_sent(send(&inputs), inputs.len(), false, "the keys were blocked")
 }
 
 pub fn inject(text: &str, method: InjectMethod) -> Result<InjectOutcome, PlatformError> {
@@ -435,7 +465,7 @@ mod tests {
             clipboard,
             || {
                 pressed = true;
-                true
+                Ok(())
             },
             &|| true,
         );
@@ -457,8 +487,20 @@ mod tests {
         for pressed in [true, false] {
             let (clipboard, state) = fake_clipboard(true);
             state.borrow_mut().restore_fails = true;
-            let outcome = paste_with(clipboard, || pressed, &|| true);
+            let outcome = paste_with(clipboard, || check_sent(usize::from(pressed), 1, false, "blocked"), &|| true);
             assert_eq!(outcome, Err(PlatformError::ClipboardRestoreFailed { paste_sent: pressed }));
+        }
+    }
+
+    #[test]
+    fn a_partial_paste_or_a_focus_change_after_paste_blocks_immediate_send() {
+        for sent in [1, 2, 3, 4] {
+            let (clipboard, state) = fake_clipboard(true);
+            state.borrow_mut().restore_fails = sent == 2;
+            let result =
+                paste_with(clipboard, || check_sent(sent, 4, false, "blocked"), &|| sent < 4 || state.borrow().current);
+            assert_eq!(result, Err(PlatformError::FocusChanged { partly_in: true }));
+            assert_eq!(state.borrow().log, ["restored old clipboard"]);
         }
     }
 
@@ -469,7 +511,7 @@ mod tests {
             clipboard,
             || {
                 state.borrow_mut().current = false;
-                false
+                Err(PlatformError::Failed("blocked".into()))
             },
             &|| true,
         );
@@ -484,7 +526,7 @@ mod tests {
             clipboard,
             || {
                 state.borrow_mut().current = false;
-                true
+                Ok(())
             },
             &|| true,
         );
@@ -517,6 +559,56 @@ mod tests {
                 assert!(matches!(typed, Ok(InjectOutcome::Typed)));
             }
         }
+    }
+
+    #[test]
+    fn navigation_is_isolated_and_focus_is_checked_even_after_the_last_key() {
+        for separator in ["\t", "\r", "\n", "\r\n"] {
+            for tail in ["", "next", "\t"] {
+                let batches = std::cell::RefCell::new(Vec::new());
+                let result = type_text_with(&format!("a{separator}{tail}"), &|| batches.borrow().len() < 2, |inputs| {
+                    let key = unsafe { inputs[0].Anonymous.ki.wVk };
+                    batches.borrow_mut().push((key, inputs.len()));
+                    inputs.len()
+                });
+                let vk = if separator == "\t" { VK_TAB } else { VK_RETURN };
+                assert_eq!(*batches.borrow(), [(0, 2), (vk, 2)]);
+                assert_eq!(result, Err(PlatformError::FocusChanged { partly_in: true }));
+            }
+        }
+    }
+
+    #[test]
+    fn a_surrogate_pair_never_straddles_two_batches() {
+        let text = format!("{}🎤終", "a".repeat(TYPE_CHECK_EVENTS / 2 - 1));
+        let typed = std::cell::RefCell::new(String::new());
+        type_text_with(&text, &|| true, |inputs| {
+            assert!(inputs.len() <= TYPE_CHECK_EVENTS);
+            let units: Vec<_> = inputs.iter().step_by(2).map(|i| unsafe { i.Anonymous.ki.wScan }).collect();
+            typed.borrow_mut().push_str(&String::from_utf16(&units).unwrap());
+            inputs.len()
+        })
+        .unwrap();
+        assert_eq!(*typed.borrow(), text);
+    }
+
+    #[test]
+    fn a_short_write_or_a_later_block_never_offers_the_whole_text_again() {
+        for accepted in [1, 2, TYPE_CHECK_EVENTS - 1, TYPE_CHECK_EVENTS] {
+            let calls = std::cell::Cell::new(0);
+            let result = inject_with(
+                &"x".repeat(TYPE_CHECK_EVENTS),
+                InjectMethod::Type,
+                |text, check| {
+                    type_text_with(text, check, |_| if calls.replace(calls.get() + 1) == 0 { accepted } else { 0 })
+                },
+                |_, _| panic!("must not paste"),
+                &|| true,
+            );
+            assert_eq!(result, Err(PlatformError::FocusChanged { partly_in: true }));
+            assert_eq!(calls.get(), if accepted == TYPE_CHECK_EVENTS { 2 } else { 1 });
+        }
+        assert!(matches!(type_text_with("a", &|| true, |_| 0), Err(PlatformError::Failed(_))));
     }
 
     #[test]

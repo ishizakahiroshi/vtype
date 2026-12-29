@@ -12,6 +12,8 @@
 // never written here except through clearField when the user presses ×.
 
 import { clearField, hasText } from "../content/clear";
+import { deepActiveElement } from "../content/detect";
+import { hasSelection } from "../content/insert";
 import { applyStateClass, createSiteOffButton, createToolbar, type Toolbar, type UiState } from "./toolbar";
 import { createWaveform, type Waveform, type WaveformActivity } from "./waveform";
 
@@ -19,6 +21,7 @@ export type { UiState } from "./toolbar";
 
 export interface MessageAction {
   readonly label: string;
+  readonly replaceLabel?: string;
   readonly run: () => void;
 }
 
@@ -38,6 +41,7 @@ export interface Panel {
   readonly field: Element | null;
   onMic: (() => void) | null;
   onSend: (() => void) | null;
+  canClear: (() => boolean) | null;
   onClear: (() => void) | null;
   /** C9: the user asked for vtype to stay off on this site. */
   onSiteOff: (() => void) | null;
@@ -103,6 +107,7 @@ export function createPanel(options: PanelOptions = {}): Panel {
   let state: UiState = "idle";
   let field: Element | null = null;
   let listenRoot: Node | null = null;
+  let updateAction: (() => void) | null = null;
 
   const panel: Panel = {
     element,
@@ -116,6 +121,7 @@ export function createPanel(options: PanelOptions = {}): Panel {
     },
     onMic: null,
     onSend: null,
+    canClear: null,
     onClear: null,
     onSiteOff: null,
     setState,
@@ -163,6 +169,7 @@ export function createPanel(options: PanelOptions = {}): Panel {
   }
 
   function setMessage(text: string | null, action?: MessageAction): void {
+    updateAction = null;
     message.replaceChildren();
     const empty = text === null || text === "";
     if (!empty) {
@@ -173,8 +180,22 @@ export function createPanel(options: PanelOptions = {}): Panel {
         const b = doc.createElement("button");
         b.type = "button";
         b.className = "message-action";
-        b.textContent = action.label;
-        b.addEventListener("click", () => action.run());
+        const label = () => action.replaceLabel && field && hasSelection(field) ? action.replaceLabel : action.label;
+        b.textContent = label();
+        if (action.replaceLabel) {
+          updateAction = () => {
+            const next = label();
+            if (b.textContent !== next) b.textContent = next;
+          };
+        }
+        b.addEventListener("click", () => {
+          // Tab can select a whole draft. Never replace it under an Insert label.
+          if (b.textContent !== label()) {
+            b.textContent = label();
+            return;
+          }
+          action.run();
+        });
         message.append(" ", b);
       }
     }
@@ -183,6 +204,11 @@ export function createPanel(options: PanelOptions = {}): Panel {
 
   function refreshHasText(): void {
     toolbar.setHasText(field !== null && field.isConnected && hasText(field));
+    onSelectionChange();
+  }
+
+  function onSelectionChange(): void {
+    if (updateAction && field && deepActiveElement(doc) === field) updateAction();
   }
 
   function onFieldInput(e: Event): void {
@@ -192,6 +218,8 @@ export function createPanel(options: PanelOptions = {}): Panel {
   function bindField(next: Element | null): void {
     if (listenRoot !== null) {
       listenRoot.removeEventListener("input", onFieldInput, true);
+      listenRoot.removeEventListener("selectionchange", onSelectionChange, true);
+      listenRoot.removeEventListener("select", onSelectionChange, true);
       listenRoot = null;
     }
     field = next;
@@ -199,12 +227,14 @@ export function createPanel(options: PanelOptions = {}): Panel {
       // Listen on the field's root (document or shadow root), not on the field itself.
       listenRoot = next.getRootNode();
       listenRoot.addEventListener("input", onFieldInput, true);
+      listenRoot.addEventListener("selectionchange", onSelectionChange, true);
+      listenRoot.addEventListener("select", onSelectionChange, true);
     }
     refreshHasText();
   }
 
   toolbar.clearButton.addEventListener("click", () => {
-    if (field === null) return;
+    if (field === null || panel.canClear?.() === false) return;
     const cleared = clearField(field);
     refreshHasText();
     if (cleared) panel.onClear?.();

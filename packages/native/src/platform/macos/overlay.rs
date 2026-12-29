@@ -27,7 +27,6 @@ use tiny_skia::Pixmap;
 use tray_icon::menu::{ContextMenu, Menu};
 
 use crate::beside_field::{keep_on_screen, BESIDE_SIZE};
-use crate::i18n::t;
 use crate::icon_draw::{draw_floating, draw_icon, draw_kept, draw_rounded_panel};
 use crate::kept_bubble::{self, Area, KeptButton, Layout, CAPTION_WIDTH, TEXT_LINES, TEXT_WIDTH};
 use crate::menu::TemplateList;
@@ -707,7 +706,8 @@ impl Overlay {
     }
 
     /// The kept words' bubble (plan C11) above the mic, with its buttons.
-    pub fn show_kept(&mut self, words: &str) {
+    pub fn show_kept(&mut self, kept: &crate::kept_bubble::KeptView) {
+        let words = kept.text.as_str();
         let mtm = self.icon.mtm;
         let b = &self.bubble;
         // The words: at most TEXT_LINES, the latest, as the speech bubble shows them.
@@ -728,14 +728,15 @@ impl Overlay {
             label.setStringValue(&NSString::from_str(text));
             label.sizeThatFits(NSSize::new(wrap, 10_000.0))
         };
-        let caption = fit(&b.caption, &t("native_keptCaption"), f64::from(CAPTION_WIDTH));
-        let copy = fit(&b.copy, &t("native_keptCopy"), 10_000.0);
-        let insert = fit(&b.insert, &t("native_keptInsert"), 10_000.0);
+        let labels = kept.labels();
+        let caption = fit(&b.caption, &labels[0], f64::from(CAPTION_WIDTH));
+        let copy = fit(&b.copy, &labels[1], 10_000.0);
+        let insert = fit(&b.insert, &labels[2], 10_000.0);
         let layout = kept_bubble::layout(
             caption.height.ceil() as f32,
             words_height as f32,
             copy.width.ceil() as f32,
-            insert.width.ceil() as f32,
+            (!kept.copy_only).then_some(insert.width.ceil() as f32),
         );
 
         let size = NSSize::new(f64::from(layout.width), f64::from(layout.height));
@@ -753,9 +754,10 @@ impl Overlay {
         };
         centre(&b.copy, copy, layout.copy);
         centre(&b.insert, insert, layout.insert);
-        for extra in [&b.caption, &b.copy, &b.insert] {
+        for extra in [&b.caption, &b.copy] {
             extra.setHidden(false);
         }
+        b.insert.setHidden(kept.copy_only);
 
         let (areas, primary) = work_areas(mtm);
         let px = (layout.width.round() as i32, layout.height.round() as i32);

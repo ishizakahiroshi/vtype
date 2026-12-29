@@ -81,17 +81,31 @@ function isTextSecurityObscured(el: Element): boolean {
   }
 }
 
+/**
+ * The disabled property only reflects the control's own attribute. Each fieldset exempts
+ * descendants of its first direct legend, but an outer fieldset can still disable them.
+ */
+function isDisabled(el: HTMLInputElement | HTMLTextAreaElement): boolean {
+  if (el.disabled) return true;
+  for (let child: Element = el; child.parentElement !== null; child = child.parentElement) {
+    const group = child.parentElement;
+    if (!(group instanceof HTMLFieldSetElement) || !group.disabled) continue;
+    if (!(child instanceof HTMLLegendElement) || group.querySelector(":scope > legend") !== child) return true;
+  }
+  return false;
+}
+
 function isTextInput(el: HTMLInputElement): boolean {
   // `.type` is the normalized IDL value: a missing or unknown type attribute reads as "text".
   if (!TARGET_INPUT_TYPES.has(el.type.toLowerCase())) return false;
-  if (el.readOnly || el.disabled) return false;
+  if (el.readOnly || isDisabled(el)) return false;
   if (hasSecretAutocomplete(el)) return false;
   if (isTextSecurityObscured(el)) return false;
   return true;
 }
 
 function isWritableTextArea(el: HTMLTextAreaElement): boolean {
-  if (el.readOnly || el.disabled) return false;
+  if (el.readOnly || isDisabled(el)) return false;
   if (hasSecretAutocomplete(el)) return false;
   if (isTextSecurityObscured(el)) return false;
   return true;

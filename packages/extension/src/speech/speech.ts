@@ -13,7 +13,7 @@
 //
 // First run: nothing is recognised before the user agrees that their voice goes to Google
 // through Chrome's speech recognition (Microsoft Store policy 10.5.2). The desktop app keeps the
-// answer in its config.json and says so with `?consent=1` in the URL. The same step asks whether
+// answer in its config.json and vouches for it in the page bootstrap. The same step asks whether
 // vtype starts when the user signs in (ticked unless unticked); the answer goes with `consent` and
 // the desktop app switches it. The microphone is then allowed by the desktop app itself, in its
 // own Chrome profile: Chrome's per-site prompt means nothing to someone using a desktop app, and
@@ -44,6 +44,7 @@ import {
 import { createOffscreen, type Offscreen, type OffscreenOptions } from "../offscreen/offscreen";
 import { createReadingProvider } from "../offscreen/reading";
 import { pageLang, translator } from "../shared/i18n";
+import { checkMicrophone, type GetUserMedia } from "../shared/microphone";
 import {
   NATIVE_OWNER,
   isOffscreenToBackground,
@@ -63,6 +64,7 @@ export const RETRY_MAX_MS = 30_000;
 export const PAGE_VERSION = "desktop-page";
 /** How long the first-run window stays up after the setup is done, so the user sees it worked. */
 export const SETUP_CLOSE_MS = 1500;
+const CONSENT_ACK_MS = 10_000;
 
 /** The part of a WebSocket the page uses. */
 export interface SocketLike {
@@ -76,8 +78,6 @@ export interface SocketLike {
 }
 
 const OPEN = 1;
-
-type GetUserMedia = (constraints: MediaStreamConstraints) => Promise<MediaStream>;
 
 export type PageStep = "consent" | "microphone" | "ready";
 
@@ -150,6 +150,12 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
   const sessionKey = options.sessionKey ?? (typeof boot.sessionKey === "string" ? boot.sessionKey : undefined);
   const params = new URL(href).searchParams;
   let consented = options.consented ?? boot.consented === true;
+  const consentButton = doc?.querySelector<HTMLButtonElement>("#consent-button");
+  const autostartBox = doc?.querySelector<HTMLInputElement>("#consent-autostart");
+  // Only the current socket can answer. Retries on it all carry the same choice.
+  let pendingConsent: { autostart: boolean; inFlight: number } | null = null;
+  let consentTimer: ReturnType<typeof setTimeout> | undefined;
+  let retryConsent = false;
   const setup = params.get("setup") === "1";
   const stay = params.get("stay") === "1";
   /** The desktop app took the window's taskbar button away (Windows): there is nothing to click. */
@@ -157,6 +163,8 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
   const closeWindow = options.closeWindow ?? (() => globalThis.close?.());
   /** The microphone's state was read once; until then the page state is not reported. */
   let micKnown = false;
+  let requestingMic = false;
+  const micButton = doc?.querySelector<HTMLButtonElement>("#microphone-button");
   let closing = false;
   let micGranted = false;
   let mode: InputMode = DEFAULT_INPUT_MODE;
@@ -202,21 +210,23 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
     post({
       type: "session",
       event,
-      ...(message.event.kind === "result"
-        ? { recognitionId: message.event.recognitionId, isCurrent: message.event.isCurrent }
+      ...(message.event.kind === "activity" || message.event.kind === "result"
+        ? { recognitionId: message.event.recognitionId }
         : {}),
+      ...(message.event.kind === "result" ? { isCurrent: message.event.isCurrent } : {}),
     });
     if (event.kind === "started" || event.kind === "ended") postState();
   }
 
   // ---- the desktop app ----------------------------------------------------------------------
 
-  function post(message: ExtensionToNative): void {
-    if (socket === null || socket.readyState !== OPEN) return;
+  function post(message: ExtensionToNative): boolean {
+    if (socket === null || socket.readyState !== OPEN) return false;
     try {
       socket.send(JSON.stringify(message));
+      return true;
     } catch {
-      // Closing; onclose handles it.
+      return false;
     }
   }
 
@@ -225,7 +235,7 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
   }
 
   function postPageState(): void {
-    if (micKnown) post({ type: "page-state", consented, micGranted });
+    if (connected && micKnown) post({ type: "page-state", consented, micGranted });
   }
 
   /**
@@ -233,13 +243,11 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
    * off-screen page needs the user. It closes; the desktop app starts it again in the right place.
    */
   function placeWindow(): void {
-    if (closing || !micKnown || socket === null || !connected) return;
-    if (stay) return;
-    const ready = step() === "ready";
-    if (setup && ready) {
+    if (closing || stay || !connected) return;
+    if (setup && consented) {
       closing = true;
       setTimeout(closeWindow, SETUP_CLOSE_MS);
-    } else if (!setup && !ready) {
+    } else if (!setup && micKnown && step() !== "ready") {
       closing = true;
       setTimeout(closeWindow, 200);
     }
@@ -252,6 +260,7 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
       post({ type: "session", event: { kind: "ended", reason: "error", code: "consent-required" } });
       return;
     }
+    if (setup || (stay && !micGranted)) return;
     sessionCount += 1;
     sessionId = globalThis.crypto?.randomUUID?.() ?? `desktop-${Date.now()}-${sessionCount}`;
     toOffscreen({
@@ -277,11 +286,25 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
     } catch {
       return;
     }
-    if (!isNativeToExtension(message)) return;
+    if (!isNativeToExtension(message) || (!connected && message.type !== "hello")) return;
     switch (message.type) {
+      case "consent-saved":
+        if (!pendingConsent?.inFlight) return;
+        pendingConsent.inFlight -= 1;
+        if (!message.ok && pendingConsent.inFlight > 0) return;
+        clearTimeout(consentTimer);
+        pendingConsent = null;
+        consented = message.ok;
+        retryConsent = !message.ok;
+        render();
+        postPageState();
+        placeWindow();
+        break;
       case "hello":
+        if (connected) return;
         retryDelay = RETRY_FIRST_MS;
         connected = true;
+        sendConsent();
         render();
         postState();
         postPageState();
@@ -322,15 +345,16 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
       if (socket !== next) return;
       const browser = describeBrowser(nav);
       post({ type: "hello", extensionVersion: PAGE_VERSION, ...(browser === "" ? {} : { browser }) });
-      postPageState();
     };
     next.onmessage = (ev) => {
-      if (socket === next) onDesktopMessage(ev.data);
+      if (socket === next && next.readyState === OPEN) onDesktopMessage(ev.data);
     };
     next.onclose = (event) => {
       if (socket !== next) return;
       socket = null;
       connected = false;
+      clearTimeout(consentTimer);
+      if (pendingConsent) pendingConsent.inFlight = 0;
       render();
       // A new socket must not inherit a pending final or wait for the old outbox.
       if (sessionId !== null) {
@@ -345,7 +369,7 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
         closing = true;
         return;
       }
-      retry();
+      if (!closing) retry();
     };
     next.onerror = () => undefined; // onclose follows
   }
@@ -379,55 +403,75 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
   function render(): void {
     const s = step();
     show("consent-step", s === "consent");
+    const saving = pendingConsent !== null && !retryConsent;
+    if (consentButton) consentButton.disabled = saving;
+    if (autostartBox) autostartBox.disabled = pendingConsent !== null;
+    const status = retryConsent ? t("speech_consent_retry") : saving ? t("speech_consent_saving") : "";
+    setText("consent-status", status, retryConsent ? "err" : "");
     show("microphone-step", s === "microphone");
     show("ready-step", s === "ready");
     setText("connection", connected ? "" : t("speech_disconnected"));
   }
 
   async function refreshMicrophone(): Promise<void> {
+    let granted = false;
     try {
-      micGranted = (await queryMicrophone()) === "granted";
+      granted = (await queryMicrophone()) === "granted";
     } catch {
-      micGranted = false;
+      // The Permissions API is unavailable. The button can still request the microphone.
     }
+    // A button press takes precedence over an earlier query.
+    if (!requestingMic && !micKnown) reportMicrophone(granted);
   }
 
-  async function requestMicrophone(): Promise<void> {
-    if (getUserMedia === undefined) {
-      setText("microphone-status", t("speech_mic_denied"), "err");
-      return;
-    }
-    try {
-      // Only to get the grant: Web Speech API opens the microphone itself.
-      const stream = await getUserMedia({ audio: true });
-      for (const track of stream.getTracks()) track.stop();
-      micGranted = true;
-      setText("microphone-status", "", "");
-    } catch {
-      micGranted = false;
-      setText("microphone-status", t("speech_mic_denied"), "err");
-    }
+  function reportMicrophone(granted: boolean): void {
+    micKnown = true;
+    micGranted = granted;
     render();
     postPageState();
     placeWindow();
   }
 
-  /** "Start vtype when you sign in" on the consent step: yes unless the user unticked it. */
-  function autostartChosen(): boolean {
-    const box = doc?.getElementById("consent-autostart") as HTMLInputElement | null | undefined;
-    return box?.checked ?? true;
+  async function requestMicrophone(): Promise<void> {
+    if (closing || requestingMic || step() !== "microphone") return;
+    requestingMic = true;
+    if (micButton) micButton.disabled = true;
+    setText("microphone-status", t("permissionRequesting"), "");
+    const result = await checkMicrophone(getUserMedia);
+    requestingMic = false;
+    if (micButton) micButton.disabled = false;
+    const deviceError = result !== "granted" && result !== "denied";
+    show("microphone-lead", !deviceError);
+    setText("microphone-button", deviceError ? t("permissionRetry") : t("speech_mic_button"));
+    const message = {
+      granted: "",
+      denied: t("speech_mic_denied"),
+      missing: t("permissionNoDevice"),
+      busy: t("permissionBusy"),
+      unavailable: t("panelAudioCapture"),
+    }[result];
+    setText("microphone-status", message, result === "granted" ? "" : "err");
+    reportMicrophone(result === "granted");
+  }
+
+  function sendConsent(): void {
+    if (!connected || !pendingConsent) return;
+    retryConsent = !post({ type: "consent", autostart: pendingConsent.autostart });
+    if (retryConsent) return;
+    pendingConsent.inFlight += 1;
+    consentTimer = setTimeout(() => {
+      // A late reply can still arrive. Let the user retry without unlocking the checkbox.
+      retryConsent = true;
+      render();
+    }, CONSENT_ACK_MS);
   }
 
   async function consent(): Promise<void> {
-    if (!consented) {
-      consented = true;
-      post({ type: "consent", autostart: autostartChosen() });
-    }
+    if (closing || (!setup && !stay) || consented || (pendingConsent && !retryConsent)) return;
+    pendingConsent ??= { autostart: autostartBox?.checked ?? true, inFlight: 0 };
+    retryConsent = false;
+    sendConsent();
     render();
-    postPageState();
-    // In a window that stays, the click is the user's gesture: ask for the microphone right away.
-    if (stay && !micGranted) await requestMicrophone();
-    else placeWindow();
   }
 
   if (doc !== null) doc.documentElement.lang = pageLang(options.language ?? nav?.language);
@@ -438,8 +482,8 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
   setText("microphone-lead", t("speech_mic_lead"));
   setText("microphone-button", t("speech_mic_button"));
   setText("ready-lead", stay ? t("speech_ready_stay") : t("speech_ready"));
-  doc?.getElementById("consent-button")?.addEventListener("click", () => void consent());
-  doc?.getElementById("microphone-button")?.addEventListener("click", () => void requestMicrophone());
+  consentButton?.addEventListener("click", () => void consent());
+  micButton?.addEventListener("click", () => void requestMicrophone());
   if (!setup && !stay && !noTaskbarButton) {
     const win = options.win === undefined ? (globalThis.window ?? null) : options.win;
     let blurred = false;
@@ -451,12 +495,7 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
     });
   }
   render();
-  void refreshMicrophone().then(() => {
-    micKnown = true;
-    render();
-    postPageState();
-    placeWindow();
-  });
+  void refreshMicrophone();
   open();
 
   return {

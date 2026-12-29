@@ -9,8 +9,7 @@
 // Text comes from `_locales/` through shared/i18n (one file per language).
 
 import { pageLang, translator } from "../shared/i18n";
-
-type GetUserMedia = (constraints: MediaStreamConstraints) => Promise<MediaStream>;
+import { checkMicrophone, type GetUserMedia } from "../shared/microphone";
 
 export interface PermissionPageOptions {
   doc?: Document;
@@ -36,34 +35,45 @@ export function initPermissionPage(options: PermissionPageOptions = {}): void {
     options.queryMicrophone ??
     (async () => (await nav.permissions.query({ name: "microphone" as PermissionName })).state);
 
+  function showPrompt(deviceError: boolean): void {
+    doc.title = deviceError ? t("appName") : t("permissionTitle");
+    setText(doc, "title", doc.title);
+    const lead = doc.getElementById("lead");
+    if (lead) lead.hidden = deviceError;
+    setText(doc, "grant", deviceError ? t("permissionRetry") : t("permissionButton"));
+  }
+
   doc.documentElement.lang = pageLang(options.language ?? nav?.language);
-  doc.title = t("permissionTitle");
-  setText(doc, "title", t("permissionTitle"));
   setText(doc, "lead", t("permissionLead"));
   // Before the button on purpose: the user decides with the audio's destination in view.
   setText(doc, "privacy", t("permissionPrivacy"));
-  setText(doc, "grant", t("permissionButton"));
+  showPrompt(false);
   setText(doc, "after", t("permissionAfter"));
 
+  let requested = false;
   void queryMicrophone()
     .then((state) => {
-      if (state === "granted") setText(doc, "status", t("permissionAlready"), "ok");
+      if (!requested && state === "granted") setText(doc, "status", t("permissionAlready"), "ok");
     })
     .catch(() => undefined);
 
-  doc.getElementById("grant")?.addEventListener("click", async () => {
-    if (getUserMedia === undefined) {
-      setText(doc, "status", t("permissionDenied"), "err");
-      return;
-    }
+  const grant = doc.querySelector<HTMLButtonElement>("#grant");
+  grant?.addEventListener("click", async () => {
+    if (grant.disabled) return;
+    requested = true;
+    grant.disabled = true;
     setText(doc, "status", t("permissionRequesting"), "");
-    try {
-      const stream = await getUserMedia({ audio: true });
-      for (const track of stream.getTracks()) track.stop();
-      setText(doc, "status", t("permissionGranted"), "ok");
-    } catch {
-      setText(doc, "status", t("permissionDenied"), "err");
-    }
+    const result = await checkMicrophone(getUserMedia);
+    grant.disabled = false;
+    showPrompt(result !== "granted" && result !== "denied");
+    const message = {
+      granted: t("permissionGranted"),
+      denied: t("permissionDenied"),
+      missing: t("permissionNoDevice"),
+      busy: t("permissionBusy"),
+      unavailable: t("panelAudioCapture"),
+    }[result];
+    setText(doc, "status", message, result === "granted" ? "ok" : "err");
   });
 }
 

@@ -219,6 +219,25 @@ describe("resolveTarget: password is excluded structurally", () => {
 });
 
 describe("resolveTarget: other exclusions", () => {
+  it("checks every disabled fieldset, except inside its first direct legend", () => {
+    const root = mount(`<fieldset disabled>
+      <div><legend><input></legend></div>
+      <legend><span><input id="ok"></span><textarea id="also"></textarea>
+        <input disabled><input type="password"><input autocomplete="one-time-code">
+        <fieldset disabled><textarea></textarea></fieldset>
+      </legend>
+      <legend><input></legend>
+      <fieldset disabled><legend><input></legend></fieldset>
+      <textarea></textarea>
+    </fieldset>`);
+    boxAll("input, textarea");
+    const allowed = [pick(root, "#ok"), pick(root, "#also")];
+    for (const field of root.querySelectorAll("input, textarea")) {
+      expect(resolveTarget(field)).toBe(allowed.includes(field) ? field : null);
+    }
+    expect(visibleTargetFields(document, 10)).toEqual(allowed);
+  });
+
   it.each(["hidden", "number", "checkbox", "date", "submit", "file"])("input type=%s is not a target", (type) => {
     const input = pick(mount(`<input type="${type}">`), "input");
     expect(resolveTarget(input)).toBeNull();

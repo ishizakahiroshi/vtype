@@ -332,7 +332,9 @@ pub fn draw_kept(layout: &crate::kept_bubble::Layout, scale: f32) -> Pixmap {
         }
     };
     pill(&mut pm, layout.copy, (0xe5, 0xe7, 0xeb));
-    pill(&mut pm, layout.insert, (0x4f, 0x46, 0xe5));
+    if layout.insert.width > 0.0 {
+        pill(&mut pm, layout.insert, (0x4f, 0x46, 0xe5));
+    }
     // ✕: two strokes in the middle of its square.
     let c = layout.close;
     let (cx, cy, r) = ((c.x + c.width / 2.0) * scale, (c.y + c.height / 2.0) * scale, c.width * 0.22 * scale);

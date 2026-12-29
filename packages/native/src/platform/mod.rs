@@ -41,12 +41,13 @@ pub enum PlatformError {
     /// first field before that: all of it put in again later would double its beginning.
     #[error("the focused field changed during input")]
     FocusChanged { partly_in: bool },
+    /// A length-limited selection read cannot be registered as a complete template.
+    #[error("the selected text exceeds the template length limit")]
+    SelectionTooLong,
     /// The clipboard could not be preserved. Copying as a fallback would overwrite it.
-    #[cfg(windows)]
     #[error("the clipboard could not be preserved")]
     ClipboardUnavailable,
     /// If the paste keys were sent, retrying could paste the text twice.
-    #[cfg(windows)]
     #[error("the clipboard could not be restored")]
     ClipboardRestoreFailed { paste_sent: bool },
 }
@@ -246,7 +247,8 @@ pub trait Platform: Send + Sync {
     fn press_keys(&self, _keys: EditKeys) -> Result<(), PlatformError> {
         Err(PlatformError::Failed("pressing keys is not implemented here".into()))
     }
-    /// What is selected in the foreground app, through a copy (the clipboard is put back).
+    /// The foreground app's selection, read directly where supported. A clipboard fallback
+    /// must verify the source before reading and preserve the user's clipboard.
     /// `None` when nothing was selected.
     fn copy_selection(&self) -> Result<Option<String>, PlatformError> {
         Err(PlatformError::Failed("copying is not implemented here".into()))
@@ -281,11 +283,12 @@ pub trait Platform: Send + Sync {
         false
     }
     /// Words that did not go in because no text field had the focus, or because it moved just
-    /// before (plan C11), in the bubble above the floating mic with "Copy", "Insert" and ✕
+    /// before (plan C11), in the bubble above the floating mic with "Copy", ✕ and, if
+    /// no part may already have gone in, "Insert"
     /// (`PlatformEvent::KeptButton`), until `None` takes them away. Live text and messages cover
     /// them while they show, and the words come back after. Called again, it shows them where the
     /// mic is now.
-    fn show_kept(&self, _text: Option<&str>) {}
+    fn show_kept(&self, _text: Option<crate::kept_bubble::KeptView>) {}
     /// Whether vtype starts at sign-in, as the OS has it.
     fn autostart(&self) -> Result<Autostart, PlatformError>;
     fn set_autostart(&self, enabled: bool) -> Result<(), PlatformError>;

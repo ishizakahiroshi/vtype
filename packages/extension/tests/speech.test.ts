@@ -47,6 +47,9 @@ class FakeSocket implements SocketLike {
 }
 
 const PAGE = "http://127.0.0.1:47200/t/synthetic-token/speech";
+const HELLO = { type: "hello", nativeVersion: "0.1.0", os: "windows" };
+const SAVED = { type: "consent-saved", ok: true };
+const getUserMedia = vi.fn(async () => ({ getTracks: () => [{ stop: () => undefined }] }) as unknown as MediaStream);
 
 let page: SpeechPage;
 let closed = 0;
@@ -67,7 +70,7 @@ function makePage(href = `${PAGE}?consent=1`, mic = "granted", doc: Document | n
     language: "ja",
     connect: (url) => new FakeSocket(url),
     queryMicrophone: async () => mic,
-    getUserMedia: async () => ({ getTracks: () => [{ stop: () => undefined }] }) as unknown as MediaStream,
+    getUserMedia,
     createRecognizer: (lang, removeJapaneseSpaces) =>
       createSpeechRecognizer({
         lang,
@@ -85,7 +88,7 @@ function makePage(href = `${PAGE}?consent=1`, mic = "granted", doc: Document | n
 async function connected(): Promise<FakeSocket> {
   const s = socket();
   s.open();
-  s.receive({ type: "hello", nativeVersion: "0.1.0", os: "windows" });
+  s.receive(HELLO);
   await flush(vi);
   return s;
 }
@@ -102,6 +105,7 @@ async function started(s: FakeSocket): Promise<FakeSpeechRecognition> {
 beforeEach(() => {
   vi.useFakeTimers();
   FakeSpeechRecognition.reset();
+  getUserMedia.mockClear();
   FakeSocket.all = [];
   closed = 0;
 });
@@ -147,6 +151,12 @@ describe("the speech page and the desktop app", () => {
     sr.onspeechstart?.({});
     await flush(vi);
     expect(s.events()).toContainEqual({ kind: "activity", activity: "speechstart" });
+    sr.fireResult("hello", true);
+    await flush(vi);
+    const activity = s.ofType("session").find((m) => (m.event as Record<string, unknown>).kind === "activity");
+    const final = s.ofType("session").find((m) => (m.event as Record<string, unknown>).kind === "final");
+    expect(activity?.recognitionId).toEqual(expect.any(Number));
+    expect(activity?.recognitionId).toBe(final?.recognitionId);
   });
 
   it("keeps source cycle numbers when an older recognition delivers a late final", async () => {
@@ -333,7 +343,112 @@ describe("first run", () => {
     expect(page.step).toBe("consent");
   });
 
-  it("in a window that stays, the consent button sends consent, then asks for the microphone", async () => {
+  it.each([false, true])("keeps autostart=%s until the current desktop app confirms it", async (autostart) => {
+    mountPage();
+    page = makePage(`${PAGE}?setup=1`, "prompt", document);
+    const first = socket();
+    const box = document.querySelector<HTMLInputElement>("#consent-autostart")!;
+    const button = document.querySelector<HTMLButtonElement>("#consent-button")!;
+    box.checked = autostart;
+    button.click();
+    button.click();
+    expect(button.disabled && box.disabled).toBe(true);
+    expect(document.getElementById("consent-status")?.textContent).toBe(translate("speech_consent_saving", "ja"));
+    first.open();
+    first.receive(SAVED);
+    first.receive({ type: "hello" });
+    expect(first.ofType("consent")).toEqual([]);
+    expect(page.step).toBe("consent");
+    first.receive(HELLO);
+    first.receive(HELLO);
+    await page.consent();
+    const choice = [{ type: "consent", autostart }];
+    expect(first.ofType("consent")).toEqual(choice);
+    first.receive({ type: "consent-saved", ok: "true" });
+    first.receive({ type: "start" });
+    await flush(vi, SETUP_CLOSE_MS * 2);
+    expect(page.offscreen.sessionId).toBeNull();
+    expect(first.ofType("page-state").some((m) => m.consented)).toBe(false);
+    expect(document.getElementById("ready-step")?.hidden).toBe(true);
+    expect(closed).toBe(0);
+
+    first.drop();
+    await flush(vi, RETRY_FIRST_MS);
+    const next = await connected();
+    expect(next.ofType("consent")).toEqual(choice);
+    first.open(); // A queued event from the old socket must not complete the new request.
+    first.receive(SAVED);
+    expect(page.step).toBe("consent");
+    next.receive(SAVED);
+    next.receive(SAVED);
+    await page.consent();
+    expect(next.ofType("consent")).toEqual(choice);
+    expect(next.ofType("page-state").at(-1)).toMatchObject({ consented: true, micGranted: false });
+    expect(page.step).toBe("ready");
+    await flush(vi, SETUP_CLOSE_MS);
+    expect(closed).toBe(1);
+    expect(getUserMedia).not.toHaveBeenCalled();
+  });
+
+  it("lets the user retry a failed save or a lost reply without changing the choice", async () => {
+    mountPage();
+    page = makePage(`${PAGE}?setup=1`, "granted", document);
+    const s = await connected();
+    const box = document.querySelector<HTMLInputElement>("#consent-autostart")!;
+    const button = document.querySelector<HTMLButtonElement>("#consent-button")!;
+    s.receive(SAVED);
+    box.checked = false;
+    button.click();
+    s.receive({ type: "consent-saved", ok: false });
+    s.receive(SAVED);
+    expect(box.disabled).toBe(false);
+    for (let attempts = 1; attempts <= 2; attempts++) {
+      await flush(vi, 15_000);
+      expect(s.ofType("consent")).toHaveLength(attempts);
+      expect(page.step).toBe("consent");
+      expect(closed).toBe(0);
+      expect(box.checked).toBe(false);
+      expect(button.disabled).toBe(false);
+      expect(document.getElementById("consent-status")?.textContent).toBe(translate("speech_consent_retry", "ja"));
+      button.click();
+      button.click();
+    }
+    expect(s.ofType("consent").map((m) => m.autostart)).toEqual([false, false, false]);
+    s.receive({ type: "consent-saved", ok: false }); // One of the two outstanding writes failed.
+    expect(box.disabled).toBe(true);
+    s.receive(SAVED);
+    expect(page.step).toBe("ready");
+  });
+
+  it("does not trust a consent query parameter or a reply to a failed send", async () => {
+    const base = "http://127.0.0.1:1/b/synthetic/";
+    page = createSpeechPage({
+      href: base + "speech?setup=1&consent=1",
+      sessionKey: "synthetic-key",
+      doc: null,
+      connect: (url) => new FakeSocket(url),
+      queryMicrophone: () => new Promise<string>(() => undefined),
+      getUserMedia,
+      closeWindow: () => { closed += 1; },
+      createRecognizer: () => ({ on: () => () => undefined, getRecognitionId: () => 0 }) as never,
+    });
+    const s = await connected();
+    vi.spyOn(s, "send").mockImplementationOnce(() => { throw new Error("closed"); });
+    await page.consent();
+    s.receive(SAVED);
+    expect(page.step).toBe("consent");
+    s.drop();
+    await flush(vi, RETRY_FIRST_MS);
+    const next = await connected();
+    expect(next.url).toBe("ws://127.0.0.1:1/b/synthetic/ws?session=synthetic-key");
+    expect(next.ofType("consent")).toEqual([{ type: "consent", autostart: true }]);
+    next.receive(SAVED);
+    await flush(vi, SETUP_CLOSE_MS);
+    expect(closed).toBe(1); // Setup does not need to wait for the microphone query.
+    expect(next.ofType("page-state")).toEqual([]);
+  });
+
+  it("a window that stays waits for the save, then for a microphone click", async () => {
     mountPage();
     page = makePage(`${PAGE}?stay=1`, "prompt", document);
     const s = await connected();
@@ -343,10 +458,26 @@ describe("first run", () => {
     await flush(vi);
     // Starting at sign-in is ticked unless the user unticks it.
     expect(s.ofType("consent")).toEqual([{ type: "consent", autostart: true }]);
+    expect(page.step).toBe("consent");
+    await page.requestMicrophone();
+    s.receive(SAVED);
+    await flush(vi);
+    expect(page.step).toBe("microphone");
+    s.receive({ type: "start" });
+    expect(page.offscreen.sessionId).toBeNull();
+    expect(getUserMedia).not.toHaveBeenCalled();
+    document.getElementById("microphone-button")?.click();
+    await flush(vi, SETUP_CLOSE_MS);
+    expect(getUserMedia).toHaveBeenCalledOnce();
+    expect(closed).toBe(0);
     expect(s.ofType("page-state").at(-1)).toEqual({ type: "page-state", consented: true, micGranted: true });
     expect(page.step).toBe("ready");
     expect(document.getElementById("ready-step")?.hidden).toBe(false);
     expect(document.getElementById("consent-step")?.hidden).toBe(true);
+    s.drop();
+    await flush(vi, RETRY_FIRST_MS);
+    expect((await connected()).ofType("consent")).toEqual([]);
+    expect(getUserMedia).toHaveBeenCalledOnce();
   });
 
   it("the consent step asks to start vtype at sign-in, ticked, and an unticked box goes with consent", async () => {
@@ -379,11 +510,24 @@ describe("first run", () => {
 });
 
 describe("the window", () => {
-  it("the first-run window closes itself once the user agreed (the microphone is the desktop app's job)", async () => {
-    page = makePage(`${PAGE}?setup=1`, "prompt");
-    await connected();
+  it("an off-screen page missing consent only closes for the visible setup", async () => {
+    page = makePage(PAGE, "prompt");
     await page.consent();
-    await flush(vi);
+    const s = await connected();
+    await flush(vi, 500);
+    expect(s.ofType("consent")).toEqual([]);
+    expect(s.ofType("page-state").at(-1)).toMatchObject({ consented: false });
+    expect(closed).toBe(1);
+  });
+
+  it("the first-run window closes only after the desktop app saved consent", async () => {
+    page = makePage(`${PAGE}?setup=1`, "prompt");
+    const s = await connected();
+    await page.consent();
+    await flush(vi, SETUP_CLOSE_MS);
+    expect(page.step).toBe("consent");
+    expect(closed).toBe(0);
+    s.receive(SAVED);
     expect(page.step).toBe("ready");
     expect(closed).toBe(0);
     await flush(vi, SETUP_CLOSE_MS);

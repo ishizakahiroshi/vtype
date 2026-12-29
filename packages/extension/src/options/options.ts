@@ -1,28 +1,21 @@
 // Settings page (C7e), registered as `options_ui` in the manifest.
 //
-// It has one setting: what starts a recording. Written to chrome.storage.sync, which every
-// open page is already listening to (shared/settings.ts), so a change takes effect at once
-// without reloading anything.
+// Open pages follow storage changes (shared/settings.ts). Show the actual recording
+// trigger even after a failed write, since hover mode can start the mic without a click.
 //
-// C9 adds the list of sites vtype stays off on. It is the one part of this page that is a
-// list rather than a choice, so it is also the one part that is rendered from what is stored
-// rather than only ticked: the entry that goes in is what the user typed, put into the shape
+// Render excluded sites from storage. Each entry is normalized into the shape
 // the content script matches on (`https://example.com` or `*.example.com`).
 //
 // Built and worded like the permission page (src/permission/): one classic bundle, an HTML
 // page with empty elements, and the text filled in here from the browser's language.
 // The text itself lives in `_locales/` (one file per language) and is read through shared/i18n.
 
-import { isInputMode, type InputMode } from "vtype-core";
+import { isInputMode, type InputMode, type ReplacementRule } from "vtype-core";
 import { renderAbout } from "../shared/about";
 import { pageLang, translator } from "../shared/i18n";
 import { bugReportUrl, describeBrowser, describeOs } from "../shared/report";
 import { clearDiagLog, formatDiagLog, readDiagLog, watchDiagLog, type DiagEntry } from "../shared/diagnostics";
 import {
-  DEFAULT_INPUT_MODE,
-  DEFAULT_MIC_DISPLAY,
-  DEFAULT_REMOVE_JAPANESE_SPACES,
-  DEFAULT_TRIGGER,
   clearOffsets,
   extensionStorage,
   isMicDisplay,
@@ -33,10 +26,15 @@ import {
   readInputMode,
   readMicDisplay,
   readRemoveJapaneseSpaces,
-  readReplacements,
-  readTrigger,
+  readStoredReplacements,
+  readStoredTrigger,
+  watchDiagnostics,
   watchExcludedSites,
   watchInputMode,
+  watchMicDisplay,
+  watchRemoveJapaneseSpaces,
+  watchReplacements,
+  watchTrigger,
   withExcluded,
   withoutExclusionEntry,
   writeDiagnostics,
@@ -54,7 +52,7 @@ import {
 
 export interface OptionsPageOptions {
   doc?: Document;
-  /** chrome.storage by default; null shows the default and cannot save. */
+  /** chrome.storage by default; null means the saved trigger is unknown and settings cannot be saved. */
   storage?: StorageView | null;
   language?: string;
   /** Opens a web page in a new tab. Default: window.open. */
@@ -80,7 +78,7 @@ export {
   parseReplacementText,
   type ParsedReplacements,
 } from "../shared/replacement-text";
-import { formatReplacementText, parseReplacementText } from "../shared/replacement-text";
+import { formatReplacementText, parseReplacementText, replacementError } from "../shared/replacement-text";
 
 function setText(doc: Document, id: string, text: string, className?: string): void {
   const el = doc.getElementById(id);
@@ -125,44 +123,99 @@ export function initOptionsPage(options: OptionsPageOptions = {}): void {
     return ids.map((id) => doc.getElementById(id)).filter((el): el is HTMLInputElement => el instanceof HTMLInputElement);
   }
 
-  /** One group of radios: show what is stored, store what is chosen, own the status line. */
+  type Watch<T> = (s: StorageView | null, onChange: (value: T) => void) => void;
+
+  /** A change event is newer than an outstanding read, even on the page that wrote it. */
+  function wireSetting<T>(
+    read: (s: StorageView | null) => Promise<T | null>,
+    write: (s: StorageView | null, value: T) => Promise<boolean>,
+    watch: Watch<T>,
+    show: (value: T | null) => void,
+    trigger = false,
+  ): (value: T) => Promise<void> {
+    let revision = 0;
+    let saved: T | null = null;
+    const display = (value: T | null, failed = false): void => {
+      saved = value;
+      show(value);
+      if (trigger) {
+        const previous = doc.getElementById("trigger-status")?.textContent;
+        let warning = "";
+        if (value === null) warning = t("optionsTriggerUnknown");
+        else if (failed) {
+          const mode = value === "hover" ? t("optionsHoverLabel") : t("optionsClickLabel");
+          warning = t("optionsTriggerSaveFailed", { mode });
+        }
+        setText(doc, "trigger-status", warning);
+        if (warning) setText(doc, "status", warning, "err");
+        else if (previous && previous === doc.getElementById("status")?.textContent) setText(doc, "status", "", "");
+      } else if (failed) {
+        setText(doc, "status", t("optionsFailed"), "err");
+      }
+    };
+    show(null);
+    watch(storage, (value) => {
+      revision++;
+      display(value);
+    });
+    void read(storage).then((value) => {
+      if (revision === 0) display(value);
+    });
+    return async (wanted) => {
+      const start = ++revision;
+      // Do not suggest that hovering has stopped recording while the write is pending.
+      show(saved);
+      const ok = await write(storage, wanted);
+      const result = start === revision ? await read(storage) : saved;
+      const actual = start === revision ? result : saved;
+      const confirmed = ok && actual === wanted;
+      display(actual, !confirmed);
+      if (confirmed) setText(doc, "status", t("optionsSaved"), "ok");
+    };
+  }
+
   function wireChoice<T extends string>(
     ids: readonly string[],
-    fallback: T,
     isValue: (v: unknown) => v is T,
-    read: (s: StorageView | null) => Promise<T>,
+    read: (s: StorageView | null) => Promise<T | null>,
     write: (s: StorageView | null, v: T) => Promise<boolean>,
+    watch: Watch<T>,
   ): void {
     const radios = radioGroup(ids);
-    const show = (value: T): void => {
-      for (const radio of radios) radio.checked = radio.value === value;
-    };
-    // The stored value decides what is ticked; an unreadable store shows the default.
-    show(fallback);
-    void read(storage).then(show);
+    if (!radios.length) return;
+    const choose = wireSetting(read, write, watch, (value) => {
+      for (const radio of radios) {
+        radio.checked = radio.value === value;
+        const hint = doc.getElementById(`${radio.id}-hint`);
+        if (hint) hint.hidden = !radio.checked;
+      }
+    }, ids.includes("click"));
     for (const radio of radios) {
       radio.addEventListener("change", () => {
-        if (!radio.checked || !isValue(radio.value)) return;
-        void write(storage, radio.value).then((ok) => {
-          if (ok) {
-            setText(doc, "status", t("optionsSaved"), "ok");
-            return;
-          }
-          // Nothing was stored, so the page must not claim a setting the extension has not got.
-          setText(doc, "status", t("optionsFailed"), "err");
-          show(fallback);
-        });
+        if (radio.checked && isValue(radio.value)) void choose(radio.value);
       });
     }
   }
 
-  wireChoice<TriggerMode>(["click", "hover"], DEFAULT_TRIGGER, isTriggerMode, readTrigger, writeTrigger);
+  function wireCheckbox(
+    id: string,
+    read: (s: StorageView | null) => Promise<boolean>,
+    write: (s: StorageView | null, v: boolean) => Promise<boolean>,
+    watch: Watch<boolean>,
+  ): void {
+    const box = doc.getElementById(id);
+    if (!(box instanceof HTMLInputElement)) return;
+    const choose = wireSetting(read, write, watch, (on) => { box.checked = on === true; });
+    box.addEventListener("change", () => void choose(box.checked));
+  }
+
+  wireChoice<TriggerMode>(["click", "hover"], isTriggerMode, readStoredTrigger, writeTrigger, watchTrigger);
   wireChoice<MicDisplay>(
     ["display-all", "display-hover"],
-    DEFAULT_MIC_DISPLAY,
     isMicDisplay,
     readMicDisplay,
     writeMicDisplay,
+    watchMicDisplay,
   );
 
   // ---- input mode and replacement table (native plan C2) ---------------------------------
@@ -180,67 +233,73 @@ export function initOptionsPage(options: OptionsPageOptions = {}): void {
   setText(doc, "repl-save", t("optionsReplSave"));
 
   const modeIds = ["mode-normal", "mode-en", "mode-kana"];
-  wireChoice<InputMode>(modeIds, DEFAULT_INPUT_MODE, isInputMode, readInputMode, writeInputMode);
-  // Another open settings page may switch it; follow it while the page is open.
-  watchInputMode(storage, (mode) => {
-    for (const radio of radioGroup(modeIds)) radio.checked = radio.value === mode;
-  });
+  wireChoice<InputMode>(modeIds, isInputMode, readInputMode, writeInputMode, watchInputMode);
 
   // Japanese spaces (Issue #5): on unless the user switched it off. Takes effect from the next
   // recording, like the mode.
   setText(doc, "ja-spaces-label", t("optionsJaSpacesLabel"));
   setText(doc, "ja-spaces-hint", t("optionsJaSpacesHint"));
-  const jaSpaces = doc.getElementById("ja-spaces");
-  if (jaSpaces instanceof HTMLInputElement) {
-    jaSpaces.checked = DEFAULT_REMOVE_JAPANESE_SPACES;
-    void readRemoveJapaneseSpaces(storage).then((on) => {
-      jaSpaces.checked = on;
-    });
-    jaSpaces.addEventListener("change", () => {
-      const wanted = jaSpaces.checked;
-      void writeRemoveJapaneseSpaces(storage, wanted).then((ok) => {
-        if (ok) {
-          setText(doc, "status", t("optionsSaved"), "ok");
-          return;
-        }
-        // Nothing was stored, so the page must not claim a setting the extension has not got.
-        setText(doc, "status", t("optionsFailed"), "err");
-        jaSpaces.checked = !wanted;
-      });
-    });
-  }
+  wireCheckbox("ja-spaces", readRemoveJapaneseSpaces, writeRemoveJapaneseSpaces, watchRemoveJapaneseSpaces);
 
   const replText = doc.getElementById("repl-text");
   const replBad = doc.getElementById("repl-bad");
-
-  function showRuleCount(count: number): void {
-    setText(doc, "repl-count", t("optionsReplCount", { count }));
-  }
-
-  function showBadLines(lines: readonly number[]): void {
-    if (replBad === null) return;
-    replBad.textContent = lines.length === 0 ? "" : t("optionsReplBadLines", { lines: lines.join(", ") });
-    replBad.hidden = lines.length === 0;
-  }
-
-  if (replText instanceof HTMLTextAreaElement) {
+  const replSave = doc.getElementById("repl-save");
+  if (replText instanceof HTMLTextAreaElement && replSave instanceof HTMLButtonElement) {
     replText.placeholder = t("optionsReplPlaceholder");
-    showRuleCount(0);
-    void readReplacements(storage).then((rules) => {
-      replText.value = formatReplacementText(rules);
-      showRuleCount(rules.length);
+    let savedText: string | null = null;
+    let cleanText = "";
+    let revision = 0;
+    const showRules = (rules: ReplacementRule[]): void => {
+      revision++;
+      const next = formatReplacementText(rules);
+      if (savedText === next) return;
+      // Never replace edits during a save, even if the user typed the previous text again.
+      if (!replSave.disabled && replText.value === cleanText && cleanText !== next) replText.value = next;
+      savedText = next;
+      cleanText = next;
+      setText(doc, "repl-count", t("optionsReplCount", { count: rules.length }));
+    };
+    watchReplacements(storage, showRules);
+    void readStoredReplacements(storage).then((rules) => {
+      if (revision === 0 && rules !== null) showRules(rules);
     });
-    doc.getElementById("repl-save")?.addEventListener("click", () => {
-      const parsed = parseReplacementText(replText.value);
-      showBadLines(parsed.badLines);
-      void writeReplacements(storage, parsed.rules).then((ok) => {
-        if (!ok) {
-          setText(doc, "status", t("optionsFailed"), "err");
-          return;
-        }
-        showRuleCount(parsed.rules.length);
-        setText(doc, "status", parsed.truncated ? t("optionsReplTruncated") : t("optionsSaved"), "ok");
-      });
+
+    const feedback = (message: string, invalid = false): void => {
+      if (invalid) replText.setAttribute("aria-invalid", "true");
+      else replText.removeAttribute("aria-invalid");
+      if (replBad) {
+        replBad.textContent = message;
+        replBad.hidden = !message;
+      }
+      if (message) setText(doc, "status", t("optionsReplNotSaved"), "err");
+    };
+    replText.addEventListener("input", () => {
+      feedback("");
+      const status = doc.getElementById("status")?.textContent;
+      if (status === t("optionsSaved") || status === t("optionsReplNotSaved")) setText(doc, "status", "", "");
+    });
+    replSave.addEventListener("click", async () => {
+      const draft = replText.value;
+      const parsed = parseReplacementText(draft);
+      const issue = replacementError(parsed, t);
+      if (issue) return feedback(issue, true);
+      const { rules } = parsed;
+      if (savedText === null) return feedback(t("optionsReplNotSaved"));
+
+      feedback("");
+      const start = revision;
+      replSave.disabled = true;
+      const ok = await writeReplacements(storage, rules);
+      if (ok && start === revision) {
+        const actual = await readStoredReplacements(storage);
+        if (actual && start === revision) showRules(actual);
+      }
+      replSave.disabled = false;
+      if (!ok || savedText !== formatReplacementText(rules)) return feedback(t("optionsReplNotSaved"));
+      if (replText.value === draft) {
+        cleanText = draft;
+        setText(doc, "status", t("optionsSaved"), "ok");
+      }
     });
   }
 
@@ -313,7 +372,6 @@ export function initOptionsPage(options: OptionsPageOptions = {}): void {
   // The log is written by the background and read here. It holds no transcript, so showing it
   // in full is safe; "copy" exists because the point of the log is to be handed to someone.
 
-  const diagToggle = doc.getElementById("diag");
   const diagLog = doc.getElementById("diag-log");
   const diagEmpty = doc.getElementById("diag-empty");
   let diagText = "";
@@ -334,23 +392,7 @@ export function initOptionsPage(options: OptionsPageOptions = {}): void {
   // A recording happens on another tab, so the page has to follow the log rather than read it once.
   watchDiagLog(storage, renderDiag);
 
-  if (diagToggle instanceof HTMLInputElement) {
-    void readDiagnostics(storage).then((on) => {
-      diagToggle.checked = on;
-    });
-    diagToggle.addEventListener("change", () => {
-      const wanted = diagToggle.checked;
-      void writeDiagnostics(storage, wanted).then((ok) => {
-        if (ok) {
-          setText(doc, "status", t("optionsSaved"), "ok");
-          return;
-        }
-        // Nothing was stored, so the page must not claim a setting the extension has not got.
-        setText(doc, "status", t("optionsFailed"), "err");
-        diagToggle.checked = !wanted;
-      });
-    });
-  }
+  wireCheckbox("diag", readDiagnostics, writeDiagnostics, watchDiagnostics);
 
   doc.getElementById("diag-copy")?.addEventListener("click", () => {
     const clipboard = (doc.defaultView?.navigator as { clipboard?: { writeText(t: string): Promise<void> } } | undefined)

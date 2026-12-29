@@ -37,9 +37,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::beside_field::{follow_position, home_position, keep_on_screen, Anchor, BESIDE_SIZE};
-use crate::i18n::t;
 use crate::icon_draw::{draw_floating, draw_icon, draw_kept, draw_rounded_panel, to_premultiplied_bgra};
-use crate::kept_bubble::{self, Area, KeptButton, Layout, CAPTION_WIDTH, TEXT_LINES, TEXT_WIDTH};
+use crate::kept_bubble::{self, Area, KeptButton, KeptView, Layout, CAPTION_WIDTH, TEXT_LINES, TEXT_WIDTH};
 use crate::overlay_logic::{
     bubble_position, button_at, button_shown, fits, part_at, resized_position, resolve_position, scaled_size, tail,
     Gesture, MicButton, MicPart, Press, WheelSteps, SCALE_DEFAULT,
@@ -757,10 +756,10 @@ impl Overlay {
     }
 
     /// The kept words' bubble (plan C11) above the mic, with its buttons.
-    pub fn show_kept(&mut self, words: &str) {
+    pub fn show_kept(&mut self, kept: &KeptView) {
         let scale = scale_for(self.icon.hwnd.get());
-        let labels = [t("native_keptCaption"), t("native_keptCopy"), t("native_keptInsert")];
-        let (layout, width, height, bgra) = render_kept(words, [&labels[0], &labels[1], &labels[2]], scale);
+        let labels = kept.labels();
+        let (layout, width, height, bgra) = render_kept(&kept.text, [&labels[0], &labels[1], &labels[2]], scale);
         let (areas, primary) = work_areas();
         let gap = (8.0 * scale) as i32;
         let (x, y) = bubble_position(self.icon.pos.get(), self.icon.size.get(), (width, height), gap, &areas, primary);
@@ -850,6 +849,7 @@ unsafe fn draw_text(dc: HDC, font: HFONT, text: &str, mut rect: RECT, flags: DRA
 /// its premultiplied BGRA. `labels` are the caption and the two buttons'.
 fn render_kept(words: &str, labels: [&str; 3], scale: f32) -> (Layout, i32, i32, Vec<u8>) {
     let [caption, copy, insert] = labels;
+    let insert_visible = !insert.is_empty();
     let px = |units: f32| (units * scale).round() as i32;
     let unit = |pixels: i32| pixels as f32 / scale;
     unsafe {
@@ -872,9 +872,13 @@ fn render_kept(words: &str, labels: [&str; 3], scale: f32) -> (Layout, i32, i32,
             shown = tail(words, limit);
         };
         let (copy_width, _) = measure(dc, button_font, copy, None);
-        let (insert_width, _) = measure(dc, button_font, insert, None);
-        let layout =
-            kept_bubble::layout(unit(caption_height), unit(words_height), unit(copy_width), unit(insert_width));
+        let (insert_width, _) = if insert_visible { measure(dc, button_font, insert, None) } else { (0, 0) };
+        let layout = kept_bubble::layout(
+            unit(caption_height),
+            unit(words_height),
+            unit(copy_width),
+            insert_visible.then(|| unit(insert_width)),
+        );
 
         let panel = draw_kept(&layout, scale);
         let (width, height) = (panel.width() as i32, panel.height() as i32);
@@ -902,7 +906,9 @@ fn render_kept(words: &str, labels: [&str; 3], scale: f32) -> (Layout, i32, i32,
             draw_text(dc, caption_font, caption, rect(layout.caption), WRAPPED, kept_bubble::CAPTION_COLOR);
             draw_text(dc, words_font, &shown, rect(layout.text), WRAPPED, kept_bubble::TEXT_COLOR);
             draw_text(dc, button_font, copy, rect(layout.copy), CENTRED, kept_bubble::COPY_LABEL_COLOR);
-            draw_text(dc, button_font, insert, rect(layout.insert), CENTRED, kept_bubble::INSERT_LABEL_COLOR);
+            if insert_visible {
+                draw_text(dc, button_font, insert, rect(layout.insert), CENTRED, kept_bubble::INSERT_LABEL_COLOR);
+            }
             GdiFlush();
             // GDI writes alpha 0 where it draws; the body is opaque, so give it back.
             for (i, a) in alpha.iter().enumerate() {
@@ -1086,8 +1092,8 @@ mod tests {
     }
 
     /// Draws the kept words' bubble into a PNG to look at: `VTYPE_KEPT_PNG=<path> cargo test --
-    /// --ignored kept_bubble_png`. Japanese at 150 % above English at 100 %, each on a grey
-    /// backdrop so the rounded corners show.
+    /// --ignored kept_bubble_png`. Normal and copy-only controls in Japanese at 150 % and
+    /// English at 100 %, each on a grey backdrop so the rounded corners show.
     #[test]
     #[ignore]
     fn kept_bubble_png() {
@@ -1095,11 +1101,18 @@ mod tests {
         let labels = |lang| ["native_keptCaption", "native_keptCopy", "native_keptInsert"].map(|key| lookup(lang, key));
         let ja = labels(Lang::Ja);
         let en = labels(Lang::En);
+        let review = |lang| ["native_keptCheckField", "native_keptCopyAll"].map(|key| lookup(lang, key));
+        let check_ja = review(Lang::Ja);
+        let check_en = review(Lang::En);
         let words = "明日の会議は 10 時からに変更になりました。資料は前日までに共有します。よろしくお願いします。";
         let bubbles = [
             render_kept(words, [&ja[0], &ja[1], &ja[2]], 1.5),
             render_kept("Please send me the latest version of the slides.", [&en[0], &en[1], &en[2]], 1.0),
+            render_kept(words, [&check_ja[0], &check_ja[1], ""], 1.5),
+            render_kept("Please send me the latest version of the slides.", [&check_en[0], &check_en[1], ""], 1.0),
         ];
+        assert!(bubbles[..2].iter().all(|b| b.0.insert.width > 0.0));
+        assert!(bubbles[2..].iter().all(|b| b.0.insert.width == 0.0));
         let margin = 16;
         let width = bubbles.iter().map(|b| b.1).max().unwrap() + margin * 2;
         let height = bubbles.iter().map(|b| b.2 + margin).sum::<i32>() + margin;

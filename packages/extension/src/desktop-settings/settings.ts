@@ -28,7 +28,7 @@ import { isInputMode, type InputMode } from "vtype-core";
 import { renderAbout, type AboutLink } from "../shared/about";
 import { pageLang, translator } from "../shared/i18n";
 import { isNativeConfig, type NativeConfig } from "../shared/native-messages";
-import { formatReplacementText, parseReplacementText } from "../shared/replacement-text";
+import { formatReplacementText, parseReplacementText, replacementError } from "../shared/replacement-text";
 
 type Fetch = (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => Promise<{
   ok: boolean;
@@ -64,6 +64,9 @@ export interface SettingsChannel {
   addEventListener(type: "message", listener: (event: { data: unknown }) => void): void;
 }
 
+type TemplateSelection = [number, number, HTMLTextAreaElement["selectionDirection"]];
+type TemplateDraft = { original: string; text: string; selection?: TemplateSelection };
+
 /** What a settings window holds unsaved, for the newer window that takes over. */
 export interface SettingsDraft {
   replacements?: string;
@@ -72,8 +75,9 @@ export interface SettingsDraft {
   /** Start vtype at sign-in, when the checkbox was changed. */
   autostart?: boolean;
   newTemplate?: string;
-  /** A template being edited: the saved text (to find it again) and the text now. */
-  editing?: { original: string; text: string };
+  newSelection?: TemplateSelection;
+  editing?: TemplateDraft;
+  otherEdits?: TemplateDraft[];
 }
 
 /** The form's fields for the desktop app's own settings (saved with its button). */
@@ -94,6 +98,8 @@ function isChannelMessage(data: unknown, channelKey?: string): data is ChannelMe
 interface PageBootstrap {
   sessionKey?: unknown;
   settingsChannel?: unknown;
+  /** Supplied only when the desktop app knows its own Linux display session. */
+  isWayland?: unknown;
 }
 
 function bootstrap(): PageBootstrap {
@@ -111,11 +117,20 @@ export interface SettingsPage {
 export const MAX_TEMPLATES = 100;
 export const MAX_TEMPLATE_CHARS = 8000;
 
+/** Match Rust's str::trim, including U+0085 and excluding U+FEFF. */
+function trimTemplate(text: string): string {
+  let start = 0;
+  let end = text.length;
+  while (start < end && /\p{White_Space}/u.test(text[start]!)) start++;
+  while (start < end && /\p{White_Space}/u.test(text[end - 1]!)) end--;
+  return text.slice(start, end);
+}
+
 /** Trimmed, non-empty, cut to length, no duplicates, at most `MAX_TEMPLATES` (as config.rs). */
 export function normalizeTemplates(items: readonly string[]): string[] {
   const out: string[] = [];
   for (const item of items) {
-    const text = [...item.trim()].slice(0, MAX_TEMPLATE_CHARS).join("").trimEnd();
+    const text = trimTemplate([...trimTemplate(item)].slice(0, MAX_TEMPLATE_CHARS).join(""));
     if (text !== "" && !out.includes(text) && out.length < MAX_TEMPLATES) out.push(text);
   }
   return out;
@@ -226,9 +241,14 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
   const scaleHint = t("settings_iconScaleHint", { min: ICON_SCALE_MIN, max: ICON_SCALE_MAX });
   setText("nc-icon-scale-hint", scaleHint);
   setText("nc-inject-label", t("optionsNativeInject"));
-  setText("nc-inject-auto", t("optionsNativeInjectAuto"));
+  setText("nc-inject-auto", t("settings_injectAuto"));
   setText("nc-inject-type", t("optionsNativeInjectType"));
-  setText("nc-inject-paste", t("optionsNativeInjectPaste"));
+  setText("nc-inject-paste", t("settings_injectPaste"));
+  doc.getElementById("nc-inject-paste")?.setAttribute("title", t("optionsNativeInjectPaste"));
+  setText("nc-inject-hint", t("settings_injectHint", { typeFirst: t("optionsNativeInjectAuto") }));
+  // The browser's platform cannot distinguish X11 from Wayland. Only the app can.
+  const injectChoice = el("nc-inject", HTMLSelectElement);
+  if (injectChoice !== null) injectChoice.disabled = boot.isWayland === true;
   setText("nc-terminal-newlines-label", t("settings_terminalNewlines"));
   setText("nc-terminal-newlines-block", t("settings_terminalNewlinesBlock"));
   setText("nc-terminal-newlines-allow", t("settings_terminalNewlinesAllow"));
@@ -260,8 +280,23 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
   setText("tpl-add", t("settings_templatesAdd"));
   const tplNew = el("tpl-new", HTMLTextAreaElement);
   if (tplNew !== null) tplNew.placeholder = t("settings_templatesPlaceholder");
-  /** The template being edited (its index), kept across a re-render. */
-  let editing: number | null = null;
+  // The saved text identifies a row even after a move. Reuse each textarea so switching
+  // rows also keeps its selection, scroll position and undo history.
+  let editing: string | null = null;
+  const editors = new Map<string, { original: string; area: HTMLTextAreaElement; pending: number }>();
+
+  function editorFor(original: string) {
+    const existing = editors.get(original);
+    if (existing) return existing;
+    const area = doc.createElement("textarea");
+    area.className = "tpl-edit";
+    area.rows = Math.min(8, Math.max(2, original.split("\n").length));
+    area.value = original;
+    area.setAttribute("aria-label", t("settings_templatesEdit"));
+    const edit = { original, area, pending: 0 };
+    editors.set(original, edit);
+    return edit;
+  }
 
   function templates(): string[] {
     return [...(config?.templates ?? [])];
@@ -272,9 +307,35 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
    * without telling this page, so the change is made to the list as it is when saving, and
    * finds its template by text, not by where this page shows it.
    */
-  function saveTemplates(change: (list: string[]) => string[], done: string): Promise<boolean> {
+  function saveTemplates(change: (list: string[]) => string[] | string, done: string): Promise<boolean> {
     if (config === null) return Promise.resolve(false);
-    return save((base) => ({ ...base, templates: normalizeTemplates(change([...(base.templates ?? [])])) }), done);
+    const preview = change(templates());
+    if (typeof preview === "string") {
+      reportFailure(preview);
+      return Promise.resolve(false);
+    }
+    // Check again after queued saves and on each retry. Never let config.rs silently
+    // shorten an edit, merge two rows or drop the last addition.
+    return save((base) => {
+      const next = change([...(base.templates ?? [])]);
+      return typeof next === "string" ? next : { ...base, templates: next };
+    }, done);
+  }
+
+  function saveTemplate(text: string, edit?: { original: string }): Promise<boolean> {
+    // Count Unicode scalar values like Rust's chars(), rejecting lone surrogates.
+    const invalid = !text || text.length > 2 * MAX_TEMPLATE_CHARS || /[\ud800-\udfff]/u.test(text);
+    if (invalid || [...text].length > MAX_TEMPLATE_CHARS) {
+      reportFailure(t("settings_templatesLength", { max: MAX_TEMPLATE_CHARS }));
+      return Promise.resolve(false);
+    }
+    return saveTemplates((list) => {
+      const at = edit ? list.indexOf(edit.original) : -1;
+      if (list.some((item, i) => i !== at && item === text)) return t("settings_templatesDuplicate");
+      if (list.length + (at < 0 ? 1 : 0) > MAX_TEMPLATES) return t("settings_templatesFull");
+      list[at < 0 ? list.length : at] = text;
+      return list;
+    }, t("optionsSaved"));
   }
 
   function button(label: string, onClick: () => void, quiet = true): HTMLButtonElement {
@@ -286,49 +347,65 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     return b;
   }
 
-  function renderTemplates(list: readonly string[]): void {
+  let rendered: readonly string[] | undefined;
+  function renderTemplates(list: readonly string[], force = false): void {
     const ol = doc.getElementById("tpl-list");
     if (ol === null) return;
+    // An unrelated save must not interrupt the focused editor (including IME composition).
+    if (!force && rendered?.length === list.length && list.every((text, i) => text === rendered?.[i])) return;
+    rendered = list;
+    const focused = doc.activeElement;
+    const rows = [...list];
+    for (const [original, { area, pending }] of editors) {
+      if (list.includes(original)) continue;
+      if (pending || area.value !== original) rows.push(original);
+      else {
+        editors.delete(original);
+        if (editing === original) editing = null;
+      }
+    }
     ol.replaceChildren();
-    list.forEach((text, i) => {
+    rows.forEach((text, i) => {
       const li = doc.createElement("li");
       const actions = doc.createElement("div");
       actions.className = "tpl-actions";
-      if (editing === i) {
-        const area = doc.createElement("textarea");
-        area.className = "tpl-edit";
-        area.rows = Math.min(8, Math.max(2, text.split("\n").length));
-        area.value = text;
-        area.setAttribute("aria-label", t("settings_templatesEdit"));
+      if (editing === text || i >= list.length) {
+        const edit = editorFor(text);
+        const { area } = edit;
+        if (i >= list.length) {
+          // Removed elsewhere: keep this draft separate from any new text already typed.
+          const hint = doc.createElement("p");
+          hint.className = "hint";
+          hint.textContent = t("settings_templatesMissing");
+          li.append(hint);
+        }
         li.append(area);
         actions.append(
           button(
             t("settings_templatesDone"),
             () => {
-              const edited = area.value;
-              editing = null;
-              void saveTemplates((list) => {
-                const at = list.indexOf(text);
-                // Gone meanwhile: the edited text is kept as a new template rather than lost.
-                if (at === -1) return [...list, edited];
-                list[at] = edited;
-                return list;
-              }, t("optionsSaved")).then((saved) => {
-                if (saved || editing !== null) return;
-                // Not saved: back to editing, with the text as it was typed.
-                const at = templates().indexOf(text);
-                if (at === -1) return;
-                editing = at;
-                renderTemplates(templates());
-                const area = editArea();
-                if (area !== null) area.value = edited;
+              const typed = area.value;
+              const next = trimTemplate(typed);
+              edit.pending++;
+              void saveTemplate(next, edit).then((saved) => {
+                edit.pending--;
+                if (!saved) return;
+                const previous = edit.original;
+                edit.original = next; // another queued edit must target the renamed template
+                if (editors.get(previous) !== edit) return;
+                editors.delete(previous);
+                const keep = edit.pending > 0 || area.value !== typed;
+                if (keep) editors.set(next, edit);
+                if (editing === previous) editing = keep ? next : null;
+                renderTemplates(templates(), true);
               });
             },
             false,
           ),
           button(t("settings_templatesCancel"), () => {
-            editing = null;
-            renderTemplates(templates());
+            editors.delete(text);
+            if (editing === text) editing = null;
+            renderTemplates(templates(), true);
           }),
         );
       } else {
@@ -336,35 +413,40 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
         body.className = "tpl-text";
         body.textContent = text;
         li.append(body);
+        // A preceding save may rename this row before a queued move or deletion runs.
+        const edit = editors.get(text);
         const move = (by: number) => () => {
           void saveTemplates((list) => {
-            const at = list.indexOf(text);
+            const current = edit?.original ?? text;
+            const at = list.indexOf(current);
             if (at === -1) return list;
             const to = Math.min(list.length - 1, Math.max(0, at + by));
             list.splice(at, 1);
-            list.splice(to, 0, text);
+            list.splice(to, 0, current);
             return list;
           }, t("optionsSaved"));
         };
         actions.append(
           button(t("settings_templatesEdit"), () => {
-            editing = i;
-            renderTemplates(templates());
+            editing = text;
+            renderTemplates(templates(), true);
+            editorFor(text).area.focus({ preventScroll: true });
           }),
         );
         if (i > 0) actions.append(button(t("settings_templatesUp"), move(-1)));
         if (i < list.length - 1) actions.append(button(t("settings_templatesDown"), move(1)));
         actions.append(
           button(t("settings_templatesDelete"), () => {
-            void saveTemplates((list) => list.filter((item) => item !== text), t("settings_templatesDeleted"));
+            void saveTemplates((list) => list.filter((item) => item !== (edit?.original ?? text)), t("settings_templatesDeleted"));
           }),
         );
       }
       li.append(actions);
       ol.append(li);
     });
+    if (focused instanceof HTMLTextAreaElement && ol.contains(focused)) focused.focus({ preventScroll: true });
     const empty = doc.getElementById("tpl-empty");
-    if (empty !== null) empty.hidden = list.length > 0;
+    if (empty !== null) empty.hidden = rows.length > 0;
     setText("tpl-count", t("settings_templatesCount", { count: list.length, max: MAX_TEMPLATES }));
   }
 
@@ -415,8 +497,7 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     if (visible !== null) visible.checked = c.icon.visible;
     const fullscreen = el("nc-icon-fullscreen", HTMLInputElement);
     if (fullscreen !== null) fullscreen.checked = c.icon.hideOnFullscreen;
-    const inject = el("nc-inject", HTMLSelectElement);
-    if (inject !== null) inject.value = c.inject;
+    if (injectChoice !== null) injectChoice.value = c.inject;
     const terminalNewlines = el("nc-terminal-newlines", HTMLSelectElement);
     if (terminalNewlines !== null) terminalNewlines.value = c.terminalNewlines ?? "block";
     const sendKey = el("nc-send-key", HTMLSelectElement);
@@ -437,6 +518,18 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
 
   /** What the last `fill` put into each field that has a save button; anything else in it is an edit. */
   const filled = new Map<string, string | boolean | null>();
+  // Returning to a field's last displayed value is an edit while another value is on its way.
+  const pendingFields = new Map<string, number>();
+
+  function nativeEdits(): Map<string, string | boolean> {
+    const edits = new Map<string, string | boolean>();
+    for (const id of NATIVE_FIELDS) {
+      if (id === "nc-inject" && injectChoice?.disabled) continue;
+      const value = fieldValue(id);
+      if (value !== null && (pendingFields.has(id) || value !== filled.get(id))) edits.set(id, value);
+    }
+    return edits;
+  }
 
   function fieldValue(id: string): string | boolean | null {
     const input = el(id, HTMLInputElement);
@@ -449,13 +542,9 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     if (input !== null && input.type === "checkbox" && typeof value === "boolean") input.checked = value;
     else if (typeof value === "string") {
       const field = input ?? el(id, HTMLSelectElement) ?? el(id, HTMLTextAreaElement);
-      if (field !== null) field.value = value;
+      if (field !== null && field.value !== value) field.value = value;
     }
   }
-
-  /** The text box of the template being edited. */
-  const editArea = (): HTMLTextAreaElement | null =>
-    doc.querySelector<HTMLTextAreaElement>("#tpl-list textarea.tpl-edit");
 
   /**
    * Shows `next` as the config, and keeps what the user edited and has not saved: many settings
@@ -467,33 +556,16 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     for (const [id, was] of filled) {
       const now = fieldValue(id);
       const before = submitted.has(id) ? submitted.get(id) : was;
-      if (now !== null && now !== before) edits.push([id, now]);
+      if (now !== null && (pendingFields.has(id) || now !== before)) edits.push([id, now]);
     }
-    const original = editing === null ? undefined : templates()[editing];
-    const text = editing === null ? undefined : editArea()?.value;
     config = next;
-    if (original !== undefined) {
-      // The list may have changed: the template is found again by its text.
-      const at = templates().indexOf(original);
-      editing = at === -1 ? null : at;
-      if (at === -1 && text !== undefined && text !== original && tplNew !== null && tplNew.value.trim() === "") {
-        tplNew.value = text; // gone meanwhile: the edited text is kept rather than lost
-      }
-    }
     fill(next);
     for (const [id, value] of edits) setField(id, value);
-    const area = editArea();
-    if (area !== null && text !== undefined) area.value = text;
   }
 
   /** Read only user-edited fields at submit time, then apply them to the latest config. */
-  function nativeChange(): (base: NativeConfig) => NativeConfig {
-    // Snapshot edits now. A focus refresh may have advanced config while the form
-    // still shows the values from its last fill. Compare against that last fill.
-    const edited = (id: string) => {
-      const value = fieldValue(id);
-      return value === filled.get(id) ? null : value;
-    };
+  function nativeChange(edits: ReadonlyMap<string, string | boolean>): (base: NativeConfig) => NativeConfig {
+    const edited = (id: string) => edits.get(id);
     const checked = (id: string) => {
       const value = edited(id);
       return typeof value === "boolean" ? value : undefined;
@@ -554,24 +626,34 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     return result;
   }
 
+  function reportFailure(message: string): void {
+    errorBarrier = saveSequence;
+    successfulAfterError = false;
+    latchedFailureMessage = message;
+    setText("status", message, "err");
+  }
+
   /**
    * Saves `change` made to the config as the desktop app has it now. The desktop app changes
    * the config itself while this page is open (the templates menu, the tray's mode, the mic's
    * size and place), so a change made to what this page read earlier would put those back.
-   * `fields` are the ones that hold what is being saved (see `show`).
+   * A change can reject the newly read config with a translated error before any write.
    */
   function save(
-    change: (base: NativeConfig) => NativeConfig,
+    change: (base: NativeConfig) => NativeConfig | string,
     done: string,
-    fields: readonly string[] = [],
+    submitted = new Map<string, string | boolean>(),
     startAtSignIn?: boolean,
     submittedSequence?: number,
   ): Promise<boolean> {
-    const submitted = new Map(fields.map((id) => [id, fieldValue(id)] as const));
     const sequence = submittedSequence ?? ++saveSequence;
+    if (startAtSignIn !== undefined) submitted.set("nc-autostart", startAtSignIn);
+    for (const id of submitted.keys()) pendingFields.set(id, sequence);
+    if (doc.getElementById("status")?.className === "ok") setText("status", "", "");
     savesPending++;
     return inOrder(async () => {
       let applied: unknown = null;
+      let confirmed = config;
       let failureMessage = t("settings_saveFailed");
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
@@ -580,11 +662,17 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
             failureMessage = t("settings_failed");
             break;
           }
+          confirmed = latest.config;
           if (latest.etag === null) break;
+          const next = change(latest.config);
+          if (typeof next === "string") {
+            failureMessage = next;
+            break;
+          }
           const res = await fetchJson(url, {
             method: "POST",
             headers: { "Content-Type": "application/json", "If-Match": latest.etag },
-            body: JSON.stringify(change(latest.config)),
+            body: JSON.stringify(next),
           });
           if (res.status === 412 && attempt === 0) continue;
           if (res.ok) applied = await res.json();
@@ -593,19 +681,26 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
         }
         break;
       }
+      const saved = isNativeConfig(applied) ? applied : null;
+      const switched = !saved || startAtSignIn === undefined || await saveAutostart(startAtSignIn);
       savesPending--;
-      if (!isNativeConfig(applied)) {
-        errorBarrier = Math.max(errorBarrier, saveSequence);
-        successfulAfterError = false;
-        latchedFailureMessage = failureMessage;
-        setText("status", failureMessage, "err");
+      for (const id of submitted.keys()) {
+        if (pendingFields.get(id) === sequence) pendingFields.delete(id);
+      }
+      const unchanged = !pendingFields.has("nc-autostart") && autostartBox?.checked === startAtSignIn;
+      if (startAtSignIn !== undefined && (!autostart?.canChange || unchanged)) fillAutostart();
+      if (!saved) {
+        reportFailure(failureMessage);
         // The form goes back to what is in effect; a table that was typed stays.
         submitted.delete("repl-text");
-        if (config !== null) show(config, submitted);
-        if (startAtSignIn !== undefined && autostartBox?.checked === startAtSignIn) fillAutostart();
+        if (confirmed !== null) show(confirmed, submitted);
         return false;
       }
-      show(applied, submitted);
+      show(saved, submitted);
+      if (!switched) {
+        reportFailure(t("settings_autostartFailed"));
+        return false;
+      }
       if (sequence > errorBarrier) successfulAfterError = true;
       if (savesPending === 0) {
         if (successfulAfterError) {
@@ -616,7 +711,6 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
           setText("status", latchedFailureMessage, "err");
         }
       }
-      if (startAtSignIn !== undefined) await saveAutostart(startAtSignIn);
       return true;
     });
   }
@@ -640,8 +734,9 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
   }
 
   /** Switches starting at sign-in when the checkbox was changed, and shows what the desktop app answers. */
-  async function saveAutostart(wanted: boolean): Promise<void> {
-    if (!autostart?.canChange || wanted === autostart.enabled) return;
+  async function saveAutostart(wanted: boolean): Promise<boolean> {
+    if (wanted === autostart?.enabled) return true;
+    if (!autostart?.canChange) return false;
     try {
       const res = await fetchJson(autostartUrl, {
         method: "POST",
@@ -652,11 +747,10 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
       if (!isAutostart(got)) throw new Error("not switched");
       autostart = got;
       // Windows may keep it as it was (the Microsoft Store build): shown as it is, and said so.
-      if (got.enabled !== wanted) throw new Error("not switched");
+      return got.enabled === wanted;
     } catch {
-      setText("status", t("settings_autostartFailed"), "err");
+      return false;
     }
-    if (!autostart.canChange || autostartBox?.checked === wanted) fillAutostart();
   }
 
   for (const radio of modeRadios()) {
@@ -674,39 +768,36 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     void save((base) => ({ ...base, removeJapaneseSpaces: on }), t("optionsSaved"));
   });
 
+  function showReplacementIssue(issue: string): void {
+    const bad = doc.getElementById("repl-bad");
+    if (bad !== null) {
+      bad.textContent = issue;
+      bad.hidden = !issue;
+    }
+    if (issue) replText?.setAttribute("aria-invalid", "true");
+    else replText?.removeAttribute("aria-invalid");
+  }
+  replText?.addEventListener("input", () => showReplacementIssue(""));
   doc.getElementById("repl-save")?.addEventListener("click", () => {
     if (replText === null || config === null) return;
     const parsed = parseReplacementText(replText.value);
-    const bad = doc.getElementById("repl-bad");
-    if (bad !== null) {
-      bad.textContent = parsed.badLines.length === 0 ? "" : t("optionsReplBadLines", { lines: parsed.badLines.join(", ") });
-      bad.hidden = parsed.badLines.length === 0;
-    }
-    // Lines that are not saved stay in the box: the message says which ones they are.
-    const all = parsed.badLines.length === 0 && !parsed.truncated;
+    const issue = replacementError(parsed, t);
+    showReplacementIssue(issue);
+    if (issue) return reportFailure(t("optionsReplNotSaved"));
     void save(
       (base) => ({ ...base, replacements: parsed.rules }),
-      parsed.truncated ? t("optionsReplTruncated") : t("optionsSaved"),
-      all ? ["repl-text"] : [],
+      t("optionsSaved"),
+      new Map([["repl-text", replText.value]]),
     );
   });
 
+  let addition = 0;
   doc.getElementById("tpl-add")?.addEventListener("click", () => {
     if (tplNew === null || config === null) return;
-    const text = normalizeTemplates([tplNew.value])[0];
-    if (text === undefined) return;
-    const list = templates();
-    if (list.includes(text)) {
-      setText("status", t("settings_templatesDuplicate"), "err");
-      return;
-    }
-    if (list.length >= MAX_TEMPLATES) {
-      setText("status", t("settings_templatesFull"), "err");
-      return;
-    }
-    tplNew.value = "";
-    void saveTemplates((now) => [...now, text], t("optionsSaved")).then((saved) => {
-      if (!saved && tplNew.value === "") tplNew.value = text;
+    const typed = tplNew.value;
+    const request = ++addition;
+    void saveTemplate(trimTemplate(typed)).then((saved) => {
+      if (saved && request === addition && tplNew.value === typed) tplNew.value = "";
     });
   });
 
@@ -739,7 +830,7 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
       const saved = await save(
         (base) => ({ ...base, icon: { ...base.icon, scale: chosen } }),
         t("optionsSaved"),
-        [],
+        undefined,
         undefined,
         sequence,
       );
@@ -764,6 +855,8 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
   scaleRange?.addEventListener("blur", releaseScaleEdit);
   scaleNumber?.addEventListener("input", () => {
     editingScale = true;
+    const scale = clampIconScale(scaleNumber.value);
+    if (scale !== null && scaleRange !== null) scaleRange.value = String(scale);
   });
   // A change back to the original value can blur without firing a change event.
   scaleNumber?.addEventListener("blur", () => {
@@ -779,23 +872,22 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
   // Ctrl+wheel over the mic resizes it (and a drag moves it), the templates menu adds and deletes
   // templates, and the tray switches the mode while this page is open: show that when the page
   // is back in front. Only what is saved as soon as it is chosen: the rest of the page may hold
-  // edits not saved yet. The templates stay as shown while one is being edited.
+  // edits not saved yet. The template editors follow their rows by saved text.
   doc.defaultView?.addEventListener("focus", () => {
     if (config === null) return;
     void inOrder(async () => {
       const got = await current();
       if (got === null || config === null) return;
-      const keepTemplates = editing !== null;
       config = {
         ...config,
         icon: got.config.icon,
         inputMode: got.config.inputMode,
         removeJapaneseSpaces: got.config.removeJapaneseSpaces,
         templateSendImmediate: got.config.templateSendImmediate,
-        templates: keepTemplates ? config.templates : got.config.templates,
+        templates: got.config.templates,
       };
       fillChoices(config);
-      if (!keepTemplates) renderTemplates(config.templates ?? []);
+      renderTemplates(config.templates ?? []);
     });
   });
 
@@ -803,7 +895,8 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     e.preventDefault();
     if (config === null) return;
     // Starting at sign-in after the config; when the config was not saved, it is put back too.
-    void save(nativeChange(), t("optionsSaved"), NATIVE_FIELDS, autostart?.canChange ? autostartBox?.checked : undefined);
+    const edits = nativeEdits();
+    void save(nativeChange(edits), t("optionsSaved"), edits, autostart?.canChange ? autostartBox?.checked : undefined);
   });
 
   const autostartLoaded = (async () => {
@@ -824,7 +917,7 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
       if (!isNativeConfig(got)) throw new Error("unreadable");
       config = got;
       const target = templateFromHref(href);
-      if (target !== null && target < (got.templates ?? []).length) editing = target;
+      if (target !== null) editing = got.templates?.[target] ?? null;
       fill(got);
       if (editing !== null) {
         const area = doc.querySelector<HTMLTextAreaElement>("#tpl-list textarea.tpl-edit");
@@ -875,6 +968,18 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     void Promise.all([loaded, about]).then(() => aboutSection?.scrollIntoView?.({ block: "start" }));
   }
 
+  function selection(area: HTMLTextAreaElement): TemplateSelection {
+    return [area.selectionStart, area.selectionEnd, area.selectionDirection];
+  }
+
+  function restore(area: HTMLTextAreaElement, text: string, range?: TemplateSelection): void {
+    area.value = text;
+    if (Array.isArray(range) && Number.isInteger(range[0]) && Number.isInteger(range[1])) {
+      const direction = range[2] === "backward" || range[2] === "forward" ? range[2] : "none";
+      area.setSelectionRange(range[0], range[1], direction);
+    }
+  }
+
   /** What this window holds that is not saved; null when nothing. */
   function draft(): SettingsDraft | null {
     if (config === null) return null;
@@ -882,32 +987,18 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     if (replText !== null && replText.value !== formatReplacementText(config.replacements ?? [])) {
       d.replacements = replText.value;
     }
-    const form = nativeChange()(config);
-    const nativeEdited =
-      form.hotkey !== (config.hotkey ?? null) ||
-      form.icon.visible !== config.icon.visible ||
-      form.icon.hideOnFullscreen !== config.icon.hideOnFullscreen ||
-      form.inject !== config.inject ||
-      form.terminalNewlines !== (config.terminalNewlines ?? "block") ||
-      form.sendKey !== (config.sendKey ?? "enter") ||
-      form.silenceStopSec !== (config.silenceStopSec ?? SILENCE_STOP_DEFAULT) ||
-      form.besideField.enabled !== config.besideField.enabled ||
-      form.besideField.trigger !== config.besideField.trigger ||
-      form.besideField.inChrome !== (config.besideField.inChrome ?? true);
-    if (nativeEdited) {
-      d.native = {};
-      for (const id of NATIVE_FIELDS) {
-        const input = el(id, HTMLInputElement);
-        const select = el(id, HTMLSelectElement);
-        if (input !== null) d.native[id] = input.type === "checkbox" ? input.checked : input.value;
-        else if (select !== null) d.native[id] = select.value;
-      }
-    }
+    const edits = nativeEdits();
+    if (edits.size > 0) d.native = Object.fromEntries(edits);
     if (autostartEdited()) d.autostart = autostartBox!.checked;
-    if (tplNew !== null && tplNew.value.trim() !== "") d.newTemplate = tplNew.value;
-    const original = editing === null ? undefined : templates()[editing];
-    const area = doc.querySelector<HTMLTextAreaElement>("#tpl-list textarea.tpl-edit");
-    if (original !== undefined && area !== null && area.value !== original) d.editing = { original, text: area.value };
+    if (tplNew !== null && tplNew.value !== "") {
+      d.newTemplate = tplNew.value;
+      d.newSelection = selection(tplNew);
+    }
+    for (const [original, { area }] of editors) {
+      const edit = { original, text: area.value, selection: selection(area) };
+      if (original === editing) d.editing = edit;
+      else if (area.value !== original) (d.otherEdits ??= []).push(edit);
+    }
     return Object.keys(d).length === 0 ? null : d;
   }
 
@@ -916,7 +1007,7 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     if (config === null) return;
     if (typeof d.replacements === "string" && replText !== null) replText.value = d.replacements;
     for (const [id, value] of Object.entries(d.native ?? {})) {
-      if (!NATIVE_FIELDS.includes(id)) continue;
+      if (!NATIVE_FIELDS.includes(id) || (id === "nc-inject" && injectChoice?.disabled)) continue;
       const input = el(id, HTMLInputElement);
       const select = el(id, HTMLSelectElement);
       if (input !== null && input.type === "checkbox" && typeof value === "boolean") input.checked = value;
@@ -925,15 +1016,17 @@ export function initSettingsPage(options: SettingsPageOptions = {}): SettingsPag
     }
     // Only where this window may switch it too (not hidden, not locked by Windows).
     if (typeof d.autostart === "boolean" && autostartBox !== null && !autostartBox.disabled) autostartBox.checked = d.autostart;
-    if (typeof d.newTemplate === "string" && tplNew !== null) tplNew.value = d.newTemplate;
-    const edit = d.editing;
-    const index = edit === undefined ? -1 : templates().indexOf(edit.original);
-    if (edit !== undefined && index >= 0 && editing === null) {
-      editing = index;
-      renderTemplates(templates());
-      const area = doc.querySelector<HTMLTextAreaElement>("#tpl-list textarea.tpl-edit");
-      if (area !== null) area.value = edit.text;
+    if (typeof d.newTemplate === "string" && tplNew !== null && !tplNew.value) {
+      restore(tplNew, d.newTemplate, d.newSelection);
     }
+    const others = Array.isArray(d.otherEdits) ? d.otherEdits : [];
+    for (const edit of [d.editing, ...others]) {
+      if (typeof edit?.original !== "string" || typeof edit.text !== "string") continue;
+      const { area } = editorFor(edit.original);
+      if (area.value === edit.original) restore(area, edit.text, edit.selection);
+      if (edit === d.editing && editing === null) editing = edit.original;
+    }
+    if (d.editing || others.length) renderTemplates(templates(), true);
   }
 
   const channel = options.channel ?? null;

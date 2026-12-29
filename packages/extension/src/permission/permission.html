@@ -10,9 +10,13 @@
   button { font: inherit; padding: 8px 16px; border-radius: 8px; border: none; background: #4f46e5; color: #fff; cursor: pointer; }
   button:hover { background: #7c3aed; }
   #status { margin-top: 16px; font-weight: 600; }
-  #status.ok { color: #16a34a; }
-  #status.err { color: #dc2626; }
-  @media (prefers-color-scheme: dark) { body { background: #0e0f12; color: #e2e8f0; } }
+  #status.ok { color: #166534; }
+  #status.err { color: #b91c1c; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #0e0f12; color: #e2e8f0; }
+    #status.ok { color: #86efac; }
+    #status.err { color: #fca5a5; }
+  }
 </style>
 </head>
 <body>

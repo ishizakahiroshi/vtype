@@ -107,7 +107,7 @@ impl Platform for WindowsPlatform {
     }
 
     fn copy_selection(&self) -> Result<Option<String>, PlatformError> {
-        clipboard::copy_selection_with_snapshot(inject::press_copy)
+        uia::selection_or(|source| clipboard::copy_selection_with_snapshot(source, inject::press_copy))
     }
 
     fn show_templates(&self, list: &crate::menu::TemplateList) {
@@ -163,8 +163,7 @@ impl Platform for WindowsPlatform {
         true
     }
 
-    fn show_kept(&self, text: Option<&str>) {
-        let text = text.map(str::to_string);
+    fn show_kept(&self, text: Option<crate::kept_bubble::KeptView>) {
         self.shared.run(move |ui| ui.show_kept(text));
     }
 

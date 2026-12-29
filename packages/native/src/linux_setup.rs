@@ -192,6 +192,9 @@ pub fn keysym_for(c: char) -> u32 {
     }
 }
 
+/// Check the focus again even if one key could type the whole run.
+pub const MAX_BATCH_CHARS: usize = 16;
+
 /// The text's keysyms cut into groups that fit the spare keycodes: each group has at most `spare`
 /// different keysyms, in order. One keyboard-mapping change per group instead of one per
 /// character (apps pick a new mapping up lazily, so fewer changes mean fewer wrong characters).
@@ -201,11 +204,11 @@ pub fn keysym_batches(keysyms: &[u32], spare: usize) -> Vec<Vec<u32>> {
     let mut current: Vec<u32> = Vec::new();
     let mut distinct: Vec<u32> = Vec::new();
     for &k in keysyms {
+        if current.len() == MAX_BATCH_CHARS || (distinct.len() == spare && !distinct.contains(&k)) {
+            out.push(std::mem::take(&mut current));
+            distinct.clear();
+        }
         if !distinct.contains(&k) {
-            if distinct.len() == spare {
-                out.push(std::mem::take(&mut current));
-                distinct.clear();
-            }
             distinct.push(k);
         }
         current.push(k);
@@ -222,7 +225,6 @@ pub const XK_SHIFT_L: u32 = 0xffe1;
 pub const XK_CONTROL_L: u32 = 0xffe3;
 pub const XK_V: u32 = 0x0076;
 pub const XK_A: u32 = 0x0061;
-pub const XK_C: u32 = 0x0063;
 pub const XK_BACKSPACE: u32 = 0xff08;
 
 /// Whether an X11 `WM_CLASS` property (`instance\0class\0`) belongs to a terminal emulator that
@@ -398,6 +400,14 @@ mod tests {
         assert_eq!(keysym_batches(&[1, 2, 1, 3, 2, 4], 2), vec![vec![1, 2, 1], vec![3, 2], vec![4]]);
         assert_eq!(keysym_batches(&[5, 5, 5], 1), vec![vec![5, 5, 5]]);
         assert!(keysym_batches(&[], 4).is_empty());
+    }
+
+    #[test]
+    fn repeated_characters_also_bound_the_time_between_focus_checks() {
+        let text = vec![keysym_for('あ'); MAX_BATCH_CHARS * 2 + 1];
+        let batches = keysym_batches(&text, 1);
+        assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [16, 16, 1]);
+        assert_eq!(batches.concat(), text);
     }
 
     #[test]

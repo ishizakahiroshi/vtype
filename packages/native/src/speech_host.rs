@@ -426,10 +426,15 @@ fn bootstrap_html(name: &str, session_key: &str, channel_key: &str, consented: b
     let file = if name == "speech" { "speech.html" } else { "settings.html" };
     let (_, body) = asset(file)?;
     let html = String::from_utf8_lossy(body);
+    #[cfg(target_os = "linux")]
+    let is_wayland = crate::linux_setup::current_session() == crate::linux_setup::Session::Wayland;
+    #[cfg(not(target_os = "linux"))]
+    let is_wayland = false;
     let boot = serde_json::json!({
         "sessionKey": session_key,
         "settingsChannel": channel_key,
         "consented": consented,
+        "isWayland": is_wayland,
     });
     let inject = format!("<script>window.__VTYPE_BOOTSTRAP__={boot};</script>");
     let html = match html.find("<script src=") {
@@ -657,9 +662,9 @@ fn serve_config(mut stream: TcpStream, head: Head, origin: &str, tx: Sender<Even
             else {
                 return respond(&mut stream, "400 Bad Request", "text/plain; charset=utf-8", b"bad revision");
             };
-            match serde_json::from_slice(&body) {
-                Ok(config) => Request::SetConfig { config, if_match: Some(revision) },
-                Err(_) => return respond(&mut stream, "400 Bad Request", "text/plain; charset=utf-8", b"bad config"),
+            match crate::config::settings_update(&body) {
+                Some(config) => Request::SetConfig { config, if_match: Some(revision) },
+                None => return respond(&mut stream, "400 Bad Request", "text/plain; charset=utf-8", b"bad config"),
             }
         }
         _ => return not_found(&mut stream),
@@ -866,6 +871,10 @@ mod tests {
         let start = html.find("window.__VTYPE_BOOTSTRAP__=").expect("bootstrap") + "window.__VTYPE_BOOTSTRAP__=".len();
         let end = html[start..].find(";</script>").map(|i| start + i).unwrap();
         let boot: Value = serde_json::from_str(&html[start..end]).unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(boot["isWayland"], crate::linux_setup::current_session() == crate::linux_setup::Session::Wayland);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(boot["isWayland"], false);
         (nonce, boot["sessionKey"].as_str().unwrap().to_string(), html)
     }
 
@@ -1196,6 +1205,28 @@ mod tests {
         answer.join().unwrap();
         assert!(head.starts_with("HTTP/1.1 500"));
         assert!(!String::from_utf8_lossy(&body).contains("internal file error"));
+    }
+
+    #[test]
+    fn settings_reject_lossy_edits_before_they_reach_the_daemon() {
+        use crate::config::{MAX_REPLACEMENT_RULES, MAX_TEMPLATES, MAX_TEMPLATE_CHARS};
+        let (h, rx) = host();
+        let (nonce, key, _) = bootstrapped(&h, "settings");
+        let path = api_path(&nonce, "config");
+        let templates: Vec<_> = (0..=MAX_TEMPLATES).map(|i| i.to_string()).collect();
+        let rules: Vec<_> = (0..=MAX_REPLACEMENT_RULES).map(|i| json!({"from":i.to_string(),"to":""})).collect();
+        for change in [
+            json!({"templates":["one", "one"]}),
+            json!({"templates":["🎤".repeat(MAX_TEMPLATE_CHARS + 1)]}),
+            json!({"templates":templates}),
+            json!({"replacements":[{"from":"A","to":"one"},{"from":"a","to":"two"}]}),
+            json!({"replacements":[{"from":"A"}]}),
+            json!({"replacements":rules}),
+        ] {
+            let (head, _) = post_config(&h, &path, &key, "\"0\"", &change.to_string());
+            assert!(head.starts_with("HTTP/1.1 400"), "{head}");
+        }
+        assert!(rx.try_iter().next().is_none());
     }
 
     #[test]

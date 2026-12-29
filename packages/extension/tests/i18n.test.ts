@@ -22,6 +22,7 @@ const sources = [
   "src/options/options.ts",
   "src/permission/permission.ts",
   "src/shared/about.ts",
+  "src/shared/replacement-text.ts",
   "src/speech/speech.ts",
   "src/ui/toolbar.ts",
 ].map((path) => readFileSync(join(extensionRoot, path), "utf8"));

@@ -105,7 +105,7 @@ impl Platform for MacPlatform {
         if !ax::trusted(false) {
             return Err(PlatformError::Failed("vtype is not allowed to use Accessibility".into()));
         }
-        super::desktop::copy_selection_with(inject::press_copy)
+        ax::selected_text()
     }
 
     fn show_templates(&self, list: &crate::menu::TemplateList) {
@@ -161,8 +161,7 @@ impl Platform for MacPlatform {
         true
     }
 
-    fn show_kept(&self, text: Option<&str>) {
-        let text = text.map(str::to_string);
+    fn show_kept(&self, text: Option<crate::kept_bubble::KeptView>) {
         self.shared.run(move |ui| ui.show_kept(text));
     }
 

@@ -16,7 +16,7 @@
     "description": "Accessible name of the small mic next to a text field"
   },
   "micTriggerHint": {
-    "message": "押すと音声入力。ドラッグでずらせます。",
+    "message": "押すと音声入力。ドラッグで移動。入力欄で Ctrl+Alt+Shift+V を押すとマイクに移動します。",
     "description": "Tooltip on the small mic, which is both a button and draggable"
   },
   "micClear": {
@@ -35,7 +35,7 @@
     "message": "このサイトでは使わない"
   },
   "panelNoField": {
-    "message": "先に入力欄をクリックしてください。"
+    "message": "操作したい入力欄にカーソルを戻してください。"
   },
   "panelUnavailable": {
     "message": "このページでは vtype を使えません。ページを再読み込みしてください。"
@@ -76,11 +76,14 @@
     "message": "音声認識でエラーが発生しました（{code}）。",
     "description": "{code} is the error code the recognition engine reported"
   },
+  "panelReplaceSelection": {
+    "message": "選択した部分を置き換える"
+  },
   "panelKeptFieldGone": {
     "message": "入力欄が見つからないため、文字をここに残しました。"
   },
   "panelKeptNotTarget": {
-    "message": "この欄には入れられないため、文字をここに残しました。"
+    "message": "元の欄に入力できなかった文をここに残しました。"
   },
   "panelKeptComposing": {
     "message": "変換中のため入れられませんでした。文字をここに残しました。"
@@ -113,11 +116,20 @@
   "permissionGranted": {
     "message": "許可されました。このタブは閉じてかまいません。"
   },
+  "permissionNoDevice": {
+    "message": "マイクが見つかりません。マイクを接続するか、有効にしてからもう一度お試しください。"
+  },
+  "permissionBusy": {
+    "message": "マイクを使用できません。他のアプリがマイクを使っていないか確認してから、もう一度お試しください。"
+  },
+  "permissionRetry": {
+    "message": "もう一度試す"
+  },
   "permissionDenied": {
     "message": "許可されませんでした。アドレスバーのサイト設定でこの拡張のマイクを許可してから、もう一度ボタンを押してください。"
   },
   "permissionAfter": {
-    "message": "使い方: 入力欄をクリックし、横に出る小さなマイクにマウスを乗せて、パネルのマイクを押します。"
+    "message": "入力欄の横のマイクを押すと録音を開始・停止できます。キーボードでは入力欄で Ctrl+Alt+Shift+V を押してマイクに移動し、Enter で操作します。Esc で欄に戻ります。"
   },
   "speech_title": {
     "message": "vtype の音声認識",
@@ -126,6 +138,12 @@
   "speech_consent_lead": {
     "message": "話した声は Google Chrome の音声認識によって Google へ送られ、文字になります。vtype 自身はどこにも送りません。",
     "description": "Desktop app's speech page: shown before the first recording; the user must agree before anything is recognised"
+  },
+  "speech_consent_saving": {
+    "message": "設定が保存されたか確認しています…"
+  },
+  "speech_consent_retry": {
+    "message": "保存を確認できませんでした。自動起動の設定を確認して、もう一度「同意して始める」を押してください。"
   },
   "speech_consent_button": {
     "message": "同意して始める"
@@ -171,7 +189,7 @@
     "message": "マイクにマウスを乗せて始める"
   },
   "optionsHoverHint": {
-    "message": "パネルが開いた時点で録音が始まるので、そのまま話せます。マイクを押して始める・止めることもできます。"
+    "message": "マイクにマウスを乗せてパネルが開くと録音が始まります。キーでマイクに移動するだけでは始まりません。マイクを押して開始・停止することもできます。"
   },
   "optionsDisplayLegend": {
     "message": "マイクを出す場所"
@@ -192,7 +210,13 @@
     "message": "保存しました。"
   },
   "optionsFailed": {
-    "message": "設定を保存できませんでした。マイクを押して始める動作のままになります。"
+    "message": "設定を保存できませんでした。"
+  },
+  "optionsTriggerUnknown": {
+    "message": "録音の開始方法を確認できません。マイクにマウスを乗せるだけで録音が始まる可能性があります。"
+  },
+  "optionsTriggerSaveFailed": {
+    "message": "保存できませんでした。現在の録音開始方法は「{mode}」です。"
   },
   "optionsSitesTitle": {
     "message": "vtype を使わないサイト"
@@ -387,9 +411,17 @@
     "message": "同じテンプレートがすでにあります。",
     "description": "Desktop app: the selected text is already a template"
   },
+  "native_bubbleTemplateTooLong": {
+    "message": "テンプレートは8,000文字までです。選択範囲を短くしてください。",
+    "description": "Desktop app: the selection is longer than a template can hold"
+  },
   "native_bubbleTemplateFull": {
     "message": "テンプレートは 100 件までです。設定ページで整理してください。",
     "description": "Desktop app: there are already 100 templates"
+  },
+  "native_bubbleSelectionUnavailable": {
+    "message": "選択範囲を確認できませんでした。設定の「テンプレート」に文章を貼り付けて登録してください。",
+    "description": "Desktop app: no reliable way to read this app's selection"
   },
   "native_bubbleNoSelection": {
     "message": "選択された文字がありませんでした。文字を選んでから、もう一度どうぞ。",
@@ -407,6 +439,14 @@
     "message": "入力できなかった言葉をここに残しました。入力先を選んでもう一度お試しください。",
     "description": "Desktop app: words kept when no field is focused, focus moves, or pasting is unavailable"
   },
+  "native_keptCheckField": {
+    "message": "この文の一部または全部がすでに入力された可能性があります。貼り付ける前に入力欄を確認してください。",
+    "description": "Desktop app: a previous insert may have partly succeeded"
+  },
+  "native_keptCopyAll": {
+    "message": "全文をコピー",
+    "description": "Desktop app: recover all the original words without automatically inserting them"
+  },
   "native_keptCopy": {
     "message": "コピー",
     "description": "Desktop app: button in the kept words' bubble that copies them to the clipboard"
@@ -423,6 +463,10 @@
     "message": "コピーできませんでした。",
     "description": "Desktop app: the kept words could not be copied to the clipboard"
   },
+  "native_bubbleSendSkipped": {
+    "message": "同じ入力欄か確認できなかったため、送信を止めました。下書きを確認してから送信してください。",
+    "description": "Desktop app: a requested send was cancelled after inserting words"
+  },
   "native_bubbleKeysUnsupported": {
     "message": "この画面ではボタンからキーを送れません。",
     "description": "Desktop app: the send / clear button cannot press keys here (e.g. Wayland)"
@@ -431,7 +475,7 @@
     "description": "Desktop app: shown above the mic icon while it waits (up to 10 seconds) for the extension in Chrome"
   },
   "native_notifyPasteManually": {
-    "message": "文字をクリップボードに入れました。{key} で貼り付けてください。",
+    "message": "入力できなかった文をコピーしました。入力済みの部分を確認し、必要なら {key} で一度だけ貼り付けてください。",
     "description": "Desktop app: notification when the text could only be put on the clipboard. {key} is the paste shortcut, Ctrl+V or ⌘+V"
   },
   "native_pageOpensOnce": {
@@ -447,11 +491,11 @@
     "description": "Desktop app: notification when recognized text was not typed because a password field is in front"
   },
   "native_notifyFocusChanged": {
-    "message": "入力先が変わったため、途中で入力を止めました。",
+    "message": "入力を止めました。入力欄にどこまで入ったか確認してください。",
     "description": "Desktop app: notification when vtype stopped inserting recognized text because the focus moved while it was typing"
   },
   "native_notifyFocusChangedKept": {
-    "message": "入力する前に入力先が変わりました。話した言葉は、録音が終わるとマイクの上に出ます。",
+    "message": "入力先を確認できませんでした。話した言葉は、録音が終わるとマイクの上に出ます。",
     "description": "Desktop app: message during a recording when the focus moved before any of the recognized text went in. The text is kept, and shows in the kept words' bubble after the recording"
   },
   "native_notifyTerminalNewlines": {
@@ -607,12 +651,17 @@
     "description": "Options page: how many replacements are stored. {count} is a number"
   },
   "optionsReplBadLines": {
-    "message": "保存しなかった行（=> が無い、または左側が空）: {lines} 行目",
+    "message": "{lines} 行目に => または左側の語がありません。",
     "description": "Options page: replacement lines that could not be read. {lines} is a list of line numbers"
   },
-  "optionsReplTruncated": {
-    "message": "先頭の 200 件を保存しました。残りは保存していません。",
-    "description": "Options page: status when more than 200 replacements were written"
+  "optionsReplDuplicateLines": {
+    "message": "{lines} 行目の左側の語が前の行と重複しています。"
+  },
+  "optionsReplTooMany": {
+    "message": "置き換え表は {max} 件以内にしてください。"
+  },
+  "optionsReplNotSaved": {
+    "message": "置き換え表を保存できませんでした。"
   },
   "optionsDiagReportNote": {
     "message": "不具合の報告に貼ると原因を追いやすくなります。音声と文字起こしの本文は含まれません。",
@@ -667,7 +716,7 @@
     "description": "Options page: label of how the desktop app puts text into apps"
   },
   "optionsNativeInjectAuto": {
-    "message": "キー入力（うまくいかなければ貼り付け）",
+    "message": "キー入力（開始できない場合だけ貼り付け）",
     "description": "Options page: type, and paste if typing does not work"
   },
   "optionsNativeInjectType": {
@@ -675,8 +724,23 @@
     "description": "Options page: always type the text"
   },
   "optionsNativeInjectPaste": {
-    "message": "常に貼り付け（クリップボードは元に戻します）",
-    "description": "Options page: always paste the text (the clipboard is restored afterwards)"
+    "message": "クリップボードを使って貼り付けます。",
+    "description": "Settings: how paste works"
+  },
+  "settings_injectAuto": {
+    "message": "自動"
+  },
+  "settings_injectPaste": {
+    "message": "常に貼り付け"
+  },
+  "settings_injectHint": {
+    "message": "自動の場合、Windows は貼り付けを使い、macOS と X11 は「{typeFirst}」を使います。Wayland ではこの設定は使わず、デスクトップのポータルを優先します。"
+  },
+  "settings_templatesLength": {
+    "message": "テンプレートは 1 文字以上 {max} 文字以内で入力してください。"
+  },
+  "settings_templatesMissing": {
+    "message": "編集中のテンプレートが削除されました。保存すると再び追加され、キャンセルするとこの下書きが消えます。"
   },
   "settings_terminalNewlines": {
     "message": "端末への改行入力",
@@ -803,11 +867,11 @@
     "description": "Desktop app settings page: title of the templates section"
   },
   "settings_templatesLead": {
-    "message": "マイクの左上のボタンから、1 回のクリックで入れられる文章です。ほかのアプリで文字を選んだまま、マイクを右クリックして「選択中の文字をテンプレートに登録」でも足せます。",
+    "message": "マイクの左上のボタンから選んで挿入する文章です。1件につき8,000文字まで登録できます。対応するアプリでは文字を選び、マイクを右クリックして「選択中の文字をテンプレートに登録」でも追加できます。",
     "description": "Desktop app settings page: under the templates title. The floating mic's top-left button puts one in; selected text can be added from the mic's right-click menu"
   },
   "settings_templatesSendImmediate": {
-    "message": "選んだら、そのまま送信する（送信ボタンと同じキーを押します）",
+    "message": "全文を入力した後、同じ入力欄だと確認できたときだけ送信する",
     "description": "Desktop app settings page: checkbox to press the send key right after a template went in"
   },
   "settings_templatesEmpty": {

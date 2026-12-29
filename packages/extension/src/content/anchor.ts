@@ -24,8 +24,10 @@
 
 import css from "../ui/styles.css?raw";
 import { createPanel, type Panel } from "../ui/panel";
-import { createTrigger } from "../ui/toolbar";
+import { createTrigger, enableTranscriptSelection } from "../ui/toolbar";
 import { NO_OFFSET, type MicOffset } from "../shared/settings";
+import { deepActiveElement } from "./detect";
+import { isComposing } from "./insert";
 import { createStartGuard, type StartGuard } from "./visibility";
 
 /** How long the pointer must rest on the mic before the panel opens (a pass-over must not open it). */
@@ -34,7 +36,7 @@ export const OPEN_DELAY_MS = 350;
 export const CLOSE_DELAY_MS = 500;
 /** Side of the thin mic (must match `.mic` in ui/styles.css). */
 export const MIC_SIZE_PX = 24;
-/** Width of the panel (must match `.panel` in ui/styles.css); decides when it grows leftwards. */
+/** Width of the panel (must match `.panel` in ui/styles.css). */
 export const PANEL_WIDTH_PX = 240;
 /** Rough panel height used to decide whether it opens upwards (measured when laid out). */
 const PANEL_HEIGHT_ESTIMATE_PX = 90;
@@ -73,6 +75,8 @@ export interface AnchorOptions {
   hoverCapable?: () => boolean;
   /** Re-checked when a target-defining attribute of a field changes; false drops its mic. */
   isStillTarget?: (field: Element) => boolean;
+  /** A field became ineligible. Its stop control is about to go away. */
+  onInvalidated?: (field: Element) => void;
   /** Attributes whose change triggers `isStillTarget`. */
   observedAttributes?: readonly string[];
   /** The panel opened or closed. The `hover` setting starts a recording from this. */
@@ -177,10 +181,7 @@ export interface Anchor {
   attach(field: Element): void;
   /** No current field any more. A mic stays only while `setMics` still asks for it. */
   detach(): void;
-  /**
-   * Open the panel immediately. No-op when there is no current field. v1 has no caller (the
-   * hotkey was dropped); kept as the entry point for a future keyboard path.
-   */
+  /** Open the panel immediately when the current field is visible. */
   openPanel(): void;
   closePanel(): void;
   /** Recompute the positions now instead of waiting for the next frame. */
@@ -210,9 +211,6 @@ interface MicEntry {
   spot: number;
   /** C7h: the spot has to be decided at the next placement (a new mic, a resized field). */
   decide: boolean;
-  /** Which way the panel opened at the last placement (a flip moves the panel's mic). */
-  flipX: boolean;
-  flipY: boolean;
 }
 
 function defaultHoverCapable(doc: Document): () => boolean {
@@ -334,6 +332,7 @@ export function createAnchor(options: AnchorOptions = {}): Anchor {
   let wanted: ReadonlySet<Element> = new Set();
 
   let target: Element | null = null;
+  let editorSelection: { selection: Selection; range: Range } | null = null;
   let hovered: Element | null = null;
   let open = false;
   let openTimer: ReturnType<typeof setTimeout> | null = null;
@@ -357,6 +356,12 @@ export function createAnchor(options: AnchorOptions = {}): Anchor {
   /** The entry of the current field (the one the panel belongs to), if it has one. */
   function current(): MicEntry | null {
     return target === null ? null : (entries.get(target) ?? null);
+  }
+
+  // A delayed hover retry must not start recording while the user navigates the panel.
+  function startControl(): Element | null {
+    if (pressed !== null) return pressed;
+    return root?.activeElement ? null : current()?.mic ?? null;
   }
 
   function clearOpenTimer(): void {
@@ -408,7 +413,7 @@ export function createAnchor(options: AnchorOptions = {}): Anchor {
     if (dragPointer !== null) return;
     if (entry.field === null) return;
     hovered = entry.field;
-    if (!isHoverPointer(e)) return;
+    if (!isHoverPointer(e) || root?.activeElement) return;
     if (entry.field !== target) {
       if (!maySwitchTo(entry)) return;
       setTarget(entry.field);
@@ -426,7 +431,7 @@ export function createAnchor(options: AnchorOptions = {}): Anchor {
     if (closeTimer !== null) return;
     closeTimer = setTimeout(() => {
       closeTimer = null;
-      if (!open) return;
+      if (!open || root?.activeElement) return;
       // Not allowed to close yet (a recording is running): keep the panel and ask again.
       if (canAutoClose !== undefined && !canAutoClose()) {
         scheduleClose();
@@ -455,6 +460,10 @@ export function createAnchor(options: AnchorOptions = {}): Anchor {
     // opening starts a recording of its own, and it must find this one already running instead
     // of starting a second one that this press would then immediately stop.
     if (entry.field === null) return;
+    if (root?.activeElement && entry.field === target && !returnFocus()) {
+      if (ui?.state === "recording") pressOn(entry.mic, onMicPress);
+      return;
+    }
     if (entry.field !== target) {
       // A recording is running elsewhere: the press still reaches the controller (it stops
       // that recording), but the panel stays with the field being dictated into.
@@ -551,6 +560,66 @@ export function createAnchor(options: AnchorOptions = {}): Anchor {
     e.preventDefault();
   }
 
+  // The shadow host follows the entire page in Tab order. Offer a direct route from the
+  // focused field too, without intercepting Tab, Escape or ordinary editing shortcuts.
+  function onFieldKey(e: KeyboardEvent): void {
+    if (e.defaultPrevented || e.repeat || e.isComposing || e.metaKey) return;
+    if (!e.ctrlKey || !e.altKey || !e.shiftKey || e.key.toLowerCase() !== "v") return;
+    const field = deepActiveElement(doc);
+    if (field === null || e.composedPath()[0] !== field || isComposing(field)) return;
+    const entry = entries.get(field);
+    if (!entry?.visible || !maySwitchTo(entry) || options.isStillTarget?.(field) === false) return;
+    e.preventDefault();
+    setTarget(field);
+    entry.mic.focus({ preventScroll: true });
+  }
+
+  function rememberEditorSelection(e: FocusEvent): void {
+    if (!target || e.composedPath()[0] !== target || !(e.relatedTarget instanceof Node)) return;
+    if (e.relatedTarget !== host && !root?.contains(e.relatedTarget)) return;
+    if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) return;
+    const tree = target.getRootNode() as Node & { getSelection?(): Selection | null };
+    const selection = tree.getSelection?.() ?? doc.getSelection();
+    if (selection?.rangeCount && target.contains(selection.getRangeAt(0).commonAncestorContainer)) {
+      editorSelection = { selection, range: selection.getRangeAt(0).cloneRange() };
+    }
+  }
+
+  function onBoxFocus(entry: MicEntry): void {
+    recheck(entry);
+    if (!entry.visible || !maySwitchTo(entry)) return;
+    setTarget(entry.field);
+    setOpen(true);
+  }
+
+  // Focus before the controller handles the press. Otherwise it treats the field as one
+  // that was never focused and moves the caret to the end. Text controls keep their own
+  // selection while blurred. A contenteditable uses the document's shared selection.
+  function returnFocus(): boolean {
+    const field = target;
+    if (!(field instanceof HTMLElement) || !field.isConnected || options.isStillTarget?.(field) === false) return false;
+    const saved = editorSelection;
+    editorSelection = null;
+    // Use the latest caret (recognition can still write while the panel has focus).
+    const control = field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement ? field : null;
+    const start = control?.selectionStart;
+    const end = control?.selectionEnd;
+    const direction = control?.selectionDirection;
+    field.focus({ preventScroll: true });
+    // A site's focus handler can redirect the press. Never act on the replacement field.
+    if (target !== field || deepActiveElement(doc) !== field || options.isStillTarget?.(field) === false) return false;
+    if (isComposing(field)) return true;
+    if (control && typeof start === "number" && typeof end === "number" && control.selectionStart !== null) {
+      if (control.selectionStart !== start || control.selectionEnd !== end || control.selectionDirection !== direction) {
+        control.setSelectionRange(start, end, direction ?? "none");
+      }
+    } else if (saved && field.contains(saved.range.commonAncestorContainer)) {
+      saved.selection.removeAllRanges();
+      saved.selection.addRange(saved.range);
+    }
+    return true;
+  }
+
   function ensureHost(): void {
     if (host === null) {
       host = doc.createElement(HOST_TAG);
@@ -573,6 +642,8 @@ export function createAnchor(options: AnchorOptions = {}): Anchor {
       style.textContent = css;
       ui = createPanel({ doc });
       panel = ui.element;
+      const line = panel.querySelector<HTMLElement>(".transcript");
+      if (line !== null) enableTranscriptSelection(line);
       root.append(style, panel);
       // The panel's own mic starts recordings too. Its click runs panel.onMic; the press is
       // marked around it (capture on the panel runs first, bubbling on the panel runs last).
@@ -581,7 +652,14 @@ export function createAnchor(options: AnchorOptions = {}): Anchor {
       panel.addEventListener(
         "click",
         (e) => {
-          if (e.composedPath().includes(record)) pressed = record;
+          const onRecord = e.composedPath().includes(record);
+          if (root?.activeElement && e.target instanceof HTMLButtonElement && !returnFocus()) {
+            if (!onRecord || ui?.state !== "recording") {
+              e.stopPropagation();
+              return;
+            }
+          }
+          if (onRecord) pressed = record;
         },
         true,
       );
@@ -611,12 +689,25 @@ export function createAnchor(options: AnchorOptions = {}): Anchor {
       observer: null,
       spot: 0,
       decide: true,
-      flipX: false,
-      flipY: false,
     };
     box.addEventListener("pointerenter", (e) => onBoxEnter(entry, e as PointerEvent));
     box.addEventListener("pointerleave", (e) => onBoxLeave(entry, e as PointerEvent));
     box.addEventListener("mousedown", keepFieldFocus);
+    box.addEventListener("focusin", () => onBoxFocus(entry));
+    box.addEventListener("keydown", (e) => {
+      if (e.defaultPrevented || e.isComposing) return;
+      if (e.target instanceof HTMLButtonElement && (e.key === "Enter" || e.key === " ")) e.stopPropagation();
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      returnFocus();
+      if (canAutoClose?.() !== false) setOpen(false);
+    });
+    // Enter, Space and assistive technology activate a native button with a zero-detail
+    // click. A pointer already activated it on pointerup (or ended a drag).
+    mic.addEventListener("click", (e) => {
+      if (e.detail === 0) onMicActivate(entry);
+    });
     // The mic must get the whole touch gesture, or the page scrolls instead of it moving.
     mic.style.setProperty("touch-action", "none", "important");
     mic.addEventListener("pointerdown", (e) => onMicPointerDown(entry, e as PointerEvent));
@@ -627,6 +718,13 @@ export function createAnchor(options: AnchorOptions = {}): Anchor {
     });
     startGuard.watch(mic);
     return entry;
+  }
+
+  function recheck(entry: MicEntry): void {
+    if (entry.field !== null && options.isStillTarget?.(entry.field) === false) {
+      options.onInvalidated?.(entry.field);
+      release(entry);
+    }
   }
 
   function ensureEntry(field: Element): MicEntry {
@@ -641,16 +739,19 @@ export function createAnchor(options: AnchorOptions = {}): Anchor {
     entry.spot = 0;
     entry.decide = true; // C7h: a mic that has just appeared looks for a free spot
     entries.set(field, entry);
-    const isStillTarget = options.isStillTarget;
-    if (isStillTarget !== undefined) {
-      entry.observer = new MutationObserver(() => {
-        if (entry.field !== null && !isStillTarget(entry.field)) release(entry);
-      });
+    if (options.isStillTarget !== undefined) {
+      entry.observer = new MutationObserver(() => recheck(entry));
       const filter = options.observedAttributes;
       entry.observer.observe(
         field,
         filter === undefined ? { attributes: true } : { attributes: true, attributeFilter: [...filter] },
       );
+      // Also watch changes to inherited disabledness and which legend comes first.
+      for (let group = field.parentElement; group !== null; group = group.parentElement) {
+        if (group instanceof HTMLFieldSetElement) {
+          entry.observer.observe(group, { attributeFilter: ["disabled"], childList: true });
+        }
+      }
     }
     startTracking();
     return entry;
@@ -680,6 +781,7 @@ export function createAnchor(options: AnchorOptions = {}): Anchor {
     setOpen(false);
     const previous = current();
     previous?.box.classList.remove("open");
+    editorSelection = null;
     target = field;
     const entry = current();
     // The panel (and its mic) is about to be somewhere else on screen.
@@ -790,22 +892,28 @@ export function createAnchor(options: AnchorOptions = {}): Anchor {
     const boxMoved = entry.box.style.left !== left || entry.box.style.top !== top;
     entry.box.style.left = left;
     entry.box.style.top = top;
-    // The panel opens below-right of the mic; flip it when that would leave the viewport.
-    const onPanel = entry.field === target && panel !== null && !panel.hidden;
-    const panelHeight = onPanel && panel !== null ? panel.getBoundingClientRect().height : 0;
-    const flipX = entry.box.classList.toggle("flip-x", vw > 0 && x + PANEL_WIDTH_PX > vw - VIEWPORT_MARGIN_PX);
-    const flipY = entry.box.classList.toggle(
-      "flip-y",
-      vh > 0 && y + MIC_SIZE_PX + (panelHeight || PANEL_HEIGHT_ESTIMATE_PX) > vh - VIEWPORT_MARGIN_PX,
-    );
     // A control that has just moved may have been slid under the pointer: a press on it must
     // not start a recording until it has stayed put for a while (content/visibility.ts).
     if (boxMoved) startGuard.moved(entry.mic);
-    if (entry.field === target && ui !== null && (boxMoved || flipX !== entry.flipX || flipY !== entry.flipY)) {
-      startGuard.moved(ui.toolbar.micButton);
+    if (field === target && panel !== null && ui !== null) {
+      // Neither alignment fits a mic in the middle of a narrow window. Slide just the panel.
+      const room = vw > 0 ? Math.max(0, vw - 2 * VIEWPORT_MARGIN_PX) : PANEL_WIDTH_PX;
+      const width = Math.min(room, PANEL_WIDTH_PX);
+      const shift = vw > 0 ? Math.min(0, vw - VIEWPORT_MARGIN_PX - width - Math.round(x)) : 0;
+      const above = Math.round(y) - VIEWPORT_MARGIN_PX;
+      const below = vh - Math.round(y) - MIC_SIZE_PX - VIEWPORT_MARGIN_PX;
+      const height = panel.hidden ? 0 : Math.max(panel.scrollHeight, panel.getBoundingClientRect().height);
+      const flip = vh > 0 && above > below && (height || PANEL_HEIGHT_ESTIMATE_PX) > below;
+      const moved =
+        panel.style.left !== `${shift}px` ||
+        panel.style.maxWidth !== `${width}px` ||
+        entry.box.classList.contains("flip-y") !== flip;
+      panel.style.left = `${shift}px`;
+      panel.style.maxWidth = `${width}px`;
+      panel.style.maxHeight = vh > 0 ? `${Math.max(0, flip ? above : below)}px` : "";
+      entry.box.classList.toggle("flip-y", flip);
+      if (boxMoved || moved) startGuard.moved(ui.toolbar.micButton);
     }
-    entry.flipX = flipX;
-    entry.flipY = flipY;
     entry.box.hidden = false;
     entry.visible = true;
   }
@@ -849,6 +957,8 @@ export function createAnchor(options: AnchorOptions = {}): Anchor {
     // Capture phase on the document sees scroll events from every scroll container, not only
     // the page itself (scroll does not bubble).
     doc.addEventListener("scroll", markDirty, { capture: true, passive: true });
+    doc.addEventListener("keydown", onFieldKey);
+    doc.addEventListener("blur", rememberEditorSelection, true);
     w?.addEventListener("resize", markDirty, { passive: true });
     scheduleFrame();
   }
@@ -858,6 +968,8 @@ export function createAnchor(options: AnchorOptions = {}): Anchor {
     tracking = false;
     const w = view();
     doc.removeEventListener("scroll", markDirty, { capture: true });
+    doc.removeEventListener("keydown", onFieldKey);
+    doc.removeEventListener("blur", rememberEditorSelection, true);
     w?.removeEventListener("resize", markDirty);
     if (frame !== null) cancelAnimationFrame(frame);
     frame = null;
@@ -907,7 +1019,9 @@ export function createAnchor(options: AnchorOptions = {}): Anchor {
   function setMics(fields: readonly Element[]): void {
     wanted = new Set(fields);
     for (const [field, entry] of [...entries]) {
-      if (!wanted.has(field) && field !== target) release(entry);
+      if (wanted.has(field)) continue;
+      if (field === target) recheck(entry); // the page may have moved it into a disabled fieldset
+      else release(entry);
     }
     for (const field of fields) ensureEntry(field);
     update();
@@ -956,11 +1070,11 @@ export function createAnchor(options: AnchorOptions = {}): Anchor {
       return entry === undefined ? null : (MIC_SPOTS[entry.spot] ?? MIC_SPOTS[0]);
     },
     mayStart(): boolean {
-      const control = pressed ?? current()?.mic ?? null;
+      const control = startControl();
       return control !== null && startGuard.allows(control);
     },
     startWait(): number | null {
-      const control = pressed ?? current()?.mic ?? null;
+      const control = startControl();
       return control === null ? null : startGuard.wait(control);
     },
     remeasure,

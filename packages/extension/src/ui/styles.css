@@ -37,8 +37,8 @@
   --vt-muted: #64748b;
   --vt-accent: #4f46e5;
   --vt-accent-2: #7c3aed;
-  --vt-red: #ef4444;
-  --vt-red-soft: rgba(220, 38, 38, 0.12);
+  --vt-red: #b91c1c;
+  --vt-link: #4338ca;
   --vt-blue: rgba(96, 165, 250, 0.75);
   --vt-blue-soft: rgba(96, 165, 250, 0.25);
   --vt-deep: rgba(15, 23, 42, 0.06);
@@ -54,6 +54,8 @@
     --vt-line: rgba(255, 255, 255, 0.14);
     --vt-muted: #94a3b8;
     --vt-accent: #6366f1;
+    --vt-red: #fca5a5;
+    --vt-link: #a5b4fc;
     --vt-accent-2: #8b5cf6;
     --vt-deep: rgba(0, 0, 0, 0.35);
     --vt-hover: rgba(255, 255, 255, 0.08);
@@ -87,7 +89,15 @@
 
 /* ---- the thin mic beside the field (hover target) -------------------------------------- */
 
+/* The open panel must paint above adjacent fields' mics. Keep its own trigger
+ * above the panel's shadow too, so the browser still reports it as visible. */
+.box.open {
+  z-index: 1;
+}
+
 .mic {
+  position: relative;
+  z-index: 1;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -96,14 +106,13 @@
   margin: 0;
   padding: 0;
   /*
-   * Faint at rest through its colours, never through `opacity`: a press may only start a
-   * recording when the browser reports the mic as fully visible (content/visibility.ts), and
-   * anything below opacity 1 counts as not visible.
+   * Keep the quiet icon legible even when the page uses the opposite colour scheme.
+   * An opaque background also avoids reducing the button's visibility (content/visibility.ts).
    */
   border: 1px solid color-mix(in srgb, var(--vt-line) 55%, transparent);
   border-radius: 8px;
-  background: color-mix(in srgb, var(--vt-bg) 55%, transparent);
-  color: color-mix(in srgb, var(--vt-muted) 55%, transparent);
+  background: var(--vt-bg);
+  color: color-mix(in srgb, var(--vt-muted) 85%, var(--vt-bg));
   /* It is a button first (press = dictate); dragging it aside is the second thing it does. */
   cursor: pointer;
   font: inherit;
@@ -112,8 +121,8 @@
   -webkit-appearance: none;
   transition: color 0.15s, background 0.15s, border-color 0.15s;
 }
-.box:hover .mic,
-.box.open .mic {
+.mic:focus-visible,
+.box:where(:hover, .open) .mic {
   border-color: var(--vt-line);
   background: var(--vt-bg);
   color: var(--vt-accent);
@@ -136,8 +145,9 @@
 .panel {
   position: absolute;
   top: 24px; /* directly under the mic: no gap for the pointer to fall through */
-  left: 0;
   width: 240px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
   margin: 0;
   padding: 8px 10px;
   display: flex;
@@ -149,10 +159,8 @@
   border-radius: 12px;
   box-shadow: var(--vt-shadow);
 }
-/* Not enough room to the right: grow to the left of the mic instead. */
-.box.flip-x .panel {
-  left: auto;
-  right: 0;
+.panel > * {
+  flex-shrink: 0;
 }
 /* Not enough room below: open above the mic. */
 .box.flip-y .panel {
@@ -184,6 +192,27 @@
 .transcript .interim {
   color: var(--vt-muted);
 }
+/* Keep the live line until Tab reaches its read-only selection. */
+.transcript textarea:not(:focus) {
+  position: absolute;
+  inset: 0;
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+}
+.transcript:focus-within span {
+  display: none;
+}
+.transcript textarea {
+  display: block;
+  width: 100%;
+  field-sizing: content;
+  max-height: 120px;
+  resize: none;
+  font: inherit;
+  color: inherit;
+  background: var(--vt-bg);
+}
 .message {
   margin: 0;
   padding: 0;
@@ -201,7 +230,7 @@
   padding: 0;
   border: none;
   background: transparent;
-  color: var(--vt-accent);
+  color: var(--vt-link);
   font: inherit;
   font-size: 12px;
   text-decoration: underline;
@@ -230,7 +259,7 @@
   cursor: pointer;
 }
 .site-off:hover {
-  color: var(--vt-accent);
+  color: var(--vt-link);
 }
 .site-off:focus-visible {
   outline: 2px solid var(--vt-accent);
@@ -241,6 +270,7 @@
 
 .toolbar {
   display: flex;
+  flex-wrap: wrap;
   flex-direction: row;
   align-items: center;
   justify-content: flex-end;
@@ -270,9 +300,15 @@
   display: block;
   pointer-events: none;
 }
+.mic:focus-visible,
+.transcript textarea:focus-visible,
 .btn:focus-visible {
   outline: 2px solid var(--vt-accent);
   outline-offset: 1px;
+}
+.mic:focus-visible,
+.transcript textarea:focus-visible {
+  outline-offset: -2px;
 }
 
 /* × : visible only when the field has text (many-ai-cli #input-clear-btn / .has-text) */
@@ -291,7 +327,7 @@
 }
 .clear:hover {
   background: rgba(239, 68, 68, 0.15);
-  color: #f87171;
+  color: var(--vt-red);
 }
 .clear svg {
   width: 13px;
@@ -339,7 +375,7 @@
 /* recording: red, pulsing every 1.2 s (many-ai-cli #voice-btn.recording / voice-pulse) */
 .record.recording,
 .mic.recording {
-  background: var(--vt-red-soft);
+  background: color-mix(in srgb, var(--vt-red) 10%, var(--vt-bg));
   color: var(--vt-red);
   opacity: 1;
   animation: vt-voice-pulse 1.2s ease-in-out infinite;
@@ -354,7 +390,7 @@
   }
   50% {
     /* Through the colour, not `opacity`: see .mic. */
-    color: color-mix(in srgb, var(--vt-red) 55%, transparent);
+    color: color-mix(in srgb, var(--vt-red) 85%, var(--vt-bg));
   }
 }
 
@@ -362,9 +398,6 @@
    #voice-bar.voice-processing / voice-processing-pulse, 1.4 s) */
 .panel.processing {
   animation: vt-processing-pulse 1400ms ease-in-out infinite;
-}
-.panel.processing .transcript {
-  opacity: 0.6;
 }
 .mic.processing {
   border-color: var(--vt-blue);

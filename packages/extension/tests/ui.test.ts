@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import css from "../src/ui/styles.css?raw";
-import { HOST_TAG, OPEN_DELAY_MS } from "../src/content/anchor";
-import { startContentScript, type ContentScript } from "../src/content/index";
+import { CLOSE_DELAY_MS, HOST_TAG, OPEN_DELAY_MS } from "../src/content/anchor";
+import { startContentScript, type ContentScript, type StartOptions } from "../src/content/index";
 import { translate } from "../src/shared/i18n";
 import { SMOOTHING, START_TARGET, TRANSCRIPT_TARGET, createWaveform } from "../src/ui/waveform";
+import { FakeChromeHub, FakeSpeechRecognition, flush } from "./fake-chrome";
+import { testGuard } from "./start-guard";
+import { stubStorage } from "./stub-storage";
 // The waveform's own source, to prove no microphone API is used (plan C7c 検証 4).
 import waveformSource from "../src/ui/waveform.ts?raw";
 
@@ -28,8 +31,8 @@ function pick<T extends Element = HTMLElement>(root: ParentNode, selector: strin
 }
 
 /** Start the content script, focus a synthetic field and return the shadow root. */
-function focusField(html = `<input id="f" type="text" value="">`): { s: ContentScript; field: HTMLElement; root: ShadowRoot } {
-  script = startContentScript({ hoverCapable: () => true });
+function focusField(html = `<input id="f" type="text" value="">`, options: StartOptions = {}) {
+  script = startContentScript({ hoverCapable: () => true, ...options });
   const field = pick(mount(html), "#f");
   boxes.set(field, { left: 100, top: 50, width: 200, height: 30 });
   field.focus();
@@ -104,11 +107,17 @@ describe("panel and buttons render", () => {
     expect(s.anchor.panel?.hidden).toBe(false);
   });
 
-  it("send and mic are keyboard-focusable; the thin mic is not in the tab order", () => {
+  it("includes the trigger and toolbar in the tab order with visible keyboard focus", () => {
     const { root } = focusField();
     expect(pick<HTMLButtonElement>(root, ".send").tabIndex).toBe(0);
     expect(pick<HTMLButtonElement>(root, ".record").tabIndex).toBe(0);
-    expect(pick<HTMLButtonElement>(root, ".box > .mic").tabIndex).toBe(-1);
+    const trigger = pick<HTMLButtonElement>(root, ".box > .mic");
+    expect(trigger.tabIndex).toBe(0);
+    expect(trigger.getAttribute("aria-keyshortcuts")).toBe("Control+Alt+Shift+V");
+    const outlines = css.split("}").filter((rule) => rule.includes("outline: 2px solid"));
+    for (const selector of [".mic", ".btn", ".message-action", ".site-off", "textarea"]) {
+      expect(outlines.some((rule) => rule.includes(`${selector}:focus-visible`)), selector).toBe(true);
+    }
   });
 
   it("uses class names only: no id anywhere in the shadow tree", () => {
@@ -122,6 +131,261 @@ describe("panel and buttons render", () => {
     expect(translate("micSend", "en-US")).toBe("Send");
     expect(translate("micSend", undefined)).toBe("Send");
   });
+});
+
+describe("the panel at 320px", () => {
+  it.each([2, 104, 128, 160, 294])("fits the text and actions beside a mic at x=%i", (x) => {
+    vi.spyOn(document.documentElement, "clientWidth", "get").mockReturnValue(320);
+    const { s, field, root } = focusField();
+    boxes.set(field, { left: 22, top: 50, width: 100, height: 30 });
+    s.anchor.setOffset({ x: x - 128, y: 0 });
+    s.anchor.update();
+    openByHover(s, root);
+    s.anchor.ui?.setTranscript("x".repeat(100));
+    const action = vi.fn();
+    s.anchor.ui?.setMessage("retry", { label: "recover", run: action });
+    const panel = getComputedStyle(pick(root, ".panel"));
+    expect(parseFloat(pick(root, ".box").style.left)).toBe(x);
+    const left = panel.left === "auto" ? x + 24 - parseFloat(panel.right) - 240 : x + parseFloat(panel.left);
+    expect(parseFloat(panel.width)).toBe(240);
+    expect(left).toBeGreaterThanOrEqual(2);
+    expect(left + 240).toBeLessThanOrEqual(318);
+    const button = pick(root, ".message-action");
+    button.focus();
+    vi.advanceTimersByTime(CLOSE_DELAY_MS * 2);
+    expect(s.anchor.isOpen).toBe(true);
+    button.click();
+    expect(action).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(field);
+  });
+
+  it("reports a panel-only shift to the start guard on resize", () => {
+    const width = vi.spyOn(document.documentElement, "clientWidth", "get").mockReturnValue(320);
+    const guard = testGuard(true);
+    const { s, root, field } = focusField(undefined, { startGuard: guard });
+    boxes.set(field, { left: 22, top: 50, width: 100, height: 30 });
+    s.anchor.update();
+    openByHover(s, root);
+    guard.movedCount.clear();
+    width.mockReturnValue(360);
+    window.dispatchEvent(new Event("resize"));
+    vi.advanceTimersByTime(32);
+    expect(guard.movedCount.has(pick(root, ".mic"))).toBe(false);
+    expect(guard.movedCount.get(pick(root, ".record"))).toBe(1);
+  });
+});
+
+function key(el: Element, key: string, init: KeyboardEventInit = {}): boolean {
+  return el.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, composed: true, cancelable: true, ...init }));
+}
+
+const toMic = { ctrlKey: true, altKey: true, shiftKey: true, code: "KeyV" };
+
+async function withRecorder(html = '<input id="f" value="abcd">') {
+  FakeSpeechRecognition.reset();
+  const hub = new FakeChromeHub();
+  hub.startBackground();
+  const guard = testGuard(true);
+  const storage = stubStorage({ sync: { trigger: "hover", micDisplay: "hover" } }).view;
+  const fixture = focusField(html, { startGuard: guard, runtime: hub.contentRuntime(1, 0), storage });
+  await flush(vi);
+  return { ...fixture, guard, mic: pick(fixture.root, ".mic") };
+}
+
+describe("keyboard access", () => {
+  it("opens without recording even on hover, keeps focus through a rescan and edits at the selection", async () => {
+    const { s, field, mic, root, guard } = await withRecorder();
+    const input = field as HTMLInputElement;
+    input.setSelectionRange(1, 3, "backward");
+    input.addEventListener("focus", () => input.select()); // a site that selects all on focus
+    expect(s.trigger).toBe("hover");
+    expect(key(input, "V", toMic)).toBe(false);
+    expect(root.activeElement).toBe(mic);
+    const box = pick(root, ".box");
+    box.dispatchEvent(new PointerEvent("pointerleave", { pointerType: "mouse" }));
+    s.rescan();
+    await flush(vi, CLOSE_DELAY_MS * 2);
+    expect(s.anchor.isOpen).toBe(true);
+    expect(s.controller.phase).toBe("idle");
+    expect(guard.asked).toEqual([]);
+    expect(key(mic, "Enter")).toBe(true); // preserve native activation
+    mic.click(); // the native button's zero-detail click (Enter / Space)
+    await flush(vi);
+    expect(guard.asked).toEqual([mic]);
+    expect(document.activeElement).toBe(input);
+    expect(mic.getAttribute("aria-label")).toBe(translate("micStop", navigator.language));
+    const sr = FakeSpeechRecognition.started();
+    sr.fireStart();
+    sr.fireResult("X", true);
+    await flush(vi);
+    expect(input.value).toBe("aXd");
+    guard.answer = false; // stopping must still work
+    key(input, "V", toMic);
+    const stop = pick(root, ".record");
+    stop.focus();
+    expect(key(stop, " ")).toBe(true);
+    stop.click();
+    await flush(vi);
+    expect(s.controller.phase).toBe("idle");
+    expect(document.activeElement).toBe(input);
+    expect([input.selectionStart, input.selectionEnd]).toEqual([2, 2]);
+    expect(guard.asked).toEqual([mic]);
+  });
+
+  it("leaves site keys and IME alone, and Escape inside returns to the editor's range", () => {
+    const { s, root, field } = focusField('<div id="f" contenteditable="true" tabindex="0">abcd</div>');
+    const range = document.createRange();
+    range.setStart(field.firstChild!, 1);
+    range.setEnd(field.firstChild!, 3);
+    const selection = document.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    for (const name of ["Tab", "Escape", "Enter", " "]) expect(key(field, name)).toBe(true);
+    expect(key(field, "V", { ctrlKey: true, shiftKey: true })).toBe(true);
+    expect(key(field, "V", { ...toMic, isComposing: true })).toBe(true);
+    expect(s.anchor.isOpen).toBe(false);
+    field.addEventListener("blur", () => selection.removeAllRanges());
+    key(field, "V", toMic);
+    expect(key(pick(root, ".mic"), "Escape")).toBe(false);
+    expect(s.anchor.isOpen).toBe(false);
+    expect(document.activeElement).toBe(field);
+    expect(selection.toString()).toBe("bc");
+  });
+
+  it("keeps refused text selectable without sending and retries once at the new caret", async () => {
+    const { s, root, field, mic } = await withRecorder();
+    const input = field as HTMLInputElement;
+    mic.focus();
+    mic.click();
+    await flush(vi);
+    const sr = FakeSpeechRecognition.started();
+    sr.fireStart();
+    input.setSelectionRange(1, 1); // user moved before the result
+    sr.fireResult("kept", true);
+    await flush(vi);
+    mic.focus();
+    mic.click();
+    await flush(vi);
+    expect(s.controller.pendingText).toBe("kept");
+    const recover = pick(root, ".message-action");
+    expect(recover.textContent).toBe(translate("native_keptInsert", navigator.language));
+    input.setSelectionRange(0, 4);
+    input.dispatchEvent(new Event("select", { bubbles: true }));
+    expect(recover.textContent).toBe(translate("panelReplaceSelection", navigator.language));
+    input.setSelectionRange(1, 1);
+    input.dispatchEvent(new Event("selectionchange", { bubbles: true }));
+    expect(recover.textContent).toBe(translate("native_keptInsert", navigator.language));
+    mic.focus();
+    const text = pick<HTMLTextAreaElement>(root, ".transcript textarea");
+    text.focus();
+    await flush(vi, CLOSE_DELAY_MS * 2);
+    expect(text.readOnly).toBe(true);
+    expect(text.getAttribute("aria-label")).toBeTruthy();
+    expect(text.value.slice(text.selectionStart, text.selectionEnd)).toBe("kept");
+    expect(s.controller.phase).toBe("idle");
+    expect(input.value).toBe("abcd");
+    key(text, "Escape");
+    expect(text.value).toBe("");
+    expect(document.activeElement).toBe(input);
+    for (let i = 0; i < 2; i++) {
+      key(input, "V", toMic);
+      mic.click();
+      await flush(vi);
+    }
+    expect(input.value).toBe("akeptbcd");
+    expect(s.controller.pendingText).toBe("");
+    expect(input.selectionStart).toBe(5);
+  });
+
+  it("guards a keyboard start and ignores the click following pointerup", async () => {
+    const { mic, guard, s } = await withRecorder();
+    guard.answer = false;
+    mic.focus();
+    mic.click();
+    expect(guard.asked).toEqual([mic]);
+    expect(s.controller.phase).toBe("idle");
+    guard.answer = true;
+    mic.dispatchEvent(new PointerEvent("pointerup", { pointerType: "mouse" }));
+    mic.dispatchEvent(new MouseEvent("click", { detail: 1, bubbles: true }));
+    expect(s.controller.phase).toBe("recording");
+  });
+
+  it("does not let a delayed hover start while the keyboard is in the panel", async () => {
+    const { s, guard, root } = await withRecorder();
+    guard.answer = false;
+    guard.waitAnswer = 200;
+    openByHover(s, root);
+    const button = pick(root, ".record");
+    button.focus();
+    guard.answer = true;
+    await flush(vi, 250);
+    expect(s.controller.phase).toBe("idle");
+    button.click();
+    expect(guard.asked.at(-1)).toBe(button);
+    expect(s.controller.phase).toBe("recording");
+  });
+
+  it("does not transfer a press to a field the page focused during the return", async () => {
+    const { s, field, mic } = await withRecorder();
+    const other = pick(mount("<input>"), "input");
+    boxes.set(other, { left: 10, top: 150, width: 200, height: 30 });
+    mic.focus();
+    field.addEventListener("focus", () => other.focus(), { once: true });
+    mic.click();
+    await flush(vi);
+    expect(s.controller.phase).toBe("idle");
+  });
+
+  it("keeps the recovery control on its field when the pointer crosses another mic", () => {
+    const { s, root, field } = focusField();
+    const other = pick(mount("<input>"), "input");
+    boxes.set(other, { left: 10, top: 250, width: 200, height: 30 });
+    s.rescan();
+    pick(root, ".mic").focus();
+    s.anchor.ui?.setTranscript("kept");
+    const text = pick(root, ".transcript textarea");
+    text.focus();
+    pick(root, ".box:not(.open)").dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
+    vi.advanceTimersByTime(OPEN_DELAY_MS + CLOSE_DELAY_MS);
+    expect(s.anchor.target).toBe(field);
+    expect(root.activeElement).toBe(text);
+    expect(key(text, "Tab")).toBe(true);
+  });
+});
+
+it("drops the active mic and stops when a fieldset is disabled, then allows it again", async () => {
+  const { field, s, mic } = await withRecorder('<fieldset><textarea id="f"></textarea></fieldset>');
+  const group = field.closest("fieldset")!;
+  mic.dispatchEvent(new PointerEvent("pointerup", { pointerType: "mouse" }));
+  await flush(vi);
+  expect(s.controller.phase).toBe("recording");
+  group.disabled = true;
+  await flush(vi);
+  expect(s.anchor.target).toBeNull();
+  expect(s.anchor.fields).not.toContain(field);
+  expect(s.controller.phase).toBe("idle");
+  group.disabled = false;
+  field.blur();
+  field.focus();
+  expect(s.anchor.target).toBe(field);
+});
+
+it("rechecks the current field after a move and when a new first legend appears", async () => {
+  const { s, field } = focusField('<fieldset><legend><input id="f"></legend></fieldset>');
+  const group = field.closest("fieldset")!;
+  group.disabled = true;
+  await Promise.resolve();
+  expect(s.anchor.target).toBe(field);
+  group.prepend(document.createElement("legend"));
+  await Promise.resolve();
+  expect(s.anchor.target).toBeNull();
+  group.disabled = false;
+  field.blur();
+  field.focus();
+  const other = mount("<fieldset disabled></fieldset>");
+  pick(other, "fieldset").append(field);
+  s.rescan();
+  expect(s.anchor.target).toBeNull();
 });
 
 // ---- × only when the field has text -----------------------------------------------------
@@ -293,6 +557,11 @@ describe("stylesheet", () => {
   it("recording pulses every 1.2 s and processing every 1.4 s, like many-ai-cli", () => {
     expect(css).toMatch(/\.record\.recording,\s*\.mic\.recording\s*\{[^}]*animation:\s*vt-voice-pulse 1\.2s/);
     expect(css).toMatch(/\.panel\.processing\s*\{[^}]*animation:\s*vt-processing-pulse 1400ms/);
+  });
+
+  it("keeps the open controls above other mics and the trigger above its own panel shadow", () => {
+    expect(css).toMatch(/\.box\.open\s*\{[^}]*z-index:\s*1;/);
+    expect(css).toMatch(/\.mic\s*\{[^}]*position:\s*relative;[^}]*z-index:\s*1;/);
   });
 
   it("the controls that start a recording are never drawn transparent (start guard)", () => {

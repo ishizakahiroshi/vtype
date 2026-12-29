@@ -77,26 +77,47 @@ function button(doc: Document, className: string, label: string, icon: SVGSVGEle
 export function applyStateClass(el: Element, state: UiState): void {
   el.classList.toggle("recording", state === "recording");
   el.classList.toggle("processing", state === "processing");
+  if (el.classList.contains("mic")) {
+    const t = currentLabels(el.ownerDocument);
+    el.setAttribute("aria-label", t(state === "recording" ? "micStop" : "micStart"));
+  }
 }
 
 /**
  * The thin mic shown beside the focused field. Hovering opens the panel; pressing starts and
  * stops the recording (C7e) and dragging moves it aside (C7f), which the tooltip says because
- * nothing else shows it. It is kept out of the tab order: v1 has no keyboard path to it (the
- * hotkey was dropped).
+ * nothing else shows it. The shortcut only moves focus here, just like Tab.
  */
 export function createTrigger(doc: Document): HTMLButtonElement {
   const t = currentLabels(doc);
   const b = doc.createElement("button");
   b.type = "button";
   b.className = "mic";
-  b.tabIndex = -1;
-  b.setAttribute("aria-label", t("micTriggerLabel"));
+  b.setAttribute("aria-label", t("micStart"));
+  b.setAttribute("aria-keyshortcuts", "Control+Alt+Shift+V");
   b.title = t("micTriggerHint");
-  b.setAttribute("aria-haspopup", "true");
   b.setAttribute("aria-expanded", "false");
   b.append(micIcon(doc));
   return b;
+}
+
+/**
+ * Let keyboard users select kept words without sending, recording or writing to the clipboard.
+ * A native read-only selection stays separate from the page's editing range.
+ */
+export function enableTranscriptSelection(line: HTMLElement): void {
+  const text = line.ownerDocument.createElement("textarea");
+  text.readOnly = true;
+  const t = currentLabels(line.ownerDocument);
+  text.setAttribute("aria-label", t("micTriggerLabel"));
+  text.addEventListener("focus", () => {
+    text.value = line.textContent ?? "";
+    text.select();
+  });
+  text.addEventListener("blur", () => {
+    text.value = "";
+  });
+  line.append(text);
 }
 
 /**

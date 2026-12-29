@@ -19,29 +19,38 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use crate::config::TerminalNewlines;
+use crate::linux_setup::MAX_BATCH_CHARS;
 use crate::platform::{InjectOutcome, PlatformError};
 
 /// Has `ydotool` type `text`, which it reads from its standard input. As an argument the text
 /// would be in the process list for every user of the machine to read, ydotool would turn a
 /// backslash in it into a control (`C:\new` into a line break), and a leading `-` into an option.
-pub fn ydotool_type(ydotool: &Path, text: &str) -> Result<(), String> {
-    let mut child =
-        Command::new(ydotool).args(["type", "--file", "-"]).stdin(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
-    // Dropped after the write, which ends the text.
-    let written = child.stdin.take().map(|mut stdin| stdin.write_all(text.as_bytes()));
-    let status = child.wait().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err(format!("exited with {status}"));
+pub fn ydotool_type(ydotool: &Path, text: &str, should_continue: &dyn Fn() -> bool) -> Result<(), PlatformError> {
+    let mut child = Command::new(ydotool)
+        .args(["type", "--file", "-"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(PlatformError::failed)?;
+    // Starting the process can take time. Nothing goes to it until this last check.
+    if !should_continue() {
+        drop(child.stdin.take());
+        let _ = child.wait();
+        return Err(PlatformError::FocusChanged { partly_in: false });
     }
-    match written {
-        Some(Ok(())) => Ok(()),
-        _ => Err("did not take the text".into()),
+    let written = child.stdin.take().is_some_and(|mut input| input.write_all(text.as_bytes()).is_ok());
+    let exited = child.wait().is_ok_and(|status| status.success());
+    if written && exited {
+        Ok(())
+    } else {
+        // A failed write or exit does not say how much the daemon already typed.
+        Err(PlatformError::FocusChanged { partly_in: true })
     }
 }
 
 pub trait WaylandRoutes {
-    fn portal_paste(&mut self, text: &str) -> Result<(), String>;
-    fn ydotool_type(&mut self, text: &str) -> Result<(), String>;
+    /// Only a failure before input can try the next route. FocusChanged stops the whole insertion.
+    fn portal_paste(&mut self, text: &str, should_continue: &dyn Fn() -> bool) -> Result<(), PlatformError>;
+    fn ydotool_type(&mut self, text: &str, should_continue: &dyn Fn() -> bool) -> Result<(), PlatformError>;
     fn copy(&mut self, text: &str) -> Result<(), String>;
     /// Whether what has the focus now may be a terminal (`may_be_terminal`).
     fn may_be_terminal(&self) -> bool;
@@ -61,6 +70,7 @@ pub struct WaylandResult {
     pub trail: String,
 }
 
+#[cfg(test)]
 pub fn inject_wayland(text: &str, routes: &mut dyn WaylandRoutes) -> WaylandResult {
     inject_wayland_guarded(text, TerminalNewlines::Block, routes, &|| true)
 }
@@ -80,10 +90,17 @@ pub fn inject_wayland_guarded(
             trail: "focus changed before typing".into(),
         };
     }
-    match routes.portal_paste(text) {
+    match routes.portal_paste(text, should_continue) {
         Ok(()) => {
             trail.push("portal: ok".into());
             return WaylandResult { outcome: Ok(InjectOutcome::Pasted), trail: trail.join("; ") };
+        }
+        Err(
+            e @ (PlatformError::FocusChanged { .. }
+            | PlatformError::ClipboardRestoreFailed { .. }
+            | PlatformError::ClipboardUnavailable),
+        ) => {
+            return WaylandResult { outcome: Err(e), trail: "portal: stopped".into() };
         }
         Err(e) => trail.push(format!("portal: {e}")),
     }
@@ -92,17 +109,14 @@ pub fn inject_wayland_guarded(
     } else if newlines == TerminalNewlines::Block && text.contains(['\n', '\r']) && routes.may_be_terminal() {
         trail.push("ydotool: skipped (line breaks, and it may be a terminal)".into());
     } else {
-        if !should_continue() {
-            trail.push("focus changed before ydotool".into());
-            return WaylandResult {
-                outcome: Err(PlatformError::FocusChanged { partly_in: false }),
-                trail: trail.join("; "),
-            };
-        }
-        match routes.ydotool_type(text) {
+        match type_batches(text, newlines, routes, should_continue) {
             Ok(()) => {
                 trail.push("ydotool: ok".into());
                 return WaylandResult { outcome: Ok(InjectOutcome::Typed), trail: trail.join("; ") };
+            }
+            Err(e @ PlatformError::FocusChanged { partly_in }) => {
+                trail.push(if partly_in { "stopped during ydotool" } else { "focus changed before ydotool" }.into());
+                return WaylandResult { outcome: Err(e), trail: trail.join("; ") };
             }
             Err(e) => trail.push(format!("ydotool: {e}")),
         }
@@ -121,10 +135,37 @@ pub fn inject_wayland_guarded(
         }
         Err(e) => {
             trail.push(format!("clipboard: {e}"));
-            Err(PlatformError::Failed("no way to type or copy on this Wayland session".into()))
+            // The daemon would otherwise try a second, unconditional copy.
+            Err(PlatformError::ClipboardUnavailable)
         }
     };
     WaylandResult { outcome, trail: trail.join("; ") }
+}
+
+/// ASCII only, so each byte is one character. A Tab or Enter can itself move the focus.
+fn type_batches(
+    text: &str,
+    newlines: TerminalNewlines,
+    routes: &mut dyn WaylandRoutes,
+    should_continue: &dyn Fn() -> bool,
+) -> Result<(), PlatformError> {
+    let mut typed = false;
+    for mut run in text.split_inclusive(['\n', '\r', '\t']) {
+        while !run.is_empty() {
+            let (batch, rest) = run.split_at(run.len().min(MAX_BATCH_CHARS));
+            if !should_continue()
+                || (newlines == TerminalNewlines::Block && batch.contains(['\n', '\r']) && routes.may_be_terminal())
+            {
+                return Err(PlatformError::FocusChanged { partly_in: typed });
+            }
+            if let Err(e) = routes.ydotool_type(batch, should_continue) {
+                return Err(if typed { PlatformError::FocusChanged { partly_in: true } } else { e });
+            }
+            typed = true;
+            run = rest;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -139,6 +180,10 @@ mod tests {
         /// AT-SPI says that an ordinary text field has the focus.
         text_field: bool,
         calls: Vec<&'static str>,
+        batches: Vec<String>,
+        fail_batch: Option<usize>,
+        lost_reply: bool,
+        clipboard_error: Option<PlatformError>,
     }
 
     fn result(err: &Option<String>) -> Result<(), String> {
@@ -148,14 +193,36 @@ mod tests {
         }
     }
 
-    impl WaylandRoutes for Fake {
-        fn portal_paste(&mut self, _text: &str) -> Result<(), String> {
-            self.calls.push("portal");
-            result(&self.portal)
+    impl Fake {
+        fn sent(&self) -> Result<(), PlatformError> {
+            if self.lost_reply {
+                Err(PlatformError::FocusChanged { partly_in: true })
+            } else {
+                Ok(())
+            }
         }
-        fn ydotool_type(&mut self, _text: &str) -> Result<(), String> {
+    }
+
+    impl WaylandRoutes for Fake {
+        fn portal_paste(&mut self, _text: &str, check: &dyn Fn() -> bool) -> Result<(), PlatformError> {
+            self.calls.push("portal");
+            if let Some(e) = self.clipboard_error.take() {
+                return Err(e);
+            }
+            result(&self.portal).map_err(PlatformError::Failed)?;
+            if !check() {
+                return Err(PlatformError::FocusChanged { partly_in: false });
+            }
+            self.sent()
+        }
+        fn ydotool_type(&mut self, text: &str, _: &dyn Fn() -> bool) -> Result<(), PlatformError> {
             self.calls.push("ydotool");
-            result(&self.ydotool)
+            self.batches.push(text.to_string());
+            if self.fail_batch == Some(self.batches.len()) {
+                return Err(PlatformError::Failed("not running".into()));
+            }
+            result(&self.ydotool).map_err(PlatformError::Failed)?;
+            self.sent()
         }
         fn copy(&mut self, _text: &str) -> Result<(), String> {
             self.calls.push("copy");
@@ -175,8 +242,12 @@ mod tests {
         let (tool, seen) = (dir.join("ydotool"), dir.join("seen"));
         std::fs::write(&tool, format!("#!/bin/sh\n{{ echo \"$*\"; cat; }} > '{}'\n", seen.display())).unwrap();
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-        ydotool_type(&tool, r"-C:\new words").unwrap();
+        ydotool_type(&tool, r"-C:\new words", &|| true).unwrap();
         assert_eq!(std::fs::read_to_string(&seen).unwrap(), "type --file -\n-C:\\new words");
+        assert_eq!(ydotool_type(&tool, "x", &|| false), Err(PlatformError::FocusChanged { partly_in: false }));
+        assert_eq!(std::fs::read_to_string(&seen).unwrap(), "type --file -\n");
+        std::fs::write(&tool, "#!/bin/sh\ncat >/dev/null\nexit 1\n").unwrap();
+        assert_eq!(ydotool_type(&tool, "x", &|| true), Err(PlatformError::FocusChanged { partly_in: true }));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -263,6 +334,66 @@ mod tests {
     }
 
     #[test]
+    fn no_fallback_when_the_target_changes_during_approval() {
+        let mut f = Fake::default();
+        let first = std::cell::Cell::new(true);
+        let r = inject_wayland_guarded("hello", TerminalNewlines::Block, &mut f, &|| first.replace(false));
+        assert_eq!(r.outcome, Err(PlatformError::FocusChanged { partly_in: false }));
+        assert_eq!(f.calls, ["portal"]);
+    }
+
+    #[test]
+    fn a_lost_reply_after_the_first_send_stops_every_route() {
+        let stop = Err(PlatformError::FocusChanged { partly_in: true });
+        let mut f = Fake { lost_reply: true, ..Fake::default() };
+        assert_eq!(inject_wayland("hello", &mut f).outcome, stop);
+        assert_eq!(f.calls, ["portal"]);
+        let mut f = Fake { portal: Some("no portal".into()), lost_reply: true, ..Fake::default() };
+        assert_eq!(inject_wayland(&"x".repeat(17), &mut f).outcome, stop);
+        assert_eq!(f.calls, ["portal", "ydotool"]);
+    }
+
+    #[test]
+    fn ydotool_stops_between_batches_and_never_recopies_the_whole_text() {
+        let text = "x".repeat(33);
+        let no_portal = || Fake { portal: Some("refused".into()), ..Fake::default() };
+        let mut f = no_portal();
+        assert_eq!(inject_wayland(&text, &mut f).outcome, Ok(InjectOutcome::Typed));
+        assert_eq!(f.batches.iter().map(String::len).collect::<Vec<_>>(), [16, 16, 1]);
+        assert_eq!(f.batches.concat(), text);
+
+        let mut f = no_portal();
+        let checks = std::cell::Cell::new(0);
+        let r = inject_wayland_guarded(&text, TerminalNewlines::Block, &mut f, &|| {
+            checks.set(checks.get() + 1);
+            checks.get() <= 2
+        });
+        assert_eq!(r.outcome, Err(PlatformError::FocusChanged { partly_in: true }));
+        assert_eq!(f.calls, ["portal", "ydotool"]);
+        assert_eq!(f.batches, ["x".repeat(16)]);
+
+        let mut f = Fake { fail_batch: Some(2), ..no_portal() };
+        let r = inject_wayland("a\tb\tc", &mut f);
+        assert_eq!(r.outcome, Err(PlatformError::FocusChanged { partly_in: true }));
+        assert_eq!(f.batches, ["a\t", "b\t"]);
+        assert_eq!(f.calls, ["portal", "ydotool", "ydotool"]);
+    }
+
+    #[test]
+    fn a_changed_or_unrestored_clipboard_never_triggers_another_route() {
+        for error in [
+            PlatformError::ClipboardUnavailable,
+            PlatformError::ClipboardRestoreFailed { paste_sent: true },
+            PlatformError::ClipboardRestoreFailed { paste_sent: false },
+        ] {
+            let mut f = Fake { clipboard_error: Some(error.clone()), ..Fake::default() };
+            let result = inject_wayland_guarded("again", TerminalNewlines::Block, &mut f, &|| true);
+            assert_eq!(result.outcome, Err(error));
+            assert_eq!(f.calls, ["portal"]);
+        }
+    }
+
+    #[test]
     fn fails_only_when_even_the_clipboard_does() {
         let mut f = Fake {
             portal: Some("a".into()),
@@ -271,7 +402,7 @@ mod tests {
             ..Fake::default()
         };
         let r = inject_wayland("hi", &mut f);
-        assert!(r.outcome.is_err());
+        assert_eq!(r.outcome, Err(PlatformError::ClipboardUnavailable));
         assert_eq!(f.calls, vec!["portal", "ydotool", "copy"]);
     }
 }

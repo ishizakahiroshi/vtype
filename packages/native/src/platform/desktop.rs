@@ -145,43 +145,6 @@ fn append_items(
     }
 }
 
-/// Copies the foreground app's selection with `press_copy` (Ctrl+C / Cmd+C) and puts the
-/// clipboard back. The clipboard is emptied first, so "nothing selected" is not mistaken for the
-/// text that was already on it. Like pasting, only text is put back: an image on the clipboard is
-/// lost.
-#[cfg(not(windows))]
-pub fn copy_selection_with(
-    press_copy: impl FnOnce() -> Result<(), crate::platform::PlatformError>,
-) -> Result<Option<String>, crate::platform::PlatformError> {
-    use crate::platform::PlatformError;
-    let mut clipboard = arboard::Clipboard::new().map_err(PlatformError::failed)?;
-    let previous = clipboard.get_text().ok();
-    let _ = clipboard.clear();
-    let pressed = press_copy();
-    // The app answers the copy on its own time.
-    let mut copied = None;
-    if pressed.is_ok() {
-        for _ in 0..10 {
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            if let Ok(text) = clipboard.get_text() {
-                if !text.is_empty() {
-                    copied = Some(text);
-                    break;
-                }
-            }
-        }
-    }
-    match previous {
-        Some(old) => {
-            let _ = clipboard.set_text(old);
-        }
-        None => {
-            let _ = clipboard.clear();
-        }
-    }
-    pressed.map(|()| copied)
-}
-
 /// Ticks the check and radio entries to match `state`.
 pub fn update_checks(checks: &[(MenuAction, CheckMenuItem)], state: &TrayState) {
     for (action, item) in checks {

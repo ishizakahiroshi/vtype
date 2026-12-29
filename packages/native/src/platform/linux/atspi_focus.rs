@@ -1,8 +1,8 @@
 //! Password fields through AT-SPI (child plan C7-C2). AT-SPI cannot be asked "what has the focus
 //! now", so a thread listens to focus changes and remembers whether the newly focused element is
 //! a password field. When AT-SPI is not there (no accessibility bus, or apps that do not expose
-//! themselves), the answer is "unknown" and vtype types (parent plan D19, checklist Q3), except
-//! line breaks through `ydotool`: those need a text field here (`wayland_inject::may_be_terminal`).
+//! themselves), X11 still has the keyboard focus window. Wayland needs a live answer from the
+//! element itself before sending keys.
 //!
 //! It does not switch accessibility on for the session: that changes every app's behaviour and
 //! is the user's call.
@@ -15,14 +15,17 @@ use atspi::events::object::StateChangedEvent;
 use atspi::events::window::{ActivateEvent, DeactivateEvent};
 use atspi::events::{ObjectEvents, WindowEvents};
 use atspi::proxy::accessible::AccessibleProxy;
-use atspi::{AccessibilityConnection, Event, Role, State};
+use atspi::proxy::text::TextProxy;
+use atspi::{AccessibilityConnection, Event, Role, State, StateSet};
 use zbus::export::futures_core::Stream;
 
-use crate::platform::FieldInfo;
+use crate::config::MAX_TEMPLATE_CHARS;
+use crate::platform::{FieldInfo, PlatformError};
 
 #[derive(Default)]
 struct Focus {
     status: String,
+    connection: Option<zbus::Connection>,
     is_password: Option<bool>,
     /// Whether it is an editable text field (what the clear button may empty).
     is_text_field: Option<bool>,
@@ -53,8 +56,10 @@ impl Focus {
 
     /// A window of the app at `bus` came to the front, or left it.
     fn window(&mut self, bus: &str, in_front: bool) {
-        if self.item.as_ref().is_some_and(|(app, _)| app == bus) {
-            self.behind = !in_front;
+        if let Some((app, _)) = &self.item {
+            if in_front || app == bus {
+                self.behind = !in_front || app != bus;
+            }
         }
     }
 }
@@ -82,6 +87,8 @@ impl Tracker {
             tracing::info!(%status, "AT-SPI");
             let mut f = focus.lock().unwrap_or_else(|e| e.into_inner());
             f.status = status;
+            f.connection = None;
+            f.behind = f.item.is_some();
             f.is_password = None;
             f.is_text_field = None;
             f.is_terminal = false;
@@ -105,6 +112,85 @@ impl Tracker {
         }
     }
 
+    /// Focus events identify the element to ask, but can arrive late or never arrive.
+    /// Never hold the listener's lock while waiting for the app.
+    pub fn confirm(&self, x11: bool) -> bool {
+        self.confirm_with(x11, |conn, bus, path| {
+            let conn = conn?;
+            let query = live_state(&conn, bus, path);
+            let limit = std::time::Duration::from_millis(250);
+            gtk::glib::MainContext::new().block_on(gtk::glib::future_with_timeout(limit, query)).ok()?
+        })
+    }
+
+    fn confirm_with(
+        &self,
+        x11: bool,
+        query: impl FnOnce(Option<zbus::Connection>, &str, &str) -> Option<(Role, StateSet)>,
+    ) -> bool {
+        let f = self.focus.lock().unwrap_or_else(|e| e.into_inner());
+        if f.behind {
+            return false;
+        }
+        let Some((bus, path)) = f.item.clone() else { return x11 };
+        let conn = f.connection.clone();
+        drop(f);
+        let Some((role, states)) = query(conn, &bus, &path) else { return false };
+        self.confirms(&(bus, path), role, states)
+    }
+
+    fn confirms(&self, item: &(String, String), role: Role, states: StateSet) -> bool {
+        let f = self.focus.lock().unwrap_or_else(|e| e.into_inner());
+        !f.behind
+            && f.item.as_ref() == Some(item)
+            && f.is_password == Some(false)
+            && !matches!(role, Role::PasswordText | Role::Invalid | Role::Unknown)
+            && f.is_text_field == Some(is_text_field(&role))
+            && f.is_terminal == (role == Role::Terminal)
+            && states.contains(State::Focused)
+            && !states.intersects(State::Defunct | State::Stale | State::Invalid)
+    }
+
+    /// A window alone (enough to type on X11) cannot identify the owner of a selection.
+    pub fn selected_text(&self, same_window: impl Fn() -> bool) -> Result<Option<String>, PlatformError> {
+        let (conn, item) = {
+            let f = self.focus.lock().unwrap_or_else(|e| e.into_inner());
+            if f.behind || f.is_password != Some(false) {
+                return Err(PlatformError::Unsupported);
+            }
+            f.connection.clone().zip(f.item.clone()).ok_or(PlatformError::Unsupported)?
+        };
+        let query = async {
+            let proxy = TextProxy::builder(&conn)
+                .destination(item.0.as_str())
+                .map_err(|_| PlatformError::Unsupported)?
+                .path(item.1.as_str())
+                .map_err(|_| PlatformError::Unsupported)?
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+                .await
+                .map_err(|_| PlatformError::Unsupported)?;
+            selection_with(
+                async || {
+                    let Some((role, states)) = live_state(&conn, &item.0, &item.1).await else { return false };
+                    same_window() && self.confirms(&item, role, states)
+                },
+                async || proxy.get_n_selections().await.ok(),
+                async || {
+                    let (start, end) = proxy.get_selection(0).await.ok()?;
+                    Some((start, end, proxy.character_count().await.ok()?))
+                },
+                async |start, end| proxy.get_text(start, end).await.ok(),
+            )
+            .await
+        };
+        // One deadline for the whole exchange, even if the app stops answering mid-selection.
+        let limit = std::time::Duration::from_millis(750);
+        gtk::glib::MainContext::new()
+            .block_on(gtk::glib::future_with_timeout(limit, query))
+            .map_err(|_| PlatformError::Unsupported)?
+    }
+
     pub fn is_terminal(&self) -> bool {
         self.focus.lock().unwrap_or_else(|e| e.into_inner()).is_terminal
     }
@@ -119,8 +205,76 @@ impl Tracker {
     }
 }
 
+async fn live_state(conn: &zbus::Connection, bus: &str, path: &str) -> Option<(Role, StateSet)> {
+    let proxy = AccessibleProxy::builder(conn)
+        .destination(bus)
+        .ok()?
+        .path(path)
+        .ok()?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+        .ok()?;
+    Some((proxy.get_role().await.ok()?, proxy.get_state().await.ok()?))
+}
+
+/// AT-SPI offsets count characters. Never ask for the rest of the field (end = -1).
+async fn selection_with(
+    focused: impl AsyncFn() -> bool,
+    count: impl AsyncFn() -> Option<i32>,
+    bounds: impl AsyncFn() -> Option<(i32, i32, i32)>,
+    read: impl AsyncFn(i32, i32) -> Option<String>,
+) -> Result<Option<String>, PlatformError> {
+    let range = async || {
+        match count().await {
+            Some(0) => return Ok(None),
+            Some(1) => {}
+            _ => return Err(PlatformError::Unsupported),
+        }
+        let (start, end, total) = bounds().await.ok_or(PlatformError::Unsupported)?;
+        if start < 0 || end <= start || end > total {
+            return Err(PlatformError::Unsupported);
+        }
+        if (end - start) as usize > MAX_TEMPLATE_CHARS {
+            return Err(PlatformError::SelectionTooLong);
+        }
+        Ok(Some((start, end, total)))
+    };
+    let changed = PlatformError::FocusChanged { partly_in: false };
+    if !focused().await {
+        return Err(changed);
+    }
+    let original = range().await?;
+    let mut selected = None;
+    // The contents can change even when the offsets stay the same.
+    if let Some((start, end, _)) = original {
+        let length = (end - start) as usize;
+        for _ in 0..2 {
+            if !focused().await {
+                return Err(changed);
+            }
+            let text = read(start, end).await.ok_or(PlatformError::Unsupported)?;
+            if text.len() > 4 * length || text.chars().count() != length {
+                return Err(PlatformError::Unsupported);
+            }
+            if selected.as_ref().is_some_and(|old| old != &text) || range().await? != original {
+                return Err(changed);
+            }
+            selected = Some(text);
+        }
+    }
+    if !focused().await {
+        return Err(changed);
+    }
+    Ok(selected)
+}
+
 fn set_status(focus: &Mutex<Focus>, status: &str) {
     focus.lock().unwrap_or_else(|e| e.into_inner()).status = status.to_string();
+}
+
+fn is_text_field(role: &Role) -> bool {
+    matches!(role, Role::Text | Role::Entry | Role::PasswordText | Role::Terminal)
 }
 
 async fn role_of(conn: &AccessibilityConnection, event: &StateChangedEvent) -> Option<Role> {
@@ -158,6 +312,7 @@ async fn listen(focus: Arc<Mutex<Focus>>) -> Result<(), atspi::AtspiError> {
             None
         }
     };
+    focus.lock().unwrap_or_else(|e| e.into_inner()).connection = Some(conn.connection().clone());
     set_status(&focus, "connected");
     let mut events = Box::pin(conn.event_stream());
     let mut next_event = |cx: &mut Context<'_>| {
@@ -195,8 +350,7 @@ async fn listen(focus: Arc<Mutex<Focus>>) -> Result<(), atspi::AtspiError> {
             let role = role_of(&conn, &changed).await;
             let mut f = focus.lock().unwrap_or_else(|e| e.into_inner());
             f.is_password = role.as_ref().map(|r| *r == Role::PasswordText);
-            f.is_text_field =
-                role.as_ref().map(|r| matches!(r, Role::Text | Role::Entry | Role::PasswordText | Role::Terminal));
+            f.is_text_field = role.as_ref().map(is_text_field);
             f.is_terminal = role.as_ref().is_some_and(|r| *r == Role::Terminal);
             f.item = Some(item);
             f.behind = !tells_front;
@@ -220,6 +374,142 @@ mod tests {
     use super::*;
 
     #[test]
+    fn selection_reads_only_the_requested_characters_without_copying() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let result = zbus::block_on(selection_with(
+            async || {
+                calls.borrow_mut().push("focus");
+                true
+            },
+            async || {
+                calls.borrow_mut().push("count");
+                Some(1)
+            },
+            async || {
+                calls.borrow_mut().push("range");
+                Some((3, 5, 9))
+            },
+            async |a, b| {
+                assert_eq!((a, b), (3, 5));
+                calls.borrow_mut().push("text");
+                Some("日🙂".into())
+            },
+        ));
+        assert_eq!(result, Ok(Some("日🙂".into())));
+        assert_eq!(
+            *calls.borrow(),
+            ["focus", "count", "range", "focus", "text", "count", "range", "focus", "text", "count", "range", "focus"]
+        );
+    }
+
+    #[test]
+    fn a_live_unknown_or_password_role_blocks_even_the_selection_count() {
+        let tracker = Tracker::default();
+        let item = (":1.5".into(), "/field".into());
+        *tracker.focus.lock().unwrap() =
+            Focus { is_password: Some(false), is_text_field: Some(true), item: Some(item.clone()), ..Focus::default() };
+        for role in [Role::Unknown, Role::PasswordText] {
+            let result = zbus::block_on(selection_with(
+                async || tracker.confirms(&item, role, StateSet::new(State::Focused)),
+                async || panic!(),
+                async || panic!(),
+                async |_, _| panic!(),
+            ));
+            assert_eq!(result, Err(PlatformError::FocusChanged { partly_in: false }));
+        }
+    }
+
+    #[test]
+    fn missing_ambiguous_or_unbounded_selections_never_read_text() {
+        let tracker = Tracker::default();
+        assert_eq!(tracker.selected_text(|| panic!()), Err(PlatformError::Unsupported));
+        let check = |count, bounds| {
+            zbus::block_on(selection_with(
+                async || true,
+                async || count,
+                async || bounds,
+                async |_, _| panic!("read text"),
+            ))
+        };
+        assert_eq!(check(Some(0), None), Ok(None));
+        for count in [None, Some(-1), Some(2)] {
+            assert_eq!(check(count, Some((1, 2, 5))), Err(PlatformError::Unsupported));
+        }
+        for bounds in [None, Some((-1, 2, 5)), Some((2, 2, 5)), Some((3, 2, 5)), Some((1, 6, 5))] {
+            assert_eq!(check(Some(1), bounds), Err(PlatformError::Unsupported));
+        }
+        let long = MAX_TEMPLATE_CHARS as i32 + 1;
+        assert_eq!(check(Some(1), Some((0, long, long))), Err(PlatformError::SelectionTooLong));
+    }
+
+    #[test]
+    fn selection_must_stay_complete_and_focused_through_the_last_reply() {
+        use std::cell::Cell;
+        let changed = Err(PlatformError::FocusChanged { partly_in: false });
+        for fail_at in 0..4 {
+            let checks = Cell::new(0);
+            let reads = Cell::new(0);
+            let result = zbus::block_on(selection_with(
+                async || checks.replace(checks.get() + 1) != fail_at,
+                async || Some(1),
+                async || Some((1, 3, 5)),
+                async |_, _| {
+                    reads.set(reads.get() + 1);
+                    Some("ab".into())
+                },
+            ));
+            assert_eq!(result, changed);
+            assert_eq!(reads.get(), (fail_at - 1_i32).max(0));
+        }
+        let check = |end, second: &str| {
+            let read = Cell::new(false);
+            zbus::block_on(selection_with(
+                async || true,
+                async || Some(1),
+                async || Some((1, if read.get() { end } else { 3 }, 5)),
+                async |_, _| Some(if read.replace(true) { second } else { "ab" }.into()),
+            ))
+        };
+        assert_eq!(check(4, "ab"), changed);
+        assert_eq!(check(3, "cd"), changed);
+        assert_eq!(check(3, "a"), Err(PlatformError::Unsupported));
+    }
+
+    #[test]
+    fn the_last_event_cannot_vouch_for_the_current_focus() {
+        let tracker = Tracker::default();
+        let check = |answer| tracker.confirm_with(false, |_, _, _| answer);
+        let focused = Some((Role::Entry, StateSet::new(State::Focused)));
+        assert!(!check(focused));
+        assert!(tracker.confirm_with(true, |_, _, _| panic!("X11 has only a window")));
+        *tracker.focus.lock().unwrap() = Focus {
+            is_password: Some(false),
+            is_text_field: Some(true),
+            item: Some((":1.5".into(), "/field".into())),
+            ..Focus::default()
+        };
+        assert!(check(focused));
+        assert!(!check(None));
+        assert!(!check(Some((Role::Entry, StateSet::empty()))));
+        assert!(!check(Some((Role::PasswordText, StateSet::new(State::Focused)))));
+        assert!(!check(Some((Role::PageTab, StateSet::new(State::Focused)))));
+        for state in [State::Defunct, State::Stale, State::Invalid] {
+            assert!(!check(Some((Role::Entry, StateSet::new(State::Focused | state)))));
+        }
+        assert!(!tracker.confirm_with(false, |_, bus, path| {
+            assert_eq!((bus, path), (":1.5", "/field"));
+            tracker.focus.lock().unwrap().window(":1.9", true);
+            focused
+        }));
+        assert!(!check(focused));
+        tracker.focus.lock().unwrap().window(":1.5", true);
+        assert!(!tracker.confirm_with(false, |_, _, _| {
+            tracker.focus.lock().unwrap().item = Some((":1.5".into(), "/next".into()));
+            focused
+        }));
+    }
+
+    #[test]
     fn a_text_field_rules_a_terminal_out_only_while_its_app_is_in_front() {
         let tracker = Tracker::default();
         assert!(tracker.may_be_terminal(), "nothing is known yet");
@@ -231,7 +521,7 @@ mod tests {
         };
         assert!(!tracker.may_be_terminal());
         let window = |bus, in_front| tracker.focus.lock().unwrap().window(bus, in_front);
-        // Another app's window has no say in it.
+        // Another app losing focus says nothing about this field.
         window(":1.9", false);
         assert!(!tracker.may_be_terminal());
         window(":1.5", false);

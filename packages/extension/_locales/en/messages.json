@@ -16,7 +16,7 @@
     "description": "Accessible name of the small mic next to a text field"
   },
   "micTriggerHint": {
-    "message": "Press to dictate. Drag to move it out of the way.",
+    "message": "Press to dictate. Drag to move. Press Ctrl+Alt+Shift+V in the text field to focus the mic.",
     "description": "Tooltip on the small mic, which is both a button and draggable"
   },
   "micClear": {
@@ -35,7 +35,7 @@
     "message": "Don't use vtype on this site"
   },
   "panelNoField": {
-    "message": "Click a text field first."
+    "message": "Put the cursor back in the text field you want to use."
   },
   "panelUnavailable": {
     "message": "vtype is not available on this page. Reload the page and try again."
@@ -76,11 +76,14 @@
     "message": "Speech recognition failed ({code}).",
     "description": "{code} is the error code the recognition engine reported"
   },
+  "panelReplaceSelection": {
+    "message": "Replace selected text"
+  },
   "panelKeptFieldGone": {
     "message": "The text field is gone, so the text was kept here."
   },
   "panelKeptNotTarget": {
-    "message": "That field cannot take the text, so it was kept here."
+    "message": "The original field did not accept the text, so it was kept here."
   },
   "panelKeptComposing": {
     "message": "Text entry was busy (IME), so the text was kept here."
@@ -113,11 +116,20 @@
   "permissionGranted": {
     "message": "Allowed. You can close this tab."
   },
+  "permissionNoDevice": {
+    "message": "No microphone was found. Connect or enable a microphone, then try again."
+  },
+  "permissionBusy": {
+    "message": "The microphone could not be opened. Check whether another app is using it, then try again."
+  },
+  "permissionRetry": {
+    "message": "Try again"
+  },
   "permissionDenied": {
     "message": "Not allowed. Allow the microphone for this extension in the address bar's site settings, then press the button again."
   },
   "permissionAfter": {
-    "message": "To use vtype: focus a text field, rest the mouse on the small mic next to it, and press the mic in the panel."
+    "message": "Press the mic next to a text field to start or stop recording. With a keyboard, press Ctrl+Alt+Shift+V in the field to focus the mic, then Enter to operate it. Esc returns to the field."
   },
   "speech_title": {
     "message": "vtype speech recognition",
@@ -126,6 +138,12 @@
   "speech_consent_lead": {
     "message": "What you say is sent to Google by Google Chrome's speech recognition and comes back as text. vtype itself sends it nowhere.",
     "description": "Desktop app's speech page: shown before the first recording; the user must agree before anything is recognised"
+  },
+  "speech_consent_saving": {
+    "message": "Waiting for vtype to confirm your choices…"
+  },
+  "speech_consent_retry": {
+    "message": "vtype could not confirm your choices. Check the sign-in setting and press Agree again."
   },
   "speech_consent_button": {
     "message": "Agree and start"
@@ -171,7 +189,7 @@
     "message": "Rest the mouse on the mic"
   },
   "optionsHoverHint": {
-    "message": "Recording starts as soon as the panel opens by itself, so you can speak straight away. You can still press the mic to start and stop."
+    "message": "Recording starts when resting the pointer on the mic opens the panel. Focusing the mic with the keyboard leaves recording off. You can also press the mic to start or stop."
   },
   "optionsDisplayLegend": {
     "message": "Where the mic is shown"
@@ -192,7 +210,13 @@
     "message": "Saved."
   },
   "optionsFailed": {
-    "message": "Could not save the setting. vtype keeps starting when you press the mic."
+    "message": "Could not save the setting."
+  },
+  "optionsTriggerUnknown": {
+    "message": "Could not check how recording starts. Moving the pointer over the mic may start recording."
+  },
+  "optionsTriggerSaveFailed": {
+    "message": "Could not save the change. The current way to start recording is “{mode}”."
   },
   "optionsSitesTitle": {
     "message": "Sites vtype stays off on"
@@ -387,9 +411,17 @@
     "message": "That template is already there.",
     "description": "Desktop app: the selected text is already a template"
   },
+  "native_bubbleTemplateTooLong": {
+    "message": "Templates can have up to 8,000 characters. Select a shorter passage.",
+    "description": "Desktop app: the selection is longer than a template can hold"
+  },
   "native_bubbleTemplateFull": {
     "message": "Up to 100 templates. Tidy them up on the settings page.",
     "description": "Desktop app: there are already 100 templates"
+  },
+  "native_bubbleSelectionUnavailable": {
+    "message": "Could not verify the selection. Paste the text into Templates in Settings instead.",
+    "description": "Desktop app: no reliable way to read this app's selection"
   },
   "native_bubbleNoSelection": {
     "message": "Nothing was selected. Select some text and try again.",
@@ -407,6 +439,14 @@
     "message": "Your words are here because they couldn’t be inserted. Select a text field and try again.",
     "description": "Desktop app: words kept when no field is focused, focus moves, or pasting is unavailable"
   },
+  "native_keptCheckField": {
+    "message": "Some or all of these words may already be in the field. Check it before pasting.",
+    "description": "Desktop app: a previous insert may have partly succeeded"
+  },
+  "native_keptCopyAll": {
+    "message": "Copy full text",
+    "description": "Desktop app: recover all the original words without automatically inserting them"
+  },
   "native_keptCopy": {
     "message": "Copy",
     "description": "Desktop app: button in the kept words' bubble that copies them to the clipboard"
@@ -423,6 +463,10 @@
     "message": "Could not copy.",
     "description": "Desktop app: the kept words could not be copied to the clipboard"
   },
+  "native_bubbleSendSkipped": {
+    "message": "Could not confirm the same text field. Check the draft and send it yourself.",
+    "description": "Desktop app: a requested send was cancelled after inserting words"
+  },
   "native_bubbleKeysUnsupported": {
     "message": "The buttons cannot press keys on this screen.",
     "description": "Desktop app: the send / clear button cannot press keys here (e.g. Wayland)"
@@ -431,7 +475,7 @@
     "description": "Desktop app: shown above the mic icon while it waits (up to 10 seconds) for the extension in Chrome"
   },
   "native_notifyPasteManually": {
-    "message": "The text is on the clipboard. Press {key} to paste it.",
+    "message": "Copied the words that could not be inserted. Check what's already in the field. If needed, paste once with {key}.",
     "description": "Desktop app: notification when the text could only be put on the clipboard. {key} is the paste shortcut, Ctrl+V or ⌘+V"
   },
   "native_pageOpensOnce": {
@@ -447,11 +491,11 @@
     "description": "Desktop app: notification when recognized text was not typed because a password field is in front"
   },
   "native_notifyFocusChanged": {
-    "message": "The focused field changed, so vtype stopped typing.",
+    "message": "Typing stopped. Check the field to see how much went in.",
     "description": "Desktop app: notification when vtype stopped inserting recognized text because the focus moved while it was typing"
   },
   "native_notifyFocusChangedKept": {
-    "message": "The focused field changed before your words went in. They show above the mic when the recording ends.",
+    "message": "Could not confirm the input field. Your words will appear above the mic when recording ends.",
     "description": "Desktop app: message during a recording when the focus moved before any of the recognized text went in. The text is kept, and shows in the kept words' bubble after the recording"
   },
   "native_notifyTerminalNewlines": {
@@ -607,12 +651,17 @@
     "description": "Options page: how many replacements are stored. {count} is a number"
   },
   "optionsReplBadLines": {
-    "message": "Not saved (no => or nothing on its left): line {lines}",
+    "message": "Missing => or text on its left on these lines: {lines}.",
     "description": "Options page: replacement lines that could not be read. {lines} is a list of line numbers"
   },
-  "optionsReplTruncated": {
-    "message": "Saved the first 200. The rest were not saved.",
-    "description": "Options page: status when more than 200 replacements were written"
+  "optionsReplDuplicateLines": {
+    "message": "The text on the left repeats an earlier entry on these lines: {lines}."
+  },
+  "optionsReplTooMany": {
+    "message": "Enter up to {max} replacements."
+  },
+  "optionsReplNotSaved": {
+    "message": "Could not save the replacement table."
   },
   "optionsDiagReportNote": {
     "message": "Pasting this into a bug report makes the cause easier to find. It holds no audio and no transcript.",
@@ -667,7 +716,7 @@
     "description": "Options page: label of how the desktop app puts text into apps"
   },
   "optionsNativeInjectAuto": {
-    "message": "Type it (paste if that fails)",
+    "message": "Type first (paste only if typing cannot start)",
     "description": "Options page: type, and paste if typing does not work"
   },
   "optionsNativeInjectType": {
@@ -675,8 +724,23 @@
     "description": "Options page: always type the text"
   },
   "optionsNativeInjectPaste": {
-    "message": "Always paste it (the clipboard is put back)",
-    "description": "Options page: always paste the text (the clipboard is restored afterwards)"
+    "message": "Paste using the clipboard.",
+    "description": "Settings: how paste works"
+  },
+  "settings_injectAuto": {
+    "message": "Automatic"
+  },
+  "settings_injectPaste": {
+    "message": "Always paste"
+  },
+  "settings_injectHint": {
+    "message": "Automatic uses paste on Windows and “{typeFirst}” on macOS and X11. Wayland ignores this setting and tries the desktop portal first."
+  },
+  "settings_templatesLength": {
+    "message": "Enter a template between 1 and {max} characters long."
+  },
+  "settings_templatesMissing": {
+    "message": "This template was deleted while you were editing it. Save to add it again or cancel to discard the draft."
   },
   "settings_terminalNewlines": {
     "message": "Line breaks into terminals",
@@ -803,11 +867,11 @@
     "description": "Desktop app settings page: title of the templates section"
   },
   "settings_templatesLead": {
-    "message": "Texts the button at the mic's top left puts in with one click. You can also select text in another app, right-click the mic and choose \"Save the selection as a template\".",
+    "message": "Choose a template at the top left of the mic to insert it. In supported apps, select text, right-click the mic and choose \"Save the selection as a template\". Each template can have up to 8,000 characters.",
     "description": "Desktop app settings page: under the templates title. The floating mic's top-left button puts one in; selected text can be added from the mic's right-click menu"
   },
   "settings_templatesSendImmediate": {
-    "message": "Send right after choosing one (presses the send button's key)",
+    "message": "Send after inserting the whole template, only if vtype can confirm the same text field",
     "description": "Desktop app settings page: checkbox to press the send key right after a template went in"
   },
   "settings_templatesEmpty": {

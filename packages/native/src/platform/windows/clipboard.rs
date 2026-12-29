@@ -16,8 +16,12 @@ use windows_sys::Win32::System::Ole::{
     OleDuplicateData, CF_BITMAP, CF_DSPBITMAP, CF_DSPENHMETAFILE, CF_DSPMETAFILEPICT, CF_ENHMETAFILE, CF_GDIOBJFIRST,
     CF_GDIOBJLAST, CF_METAFILEPICT, CF_OWNERDISPLAY, CF_PALETTE, CF_PRIVATEFIRST, CF_PRIVATELAST,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO,
+    HWND_MESSAGE,
+};
 
+use super::uia::InputSource;
 use crate::platform::PlatformError;
 
 const CF_UNICODETEXT: u32 = 13;
@@ -62,6 +66,7 @@ impl Drop for Entry {
 
 struct ClipboardSnapshot {
     entries: Vec<Entry>,
+    markers: Vec<Entry>,
 }
 
 struct ClipboardOwner(HWND);
@@ -173,7 +178,7 @@ impl TemporaryClipboardText {
         let mut access = ClipboardAccess::open()?;
         let snapshot = collect_open(&access)?;
         let payload = unrecorded_text(text)?;
-        if !access.empty() {
+        if access.sequence() == 0 || !access.empty() {
             return Err(PlatformError::ClipboardUnavailable);
         }
         if !put_back(payload, |format, handle| access.set_raw(format, handle), || {}).is_empty() {
@@ -223,36 +228,32 @@ fn restore_open(access: &ClipboardAccess, mut snapshot: ClipboardSnapshot) -> Re
         &mut snapshot.entries,
         || access.empty(),
         |format, handle| access.set_raw(format, handle),
-        || mark_unrecorded(access),
+        || put_back(snapshot.markers, |format, handle| access.set_raw(format, handle), || {}),
     )
-    .map_err(|_| PlatformError::ClipboardRestoreFailed { paste_sent: false })
+    .map_err(|failed| {
+        if !failed.is_empty() {
+            tracing::warn!(count = failed.len(), "some clipboard formats could not be restored");
+        }
+        PlatformError::ClipboardRestoreFailed { paste_sent: false }
+    })
 }
 
 fn restore_after_empty(
     entries: &mut Vec<Entry>,
     empty: impl FnOnce() -> bool,
     set: impl FnMut(u32, HANDLE) -> bool,
-    mark: impl FnOnce(),
+    mark: impl FnOnce() -> Vec<u32>,
 ) -> Result<(), Vec<u32>> {
     if !empty() {
         return Err(Vec::new());
     }
-    let failed = put_back(std::mem::take(entries), set, mark);
+    let mut unmarked = Vec::new();
+    let mut failed = put_back(std::mem::take(entries), set, || unmarked = mark());
+    failed.extend(unmarked);
     if failed.is_empty() {
         Ok(())
     } else {
         Err(failed)
-    }
-}
-
-fn mark_unrecorded(access: &ClipboardAccess) {
-    match exclusion_markers() {
-        Ok(markers) => {
-            for format in put_back(markers, |format, handle| access.set_raw(format, handle), || {}) {
-                tracing::warn!(format, "could not mark the restored clipboard content");
-            }
-        }
-        Err(error) => tracing::warn!(error = %error, "could not prepare clipboard exclusion formats"),
     }
 }
 
@@ -280,15 +281,11 @@ fn collect(
     data: impl Fn(u32) -> HANDLE,
     duplicate: impl Fn(u32, HANDLE) -> HANDLE,
 ) -> Result<ClipboardSnapshot, PlatformError> {
-    let mut snapshot = ClipboardSnapshot { entries: Vec::new() };
+    let mut snapshot = ClipboardSnapshot { entries: Vec::new(), markers: Vec::new() };
     let mut format = 0;
     loop {
         let listed = next(format);
         if listed == 0 {
-            if format != 0 && snapshot.entries.is_empty() {
-                // A nonempty clipboard with no readable format is not an empty clipboard.
-                return Err(PlatformError::ClipboardUnavailable);
-            }
             return Ok(snapshot);
         }
         format = listed;
@@ -301,8 +298,8 @@ fn collect(
         }
         let source = data(format);
         if source.is_null() {
-            tracing::debug!(format, "a clipboard format without data was left out");
-            continue;
+            // Even one unavailable (e.g. delayed) format would be lost by EmptyClipboard.
+            return Err(PlatformError::ClipboardUnavailable);
         }
         let handle = duplicate(format, source);
         if handle.is_null() {
@@ -328,10 +325,14 @@ fn collect_open(access: &ClipboardAccess) -> Result<ClipboardSnapshot, PlatformE
         |format, source| unsafe { OleDuplicateData(source, format as u16, 0) },
     );
     if enum_failed {
-        Err(PlatformError::ClipboardUnavailable)
-    } else {
-        snapshot
+        return Err(PlatformError::ClipboardUnavailable);
     }
+    let mut snapshot = snapshot?;
+    // Prepare the history and cloud exclusions before risking the original clipboard.
+    if !snapshot.entries.is_empty() {
+        snapshot.markers = exclusion_markers()?;
+    }
+    Ok(snapshot)
 }
 
 fn register_format(name: &str) -> Result<u32, PlatformError> {
@@ -375,17 +376,68 @@ fn unrecorded_text(text: &str) -> Result<Vec<Entry>, PlatformError> {
     Ok(entries)
 }
 
-impl ClipboardSnapshot {
-    fn restore_if_unchanged(self, sequence: u32, expected_owner: HWND) -> Result<bool, PlatformError> {
-        if !sequence_is_current(sequence, unsafe { GetClipboardSequenceNumber() }) {
-            return Ok(false);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CopyState {
+    sequence: u32,
+    owner: HWND,
+    window: HWND,
+    pid: u32,
+}
+
+impl CopyState {
+    fn current() -> Self {
+        unsafe {
+            let sequence = GetClipboardSequenceNumber();
+            let owner = GetClipboardOwner();
+            let mut pid = 0;
+            let window = GetForegroundWindow();
+            // A sibling control can share both process and top-level window with the selection.
+            let mut gui = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+            if !owner.is_null() && (owner == window || (GetGUIThreadInfo(0, &mut gui) != 0 && owner == gui.hwndFocus)) {
+                GetWindowThreadProcessId(owner, &mut pid);
+            }
+            Self { sequence, owner, window, pid }
         }
-        if (unsafe { GetClipboardOwner() }) != expected_owner {
+    }
+
+    fn text(self) -> Option<String> {
+        // Hold the clipboard open across validation and reading. A separate arboard open
+        // could pick up a different copy between the owner check and GetClipboardData.
+        let _access = ClipboardAccess::open().ok()?;
+        if Self::current() != self {
+            return None;
+        }
+        unsafe {
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            // Delayed rendering can change the sequence during GetClipboardData.
+            if handle.is_null() || Self::current() != self {
+                return None;
+            }
+            let size = GlobalSize(handle);
+            if size == 0 || size > isize::MAX as usize {
+                return None;
+            }
+            let data = GlobalLock(handle).cast::<u16>();
+            if data.is_null() {
+                return None;
+            }
+            // The handle belongs to Windows. Never scan beyond its allocation or free it.
+            let units = std::slice::from_raw_parts(data, size / std::mem::size_of::<u16>());
+            let text = units.iter().position(|&u| u == 0).and_then(|n| String::from_utf16(&units[..n]).ok());
+            GlobalUnlock(handle);
+            text
+        }
+    }
+}
+
+impl ClipboardSnapshot {
+    fn restore_if_unchanged(self, expected: CopyState) -> Result<bool, PlatformError> {
+        if CopyState::current() != expected {
             return Ok(false);
         }
         let access =
             ClipboardAccess::open().map_err(|_| PlatformError::ClipboardRestoreFailed { paste_sent: false })?;
-        if !sequence_is_current(sequence, access.sequence()) || (unsafe { GetClipboardOwner() }) != expected_owner {
+        if CopyState::current() != expected {
             return Ok(false);
         }
         restore_open(&access, self)?;
@@ -393,29 +445,55 @@ impl ClipboardSnapshot {
     }
 }
 
-pub fn copy_selection_with_snapshot(
+pub(super) fn copy_selection_with_snapshot(
+    source: &InputSource,
     press_copy: impl FnOnce() -> Result<(), PlatformError>,
 ) -> Result<Option<String>, PlatformError> {
-    let (snapshot, sequence_before) = {
+    let (snapshot, before) = {
         let access = ClipboardAccess::open()?;
         (collect_open(&access)?, access.sequence())
     };
-    let mut clipboard = arboard::Clipboard::new().map_err(|_| PlatformError::ClipboardUnavailable)?;
-    if sequence_before != unsafe { GetClipboardSequenceNumber() } {
+    copy_with(
+        before,
+        (source.window, source.pid),
+        || source.is_current(),
+        press_copy,
+        CopyState::current,
+        CopyState::text,
+        |state| snapshot.restore_if_unchanged(state),
+    )
+}
+
+fn copy_with(
+    before: u32,
+    source: (HWND, u32),
+    focused: impl Fn() -> bool,
+    press_copy: impl FnOnce() -> Result<(), PlatformError>,
+    current: impl Fn() -> CopyState,
+    read: impl FnOnce(CopyState) -> Option<String>,
+    restore: impl FnOnce(CopyState) -> Result<bool, PlatformError>,
+) -> Result<Option<String>, PlatformError> {
+    if !focused() || !sequence_is_current(before, current().sequence) {
         return Err(PlatformError::ClipboardUnavailable);
     }
     press_copy()?;
     for _ in 0..10 {
         thread::sleep(Duration::from_millis(30));
-        let sequence = unsafe { GetClipboardSequenceNumber() };
-        if sequence == sequence_before {
+        if !focused() {
+            return Ok(None);
+        }
+        let state = current();
+        if state.sequence == before {
             continue;
         }
-        let owner = unsafe { GetClipboardOwner() };
-        let copied = clipboard.get_text().ok().filter(|text| !text.is_empty());
-        // Do not turn another copy into a template, or silently report success if
-        // the old clipboard could not be put back.
-        return if snapshot.restore_if_unchanged(sequence, owner)? { Ok(copied) } else { Ok(None) };
+        if state.sequence == 0 || state.owner.is_null() || (state.window, state.pid) != source {
+            return Ok(None);
+        }
+        let Some(text) = read(state).filter(|text| !text.is_empty()) else { return Ok(None) };
+        if !focused() || current() != state || !restore(state)? {
+            return Ok(None);
+        }
+        return Ok(Some(text));
     }
     Ok(None)
 }
@@ -499,14 +577,17 @@ mod tests {
         }
     }
 
-    fn collected(duplicate: impl Fn(u32, HANDLE) -> HANDLE) -> Result<ClipboardSnapshot, PlatformError> {
+    fn collected(
+        missing: Option<u32>,
+        duplicate: impl Fn(u32, HANDLE) -> HANDLE,
+    ) -> Result<ClipboardSnapshot, PlatformError> {
         let next = |format| match format {
             0 => 13,
             13 => 49200,
             49200 => 49300,
             _ => 0,
         };
-        let data = |format| if format == 49200 { std::ptr::null_mut() } else { 1 as HANDLE };
+        let data = |format| if Some(format) == missing { std::ptr::null_mut() } else { std::ptr::dangling_mut() };
         collect(next, data, duplicate)
     }
 
@@ -526,14 +607,25 @@ mod tests {
     }
 
     #[test]
-    fn a_listed_format_without_data_does_not_keep_the_others_from_being_kept() {
-        let snapshot = collected(|_, _| unsafe { GlobalAlloc(GMEM_MOVEABLE, 4) }).unwrap();
-        assert_eq!(snapshot.entries.iter().map(|e| e.format).collect::<Vec<_>>(), [13, 49300]);
+    fn an_unreadable_format_anywhere_prevents_overwriting_the_clipboard() {
+        for missing in [13, 49200, 49300] {
+            let result = collected(Some(missing), |_, _| unsafe { GlobalAlloc(GMEM_MOVEABLE, 4) });
+            assert!(matches!(result, Err(PlatformError::ClipboardUnavailable)));
+        }
     }
 
     #[test]
     fn data_that_cannot_be_copied_is_reported_as_clipboard_unavailable() {
-        assert!(matches!(collected(|_, _| std::ptr::null_mut()), Err(PlatformError::ClipboardUnavailable)));
+        for failed in [13, 49200, 49300] {
+            let result = collected(None, |format, _| {
+                if format == failed {
+                    std::ptr::null_mut()
+                } else {
+                    unsafe { GlobalAlloc(GMEM_MOVEABLE, 4) }
+                }
+            });
+            assert!(matches!(result, Err(PlatformError::ClipboardUnavailable)));
+        }
     }
 
     #[test]
@@ -548,7 +640,7 @@ mod tests {
 
     #[test]
     fn empty_failure_does_not_give_up_snapshot_entries() {
-        let snapshot = collected(|_, _| unsafe { GlobalAlloc(GMEM_MOVEABLE, 4) }).unwrap();
+        let snapshot = collected(None, |_, _| unsafe { GlobalAlloc(GMEM_MOVEABLE, 4) }).unwrap();
         let mut entries = snapshot.entries;
         let calls = std::cell::Cell::new(0);
         let result = restore_after_empty(
@@ -560,10 +652,36 @@ mod tests {
             },
             || panic!("the original clipboard is still intact"),
         );
-        assert!(result.is_err());
+        assert_eq!(result, Err(vec![]));
         assert_eq!(calls.get(), 0);
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.iter().map(|e| e.format).collect::<Vec<_>>(), [13, 49200, 49300]);
         drop(entries);
+    }
+
+    #[test]
+    fn partial_restore_reports_the_missing_format_and_keeps_restoring() {
+        let mut entries = collected(None, |_, _| unsafe { GlobalAlloc(GMEM_MOVEABLE, 4) }).unwrap().entries;
+        let mut restored = Vec::new();
+        let marked = std::cell::Cell::new(false);
+        let result = restore_after_empty(
+            &mut entries,
+            || true,
+            |format, handle| {
+                if format == 49200 {
+                    return false;
+                }
+                restored.push(Entry { format, handle });
+                true
+            },
+            || {
+                marked.set(true);
+                vec![49400] // One exclusion marker also failed.
+            },
+        );
+        assert_eq!(result, Err(vec![49200, 49400]));
+        assert!(entries.is_empty());
+        assert_eq!(restored.iter().map(|e| e.format).collect::<Vec<_>>(), [13, 49300]);
+        assert!(marked.get());
     }
 
     #[test]
@@ -571,6 +689,92 @@ mod tests {
         assert!(sequence_is_current(7, 7));
         assert!(!sequence_is_current(7, 8));
         assert!(!sequence_is_current(0, 0));
+    }
+
+    fn copy_state(sequence: u32) -> CopyState {
+        let window = std::ptr::dangling_mut();
+        CopyState { sequence, owner: window, window, pid: 7 }
+    }
+
+    #[test]
+    fn a_copy_from_another_process_window_or_unknown_owner_is_never_read_or_restored() {
+        let fresh = copy_state(11);
+        for change in [
+            CopyState { pid: 8, ..fresh },
+            CopyState { pid: 0, ..fresh },
+            CopyState { window: std::ptr::null_mut(), ..fresh },
+            CopyState { owner: std::ptr::null_mut(), ..fresh },
+            copy_state(0),
+            copy_state(10),
+        ] {
+            let state = std::cell::Cell::new(copy_state(10));
+            let result = copy_with(
+                10,
+                (fresh.window, fresh.pid),
+                || true,
+                || {
+                    state.set(change);
+                    Ok(())
+                },
+                || state.get(),
+                |_| panic!("unrelated clipboard"),
+                |_| panic!("must not restore over it"),
+            );
+            assert_eq!(result, Ok(None));
+        }
+    }
+
+    #[test]
+    fn only_a_fresh_copy_from_the_same_field_can_become_a_template() {
+        let fresh = copy_state(11);
+        let source = (fresh.window, fresh.pid);
+        for (before, focused) in [(0, true), (9, true), (10, false)] {
+            let result = copy_with(
+                before,
+                source,
+                || focused,
+                || panic!("snapshot is stale or focus moved"),
+                || copy_state(10),
+                |_| unreachable!(),
+                |_| unreachable!(),
+            );
+            assert_eq!(result, Err(PlatformError::ClipboardUnavailable));
+        }
+
+        let copy = |after, same_field, text: Option<&str>, restored: Option<_>| {
+            let state = std::cell::Cell::new(copy_state(10));
+            let focused = std::cell::Cell::new(true);
+            copy_with(
+                10,
+                source,
+                || focused.get(),
+                || {
+                    state.set(fresh);
+                    Ok(())
+                },
+                || state.get(),
+                |seen| {
+                    assert_eq!(seen, fresh);
+                    focused.set(same_field);
+                    state.set(after);
+                    text.map(str::to_owned)
+                },
+                |seen| {
+                    assert_eq!(seen, fresh);
+                    restored.expect("ambiguous copy must be left alone")
+                },
+            )
+        };
+        let text = Some("選択🎤");
+        let different_owner = CopyState { owner: std::ptr::null_mut(), ..fresh };
+        assert_eq!(copy(fresh, false, text, None), Ok(None));
+        assert_eq!(copy(different_owner, true, text, None), Ok(None));
+        assert_eq!(copy(copy_state(12), true, text, None), Ok(None));
+        assert_eq!(copy(fresh, true, None, None), Ok(None));
+        assert_eq!(copy(fresh, true, text, Some(Ok(false))), Ok(None));
+        let failure = PlatformError::ClipboardRestoreFailed { paste_sent: false };
+        assert_eq!(copy(fresh, true, text, Some(Err(failure.clone()))), Err(failure));
+        assert_eq!(copy(fresh, true, text, Some(Ok(true))), Ok(text.map(str::to_owned)));
     }
 
     #[test]

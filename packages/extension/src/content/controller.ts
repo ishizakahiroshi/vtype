@@ -7,8 +7,8 @@
 //   the next interim follows it. Stopping only ends recognition: nothing is inserted again, so
 //   the text cannot land twice (C7d replaced the old "collect in the panel, insert on stop").
 // - The panel's text line is now only a fallback: it shows what could not be written into the
-//   field (field gone, turned into a password field, IME still composing). That leftover is
-//   inserted on the next stop or send.
+//   field (field gone, turned into a password field, IME still composing). Moving those words
+//   to a different field always takes an explicit Insert.
 // - The content script never touches the speech recognition or microphone APIs: recognition
 //   runs in the offscreen document, reached through the background (shared/messages.ts).
 
@@ -52,6 +52,8 @@ export interface ContentRuntime {
 
 export interface ControllerOptions {
   anchor: Anchor;
+  /** Resume following focus after the last write has settled. */
+  onIdle?: () => void;
   /** chrome.runtime; null outside an extension (then the mic only shows a message). */
   runtime: ContentRuntime | null;
   language?: string;
@@ -81,6 +83,8 @@ export interface Controller {
   readonly field: Element | null;
   /** Text kept in the panel (confirmed, not inserted yet). */
   readonly pendingText: string;
+  /** Stop if the page took away the field, including the last available stop button. */
+  checkField(): void;
   /** Hook the panel's buttons up. Safe to call repeatedly with the same panel. */
   wire(ui: Panel): void;
   /** What the panel's mic does. */
@@ -116,6 +120,10 @@ export function separatorBefore(previous: string, next: string): string {
   return /[A-Za-z0-9.,!?;:)'"]$/.test(previous) && /^[A-Za-z0-9('"]/.test(trimmed) ? " " : "";
 }
 
+function isActiveField(field: Element): boolean {
+  return field.isConnected && deepActiveElement(field.ownerDocument) === field && resolveTarget(field) === field;
+}
+
 /**
  * C7g: since a mic can be pressed on a field that was never clicked, the field may not have
  * the caret at all. An unfocused `input` reports `selectionStart` 0, so what is dictated would
@@ -131,8 +139,9 @@ export function focusForDictation(field: Element): void {
   try {
     if (field instanceof HTMLElement) field.focus({ preventScroll: true });
   } catch {
-    return; // a field that refuses focus is still dictated into, at whatever caret it reports
+    return;
   }
+  if (!isActiveField(field)) return; // focus handlers can redirect focus or change the input type
   const editable = field as { value?: unknown; setSelectionRange?: (a: number, b: number) => void };
   try {
     if (typeof editable.value === "string" && typeof editable.setSelectionRange === "function") {
@@ -169,7 +178,12 @@ export function createController(options: ControllerOptions): Controller {
   let field: Element | null = null;
   /** Finals stay here, in order, until the field accepts them. */
   let confirmed = "";
+  // Unwritten finals belong to their field, never to the next recording. Do not keep a
+  // detached page subtree alive just to identify the field.
+  type Kept = { owner: WeakRef<Element> | null; text: string };
+  const kept: Kept[] = [];
   let interim: string | null = null;
+  let preview: { id: number; text: string } | null = null;
   let live: LiveInsert | null = null;
   let lastWrite: Promise<void> | null = null;
   /** Whether this session managed to write anything into the field (for the end message). */
@@ -183,14 +197,29 @@ export function createController(options: ControllerOptions): Controller {
   let autoStartTimer: ReturnType<typeof setTimeout> | null = null;
 
   function render(): void {
-    // C7d: the panel shows text only when it could not be written into the field.
-    ui?.setTranscript(confirmed, "");
+    // Don't present another field's words as part of this recording.
+    const pending = phase === "idle" ? kept[0]?.text ?? "" : confirmed;
+    const tail = live?.active === false ? preview?.text : live?.deferredText;
+    ui?.setTranscript(pending, tail);
+  }
+
+  function takeKept(target: Element): string {
+    const index = kept.findIndex((entry) => entry.owner?.deref() === target);
+    return index < 0 ? "" : kept.splice(index, 1)[0].text;
   }
 
   function message(text: string | null, withPermissionAction = false): void {
     if (ui === null) return;
     if (withPermissionAction) {
       ui.setMessage(text, { label: t("panelOpenPermission"), run: openPermissionPage });
+    } else if (phase === "idle" && kept.length > 0) {
+      const entry = kept[0];
+      const reason = entry.owner?.deref()?.isConnected ? t("panelKeptNotTarget") : t("panelKeptFieldGone");
+      ui.setMessage(text ?? reason, {
+        label: t("native_keptInsert"),
+        replaceLabel: t("panelReplaceSelection"),
+        run: () => recover(entry),
+      });
     } else {
       ui.setMessage(text);
     }
@@ -232,18 +261,25 @@ export function createController(options: ControllerOptions): Controller {
 
   function toIdle(): void {
     clearTimers();
+    if (confirmed !== "") {
+      const owner = field?.isConnected && resolveTarget(field) === field ? new WeakRef(field) : null;
+      kept.unshift({ owner, text: confirmed });
+      confirmed = "";
+    }
+    field = null;
     phase = "idle";
     sessionId = null;
     ui?.setState("idle");
+    options.onIdle?.();
+    render();
+    if (kept.length > 0) message(null);
   }
 
   /** End the session without the background (unreachable): keep whatever the panel holds. */
   function failLocally(text: string): void {
     live?.end();
     live = null;
-    field = null;
     toIdle();
-    render();
     message(text);
   }
 
@@ -260,7 +296,7 @@ export function createController(options: ControllerOptions): Controller {
   function start(retriesLeft: number | null = null): void {
     clearAutoStartRetry();
     const target = anchor.target;
-    if (target === null || resolveTarget(target) !== target) {
+    if (!target?.isConnected || resolveTarget(target) !== target) {
       message(t("panelNoField"));
       return;
     }
@@ -288,9 +324,15 @@ export function createController(options: ControllerOptions): Controller {
     phase = "recording";
     // C7g: give the field the caret first if it has none, or the caret reads as position 0.
     focusForDictation(target);
+    if (!isActiveField(target) || anchor.target !== target) {
+      failLocally(t("panelNoField"));
+      return;
+    }
     // C7d: from this moment what is heard goes into the field itself, at the caret it has now.
+    confirmed = takeKept(target);
     live = beginLiveInsert(target, { protectEdits: confirmed !== "" });
     interim = null;
+    preview = null;
     lastWrite = null;
     wroteIntoField = false;
     ui?.setState("recording");
@@ -317,6 +359,23 @@ export function createController(options: ControllerOptions): Controller {
     }, STOP_TIMEOUT_MS);
   }
 
+  function checkField(): void {
+    if (field === null || (field.isConnected && resolveTarget(field) === field)) return;
+    // If the only draft disappeared, rescue this session's finals too, never the rest
+    // of the draft. They must not be replayed automatically, even if the node returns.
+    if (
+      !field.isConnected &&
+      !resolveTarget(deepActiveElement(field.ownerDocument)) &&
+      !anchor.fields.some((other) => other.isConnected && resolveTarget(other) === other)
+    ) {
+      confirmed = joinSegments(live?.committedText ?? "", confirmed);
+    }
+    field = null;
+    submitAfterFinish = false;
+    live?.end();
+    if (phase === "recording") stop();
+  }
+
   function keptMessage(result: LiveResult): string {
     if (result.ok) return "";
     if (result.reason === "disconnected") return t("panelKeptFieldGone");
@@ -335,9 +394,32 @@ export function createController(options: ControllerOptions): Controller {
     return { text: t("panelOtherError", { code: code ?? "unknown" }), permission: false };
   }
 
+  /** Destructive actions require agreement with the real caret, including inside a shadow root. */
+  function activeTarget(): Element | null {
+    const target = anchor.target;
+    if (target === null || ui?.field !== target || (phase !== "idle" && target !== field)) return null;
+    return isActiveField(target) ? target : null;
+  }
+
   function doSubmit(target: Element): void {
+    if (target !== activeTarget() || isComposing(target)) {
+      message(t("panelNoField"));
+      return;
+    }
     const result = submitFrom(target);
     message(result.submitted ? null : t("panelNotSubmitted"));
+  }
+
+  function recover(entry: Kept): void {
+    if (phase !== "idle" || kept[0] !== entry) return;
+    const target = activeTarget();
+    if (target === null || isComposing(target)) {
+      message(t("panelNoField"));
+      return;
+    }
+    kept.shift();
+    confirmed = entry.text;
+    void insertKept(target, false);
   }
 
   /**
@@ -348,30 +430,35 @@ export function createController(options: ControllerOptions): Controller {
    * submitting an empty field is worse than not submitting.
    */
   async function onSend(): Promise<void> {
+    const target = activeTarget();
+    if (target === null) {
+      message(t("panelNoField"));
+      return;
+    }
     if (phase !== "idle") {
-      submitAfterFinish = true;
       const id = sessionId;
       if (id === null) return;
+      submitAfterFinish = true;
       send({ target: "background", type: "stop", sessionId: id });
       if (sessionId !== id) return;
       await finish("user");
       return;
     }
-    const target = anchor.target;
-    if (target === null || resolveTarget(target) !== target) {
-      message(t("panelNoField"));
-      return;
-    }
+    confirmed = takeKept(target);
     if (confirmed === "") {
       doSubmit(target);
       return;
     }
-    // An idle send owns the same pending text until insertion or refusal.
+    await insertKept(target, true);
+  }
+
+  async function insertKept(target: Element, submit: boolean): Promise<void> {
     field = target;
-    live = beginLiveInsert(target);
+    live = beginLiveInsert(target, { protectEdits: true });
     interim = null;
+    preview = null;
     phase = "stopping";
-    submitAfterFinish = true;
+    submitAfterFinish = submit;
     lastWrite = writeLive(live);
     await finish("user");
   }
@@ -384,30 +471,35 @@ export function createController(options: ControllerOptions): Controller {
       sessionId = null;
       clearTimers();
       phase = "stopping";
-      if (lastWrite !== null) {
+      if (lastWrite !== null && session.active) {
         ui?.setState("processing");
         await lastWrite;
       }
       if (live !== session) return;
     }
+    if (session) recoverRolledBack(session);
     let wantSubmit = false;
     if (reason === "user" && session?.active && !isComposing(session.field)) {
       // Retry kept text through the same guard, never over a changed selection.
+      if (confirmed === "") confirmed = session.deferredText.trim();
       if (confirmed !== "") {
         await writeLive(session);
         if (live !== session) return;
+        recoverRolledBack(session);
       }
-      wantSubmit = submitAfterFinish && confirmed === "";
+      wantSubmit = submitAfterFinish && session.active && confirmed === "" && activeTarget() === target;
+    } else if (reason === "user" && submitAfterFinish && preview && !session?.active) {
+      // Send interrupts the grace period. Keep a refused preview if no final replaced it.
+      confirmed = joinSegments(confirmed, preview.text);
     }
+    preview = null;
     submitAfterFinish = false;
-    live?.end();
+    live?.end(reason === "user" || reason === "silence");
     live = null;
     const wroteAnything = wroteIntoField;
     wroteIntoField = false;
     const text = confirmed;
-    field = null;
     toIdle();
-    render();
 
     if (reason === "user") {
       if (wantSubmit && target !== null) doSubmit(target);
@@ -429,6 +521,11 @@ export function createController(options: ControllerOptions): Controller {
     }
   }
 
+  function recoverRolledBack(session: LiveInsert): void {
+    const lost = session.takeRolledBack();
+    if (lost) confirmed = joinSegments(lost, confirmed);
+  }
+
   /**
    * C7d: a result goes into the field right away. A final segment stays (the next interim
    * follows it); an interim replaces the previous one. What cannot be written is kept in the
@@ -438,6 +535,7 @@ export function createController(options: ControllerOptions): Controller {
     // One writer owns the pending prefix, even across an IME wait. Later finals append
     // to it, while newer interims replace older ones.
     while (confirmed !== "" || interim !== null) {
+      recoverRolledBack(session);
       const prefix = confirmed;
       const body = prefix || interim || "";
       if (prefix === "") interim = null;
@@ -450,16 +548,15 @@ export function createController(options: ControllerOptions): Controller {
           })
         : session.update(text));
       if (live !== session) return;
+      recoverRolledBack(session);
       if (!result.ok) {
         interim = null;
         render();
         message(keptMessage(result));
         break;
       }
-      if (prefix !== "") {
-        render();
-        message(null);
-      }
+      render();
+      if (prefix !== "") message(null);
     }
     lastWrite = null;
   }
@@ -479,15 +576,19 @@ export function createController(options: ControllerOptions): Controller {
       return;
     }
     if (event.kind === "result") {
-      // Late results of a replaced instance (isCurrent: false) are kept on purpose.
-      ui?.waveform.noteTranscript(event.transcript, event.isFinal);
       const body = event.transcript.trim();
-      if (live === null || (!event.isFinal && body === "")) return;
-      if (event.isFinal && body !== "") {
+      // A late final can still settle its own interim after stop, never clear a newer one.
+      const id = event.recognitionId;
+      if (live === null || (body === "" && (!event.isFinal || id !== preview?.id))) return;
+      if (!event.isFinal && preview && id < preview.id) return;
+      ui?.waveform.noteTranscript(event.transcript, event.isFinal);
+      if (event.isFinal) {
         confirmed = joinSegments(confirmed, body);
-        interim = null;
+        if (preview && id >= preview.id) preview = null;
+        interim = body === "" ? "" : preview?.text ?? null;
       } else {
-        interim = body; // An empty final removes the previous interim.
+        preview = { id, text: body };
+        interim = body;
       }
       lastWrite ??= writeLive(live);
       return;
@@ -524,8 +625,17 @@ export function createController(options: ControllerOptions): Controller {
     void onSend();
   }
 
+  function guardClear(): boolean {
+    const target = activeTarget();
+    if (target !== null && phase !== "stopping" && !isComposing(target)) return true;
+    message(t("panelNoField"));
+    return false;
+  }
+
   /** × emptied the field: start writing again from the beginning of the empty field (C7d 6). */
   function clearHandler(): void {
+    preview = null;
+    interim = null;
     live?.resync();
   }
 
@@ -540,11 +650,14 @@ export function createController(options: ControllerOptions): Controller {
       return field;
     },
     get pendingText() {
-      return confirmed;
+      return confirmed || kept[0]?.text || "";
     },
+    checkField,
     wire(panel: Panel): void {
       if (ui === panel) return;
+      if (ui?.canClear === guardClear) ui.canClear = null;
       ui = panel;
+      panel.canClear = guardClear;
       panel.onMic = toggle;
       panel.onSend = sendHandler;
       panel.onClear = clearHandler;
@@ -554,9 +667,16 @@ export function createController(options: ControllerOptions): Controller {
     autoStart,
     dispose(): void {
       if (sessionId !== null) send({ target: "background", type: "stop", sessionId });
+      sessionId = null;
+      field = null;
+      kept.length = 0;
+      confirmed = "";
+      preview = null;
+      interim = null;
       clearTimers();
       clearAutoStartRetry();
       runtime?.onMessage.removeListener(onMessage);
+      if (ui?.canClear === guardClear) ui.canClear = null;
       if (ui !== null && ui.onMic === toggle) ui.onMic = null;
       if (ui !== null && ui.onSend === sendHandler) ui.onSend = null;
       if (ui !== null && ui.onClear === clearHandler) ui.onClear = null;

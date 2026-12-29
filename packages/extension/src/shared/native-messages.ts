@@ -52,6 +52,7 @@ export type NativeToExtension =
   | { readonly type: "stop" }
   | { readonly type: "set-mode"; readonly mode: InputMode }
   | { readonly type: "get-state" }
+  | { readonly type: "consent-saved"; readonly ok: boolean }
   | { readonly type: "native-config"; readonly config: NativeConfig }
   | { readonly type: "open-options" };
 
@@ -69,7 +70,7 @@ export type ExtensionToNative =
   | {
       readonly type: "session";
       readonly event: NativeSessionEvent;
-      /** Source cycle, for diagnosing late results without logging what was said. */
+      /** Match the start of speech and interim words to their own cycle's final. */
       readonly recognitionId?: number;
       readonly isCurrent?: boolean;
     }
@@ -160,6 +161,8 @@ export function isNativeToExtension(m: unknown): m is NativeToExtension {
       return isInputMode(r.mode);
     case "native-config":
       return isNativeConfig(r.config);
+    case "consent-saved":
+      return typeof r.ok === "boolean";
     case "stop":
     case "get-state":
     case "open-options":

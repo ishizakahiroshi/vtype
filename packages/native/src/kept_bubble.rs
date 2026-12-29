@@ -6,6 +6,25 @@
 //! Units are the system's: pixels at 100 % on Windows and GTK, points on macOS. The drawing is
 //! scaled to the screen.
 
+use crate::i18n::t;
+
+/// An interrupted insert can leave part of the words in the field. In that case only
+/// the explicit copy action and close are available, including in the hit test.
+pub struct KeptView {
+    pub text: String,
+    pub copy_only: bool,
+}
+
+impl KeptView {
+    pub fn labels(&self) -> [String; 3] {
+        if self.copy_only {
+            [t("native_keptCheckField"), t("native_keptCopyAll"), String::new()]
+        } else {
+            [t("native_keptCaption"), t("native_keptCopy"), t("native_keptInsert")]
+        }
+    }
+}
+
 /// As wide as the speech bubble.
 pub const WIDTH: f32 = 320.0;
 pub const PADDING: f32 = 10.0;
@@ -75,7 +94,7 @@ pub struct Layout {
 
 /// Where everything goes, from the measured heights of the caption and the words (wrapped at
 /// `CAPTION_WIDTH` and `TEXT_WIDTH`) and the widths of the two buttons' labels.
-pub fn layout(caption_height: f32, text_height: f32, copy_label: f32, insert_label: f32) -> Layout {
+pub fn layout(caption_height: f32, text_height: f32, copy_label: f32, insert_label: Option<f32>) -> Layout {
     let caption = Area { x: PADDING, y: PADDING, width: CAPTION_WIDTH, height: caption_height };
     let close_bottom = CLOSE_INSET + CLOSE_SIZE;
     let text = Area {
@@ -86,14 +105,14 @@ pub fn layout(caption_height: f32, text_height: f32, copy_label: f32, insert_lab
     };
     let row = text.y + text.height + GAP + 2.0;
     let copy = Area { x: PADDING, y: row, width: copy_label + BUTTON_PADDING * 2.0, height: BUTTON_HEIGHT };
-    let insert = Area {
+    let insert = insert_label.map_or_else(Area::default, |label| Area {
         x: copy.x + copy.width + BUTTON_GAP,
         y: row,
-        width: insert_label + BUTTON_PADDING * 2.0,
+        width: label + BUTTON_PADDING * 2.0,
         height: BUTTON_HEIGHT,
-    };
+    });
     // Wider only for labels a translation made long.
-    let width = WIDTH.max(insert.x + insert.width + PADDING);
+    let width = WIDTH.max((copy.x + copy.width).max(insert.x + insert.width) + PADDING);
     let close = Area { x: width - CLOSE_INSET - CLOSE_SIZE, y: CLOSE_INSET, width: CLOSE_SIZE, height: CLOSE_SIZE };
     Layout { width, height: row + BUTTON_HEIGHT + PADDING, caption, text, copy, insert, close }
 }
@@ -118,7 +137,7 @@ mod tests {
     use super::*;
 
     fn sample() -> Layout {
-        layout(16.0, 38.0, 30.0, 90.0)
+        layout(16.0, 38.0, 30.0, Some(90.0))
     }
 
     #[test]
@@ -137,16 +156,29 @@ mod tests {
 
     #[test]
     fn a_short_caption_still_clears_the_close_button() {
-        let l = layout(4.0, 20.0, 30.0, 90.0);
+        let l = layout(4.0, 20.0, 30.0, Some(90.0));
         assert!(l.text.y >= l.close.y + l.close.height);
     }
 
     #[test]
     fn long_labels_widen_the_bubble_and_keep_close_in_the_corner() {
-        let l = layout(16.0, 20.0, 150.0, 200.0);
+        let l = layout(16.0, 20.0, 150.0, Some(200.0));
         assert!(l.width > WIDTH);
         assert_eq!(l.insert.x + l.insert.width + PADDING, l.width);
         assert_eq!(l.close.x + l.close.width, l.width - CLOSE_INSET);
+    }
+
+    #[test]
+    fn a_partial_insert_has_no_insert_label_or_hit_area() {
+        let view = KeptView { text: "abc".into(), copy_only: true };
+        let [caption, copy, insert] = view.labels();
+        assert!(!caption.is_empty() && !copy.is_empty() && insert.is_empty());
+        let l = layout(16.0, 38.0, 30.0, None);
+        let old = sample().insert;
+        assert_eq!(l.insert, Area::default());
+        assert_eq!(l.button_at(old.x + 4.0, old.y + 4.0), None);
+        assert_eq!(l.button_at(l.copy.x + 4.0, l.copy.y + 4.0), Some(KeptButton::Copy));
+        assert_eq!(l.button_at(l.close.x + 4.0, l.close.y + 4.0), Some(KeptButton::Close));
     }
 
     #[test]

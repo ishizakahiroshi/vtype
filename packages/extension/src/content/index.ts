@@ -3,7 +3,7 @@
 // Watches focus, asks detect.ts whether the focused element is a target, and moves the anchor
 // (anchor.ts) to it. The panel's mic drives controller.ts, which asks the background to run
 // recognition in the offscreen document; nothing here touches the speech or media APIs.
-// v1 has no keyboard shortcut (owner's decision, 2026-09-19).
+// Keyboard navigation only moves focus. Starting still requires a press or an opted-in hover.
 // C7e: pressing the thin mic starts and stops the recording (the default `click` setting); with
 // the `hover` setting the panel opening starts it by itself. Either way the panel is held open
 // until the recording ends. The setting comes from chrome.storage.sync and can change while the
@@ -140,8 +140,9 @@ export function startContentScript(options: StartOptions = {}): ContentScript {
     // cannot start, because nobody pressed anything — except when the mic could not be seen:
     // it waits until the mic has been in view long enough, and says why if that never comes.
     onOpenChange: (open) => {
-      if (open && trigger === "hover") recorder?.autoStart();
+      if (open && trigger === "hover" && !anchor.root?.activeElement) recorder?.autoStart();
     },
+    onInvalidated: () => recorder?.checkField(),
     // While a recording runs the panel must stay: it holds the button that stops it.
     canAutoClose: () => recorder === null || recorder.phase === "idle",
     // C7g: and it must not walk off to another field while that recording runs either.
@@ -170,6 +171,8 @@ export function startContentScript(options: StartOptions = {}): ContentScript {
   const controller = createController({
     anchor,
     runtime: options.runtime !== undefined ? options.runtime : extensionRuntime(),
+    // Focus may have moved while the panel was locked to the recording.
+    onIdle: () => follow(resolveTarget(deepActiveElement(doc))),
     ...(options.language !== undefined ? { language: options.language } : {}),
     // A page can hide a mic (or slide it under the pointer) to get a press the user meant for
     // something else: a recording starts only from a control the user could really see.
@@ -259,6 +262,7 @@ export function startContentScript(options: StartOptions = {}): ContentScript {
       pageChanged = false;
       anchor.remeasure();
     }
+    controller.checkField();
     anchor.setMics(fieldsForMics());
     wireUi();
   }
@@ -313,6 +317,10 @@ export function startContentScript(options: StartOptions = {}): ContentScript {
     const host = anchor.host;
     // Our own host being added to <html> is not a reason to look at the page again.
     if (host !== null && records.every((r) => r.target === host || host.contains(r.target))) return;
+    const field = controller.field;
+    if (field && (!field.isConnected || records.some((r) => r.target === field && r.type === "attributes"))) {
+      controller.checkField();
+    }
     scheduleRescan();
   }
 
@@ -328,6 +336,7 @@ export function startContentScript(options: StartOptions = {}): ContentScript {
   // document (the event stops at the shadow boundary once target and relatedTarget retarget
   // to the same host), so while attached inside a shadow root we also listen on that root.
   let extraRoot: ShadowRoot | null = null;
+  let extraObserver: MutationObserver | null = null;
 
   function isOurs(path: EventTarget[]): boolean {
     const host = anchor.host;
@@ -349,7 +358,9 @@ export function startContentScript(options: StartOptions = {}): ContentScript {
   }
 
   function follow(field: Element | null): void {
-    if (field === null) {
+    // The anchor guards pointer switches. Focusin and the delayed focusout go through here.
+    if (controller.phase !== "idle" && (field === null || field !== controller.field)) return;
+    if (field === null || !field.isConnected) {
       anchor.detach();
       setExtraRoot(null);
       // C7g: the field that lost the caret may still deserve a mic (or may not).
@@ -386,11 +397,20 @@ export function startContentScript(options: StartOptions = {}): ContentScript {
   function setExtraRoot(root: ShadowRoot | null): void {
     if (extraRoot === root) return;
     if (extraRoot !== null) {
+      extraObserver?.disconnect();
+      extraObserver = null;
       extraRoot.removeEventListener("focusin", onFocusIn, true);
       extraRoot.removeEventListener("focusout", onFocusOut, true);
     }
     extraRoot = root;
     if (root !== null) {
+      extraObserver = new MutationObserver(controller.checkField);
+      extraObserver.observe(root, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: [...TARGET_DEFINING_ATTRIBUTES],
+      });
       root.addEventListener("focusin", onFocusIn, true);
       root.addEventListener("focusout", onFocusOut, true);
     }

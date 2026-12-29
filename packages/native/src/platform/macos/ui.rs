@@ -101,7 +101,7 @@ pub struct Ui {
     hidden_for_fullscreen: bool,
     recording: bool,
     /// Words kept above the mic (plan C11): in the bubble whenever nothing else is.
-    kept: Option<String>,
+    kept: Option<crate::kept_bubble::KeptView>,
     /// Live text or a message is in the bubble until its timer runs out.
     bubble_busy: bool,
 }
@@ -267,8 +267,8 @@ impl Ui {
 
     /// Words kept above the mic, or (`None`) none any more. Shown now unless live text or a
     /// message is in the bubble; then when it goes.
-    pub fn show_kept(&mut self, words: Option<String>) {
-        self.kept = words;
+    pub fn show_kept(&mut self, kept: Option<crate::kept_bubble::KeptView>) {
+        self.kept = kept;
         if !self.bubble_busy {
             self.bubble_free();
         }
@@ -277,7 +277,7 @@ impl Ui {
     /// Nothing else is in the bubble: the kept words are, if there are any.
     fn bubble_free(&mut self) {
         match &self.kept {
-            Some(words) if self.overlay.is_shown() => self.overlay.show_kept(words),
+            Some(kept) if self.overlay.is_shown() => self.overlay.show_kept(kept),
             _ => self.overlay.hide_bubble(),
         }
     }
@@ -356,12 +356,12 @@ pub fn run(shared: Arc<Shared>, events: Sender<PlatformEvent>) -> Result<(), Pla
     {
         let events = events.clone();
         let shared = shared.clone();
-        MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+        MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
             let action = shared.menu_actions.lock().unwrap_or_else(|p| p.into_inner()).get(&e.id.0).copied();
             if let Some(action) = action {
                 let _ = events.send(PlatformEvent::Menu(action));
             }
-        }));
+        })));
     }
     {
         let events = events.clone();

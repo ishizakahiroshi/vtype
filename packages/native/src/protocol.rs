@@ -141,6 +141,10 @@ pub enum ToExtension {
         mode: InputMode,
     },
     GetState,
+    /// The first-run page waits for both the consent write and the sign-in choice.
+    ConsentSaved {
+        ok: bool,
+    },
     /// The desktop app's current settings, for the extension's options page.
     NativeConfig {
         config: crate::config::NativeConfig,

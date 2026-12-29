@@ -1387,6 +1387,150 @@ describe("[C7g] which fields get a mic", () => {
     expect(micA.classList.contains("recording")).toBe(true);
     expect(sentOfType(rt, "start")).toHaveLength(1);
   });
+
+  it("keeps the panel on A across focus, hover and stop, and refuses mismatched actions", async () => {
+    const { s, rt, fields } = startOn(
+      '<input id="a" value="A"><input id="b" value="B">',
+      { a: FIELD_A, b: FIELD_B },
+    );
+    const a = fields.a as HTMLInputElement;
+    const b = fields.b as HTMLInputElement;
+    const enter = vi.fn();
+    a.addEventListener("keydown", enter);
+    b.addEventListener("keydown", enter);
+    a.focus();
+    pressMic(s);
+    const ui = s.anchor.ui!;
+    const boxB = micBoxFor(s, FIELD_B);
+    blurTo(b);
+    pointerOver(b);
+    hoverOpen(boxB);
+    expect(s.anchor.target).toBe(a);
+    expect(ui.field).toBe(a);
+    expect(s.anchor.isOpen).toBe(true);
+    expect(ui.element.parentElement).toBe(micBoxFor(s, FIELD_A));
+    expect(pick(boxB, ".mic").classList.contains("recording")).toBe(false);
+    ui.toolbar.clearButton.click();
+    ui.toolbar.sendButton.click();
+    expect([a.value, b.value]).toEqual(["A", "B"]);
+    expect(enter).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(b);
+    expect(s.controller.phase).toBe("recording");
+    ui.toolbar.micButton.click();
+    hoverOpen(boxB);
+    expect(ui.field).toBe(a);
+    expect(sentOfType(rt, "stop")).toHaveLength(1);
+    rt.emit({ kind: "ended", reason: "user" });
+    await settle();
+    expect(s.anchor.target).toBe(b);
+    expect(ui.field).toBe(b);
+    expect(ui.state).toBe("idle");
+  });
+
+  it("refuses idle actions on a hovered, composing or newly excluded field", () => {
+    const { s, fields } = startOn('<input id="a"><input id="b" value="B">', { a: FIELD_A, b: FIELD_B });
+    const b = fields.b as HTMLInputElement;
+    const enter = vi.fn();
+    b.addEventListener("keydown", enter);
+    fields.a.focus();
+    hoverOpen(micBoxFor(s, FIELD_B));
+    const { clearButton, sendButton } = s.anchor.ui!.toolbar;
+    function attempt() {
+      clearButton.click();
+      sendButton.click();
+      expect(b.value).toBe("B");
+      expect(enter).not.toHaveBeenCalled();
+    }
+    expect(s.anchor.target).toBe(b);
+    attempt();
+    b.focus();
+    b.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    attempt();
+    b.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    b.autocomplete = "one-time-code";
+    attempt();
+  });
+
+  it("never starts when focusing an unclicked field turns it into a password", () => {
+    const { s, rt, fields } = startOn('<input id="a">', { a: FIELD_A });
+    const field = fields.a as HTMLInputElement;
+    field.addEventListener("focus", () => { field.type = "password"; });
+    pressMic(s);
+    expect(s.controller.phase).toBe("idle");
+    expect(sentOfType(rt, "start")).toHaveLength(0);
+  });
+
+  it("stops when a field started from hover disappears inside an open shadow root", async () => {
+    const root = document.body.appendChild(document.createElement("div")).attachShadow({ mode: "open" });
+    const field = root.appendChild(document.createElement("input"));
+    setBox(field, FIELD_A);
+    const rt = stubRuntime();
+    const s = start({ runtime: rt.runtime });
+    pointerOver(field);
+    pressMic(s);
+    expect(s.controller.field).toBe(field);
+    await vi.advanceTimersByTimeAsync(RESCAN_DELAY_MS + 10);
+    field.remove();
+    await vi.advanceTimersByTimeAsync(RESCAN_DELAY_MS + 10);
+    expect(sentOfType(rt, "stop")).toHaveLength(1);
+  });
+
+  it("stops once when the sole field disappears and offers the trailing final for explicit insertion", async () => {
+    const { s, rt, fields } = startOn('<input id="a">', { a: FIELD_A });
+    fields.a.focus();
+    pressMic(s);
+    rt.emit({ kind: "started", recognitionId: 1 });
+    fields.a.remove();
+    await vi.advanceTimersByTimeAsync(RESCAN_DELAY_MS + 10);
+    expect(sentOfType(rt, "stop")).toHaveLength(1);
+    expect(s.controller.phase).toBe("stopping");
+    rt.emit({ kind: "result", recognitionId: 1, isCurrent: false, transcript: "遅着", isFinal: true });
+    rt.emit({ kind: "ended", reason: "user" });
+    await settle();
+    expect(s.controller.phase).toBe("idle");
+    expect(s.controller.pendingText).toBe("遅着");
+    const replacement = pick<HTMLInputElement>(mount('<input id="a" value="前後">'), "#a");
+    setBox(replacement, FIELD_A);
+    replacement.focus();
+    replacement.setSelectionRange(1, 1);
+    hoverOpen(micBoxFor(s, FIELD_A));
+    expect(replacement.value).toBe("前後");
+    const insert = pick(messageLine(s), ".message-action");
+    insert.click();
+    insert.click();
+    await settle();
+    expect(replacement.value).toBe("前遅着後");
+    expect(s.controller.pendingText).toBe("");
+    expect(sentOfType(rt, "stop")).toHaveLength(1);
+  });
+
+  it("recovers finals when the only draft disappears, including a result during shutdown", async () => {
+    const { s, rt, fields } = startOn('<textarea id="a">draft</textarea>', { a: FIELD_A });
+    const field = fields.a as HTMLTextAreaElement;
+    field.focus();
+    field.setSelectionRange(5, 5);
+    pressMic(s);
+    const result = { kind: "result", recognitionId: 1, isCurrent: true, isFinal: true };
+    rt.emit({ ...result, transcript: "first" });
+    await settle();
+    expect(field.value).toBe("draftfirst");
+    field.remove();
+    await vi.advanceTimersByTimeAsync(RESCAN_DELAY_MS + 10);
+    const replacement = document.body.appendChild(document.createElement("textarea"));
+    setBox(replacement, FIELD_A);
+    replacement.focus();
+    rt.emit({ ...result, transcript: "second", isCurrent: false });
+    rt.emit({ kind: "ended", reason: "user" });
+    await settle();
+    expect(sentOfType(rt, "stop")).toHaveLength(1);
+    expect(s.controller.pendingText).toBe("first second");
+    expect(replacement.value).toBe("");
+    expect(s.anchor.ui?.field).toBe(replacement);
+    pick(messageLine(s), ".message-action").click();
+    await settle();
+    expect(replacement.value).toBe("first second");
+    expect(s.controller.pendingText).toBe("");
+  });
 });
 
 // ---- position tracking ------------------------------------------------------------------

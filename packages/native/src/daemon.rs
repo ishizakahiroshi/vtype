@@ -5,6 +5,7 @@
 //! All decisions live in `Core`, which runs on one worker thread and reaches the OS only through
 //! `Platform`; the main thread runs the platform's event loop.
 
+use std::collections::HashSet;
 use std::io::BufReader;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,6 +26,7 @@ use crate::field_check::{self, FieldCheck};
 use crate::i18n::{t, t_with};
 use crate::input_safety::keeps_top_or_bottom;
 use crate::ipc;
+use crate::kept_bubble::KeptView;
 use crate::menu;
 use crate::overlay_logic;
 use crate::platform::{
@@ -67,6 +69,8 @@ struct HostLink {
 
 struct Pending {
     start_mode: Option<InputMode>,
+    /// The original destination, even if Chrome has to open before recognition can start.
+    target: FieldInfo,
     /// `None` while the user is on the first-run page: that takes as long as it takes.
     deadline: Option<Instant>,
 }
@@ -96,22 +100,51 @@ const FIELD_CHECK_HOLD: Duration = Duration::from_secs(12);
 /// How long "Copied" stays after the kept words were copied.
 const COPIED_HOLD: Duration = Duration::from_secs(2);
 
+/// A send belongs to one recording. Even a later successful final cannot repair a missing
+/// word or a change of destination. Several recognition cycles can have finals in flight.
+#[derive(Default)]
+struct Delivery {
+    target: Option<FieldInfo>,
+    send: Option<config::SendKey>,
+    /// A successful final since the last speech start, even if no interim ever arrived.
+    inserted: bool,
+    failed: bool,
+    awaiting: HashSet<Option<u64>>,
+    /// Only words left for manual paste, never passed back to the typing path.
+    manual: String,
+    /// Whether the latest clipboard write included every word left for manual paste.
+    manual_copied: bool,
+}
+
+impl Delivery {
+    fn check_target(&mut self, field: &FieldInfo) -> bool {
+        let target = self.target.get_or_insert_with(|| field.clone());
+        let safe = focus_still_safe_for_injection(target, field);
+        self.failed |= !safe;
+        safe
+    }
+}
+
+/// An interrupted explicit insert. Copy can recover the original, but Insert must not replay it.
+struct InterruptedInsert {
+    text: String,
+    notice: String,
+}
+
 /// What became of words handed to `Core::put_in`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum Put {
     /// Typed or pasted into the foreground app.
     In,
     /// No text field had the focus (plan C11), or it moved before any of them went in: kept above
     /// the mic.
     Kept,
-    /// Put nowhere, or not all of them: nothing to put, a password field in front, or the focus
-    /// moved on the way.
+    /// No part went in. An explicit insert may safely be retried.
     Refused,
     /// On the clipboard for the user to paste (they could not be typed).
     Copied,
-    /// The paste shortcut went out, but the user needs to check the result.
-    #[cfg(windows)]
-    Uncertain,
+    /// Some or all may already be in the field. Never offer a retry of the whole text.
+    Uncertain(String),
 }
 
 /// What the user is told when the words are on the clipboard, with this system's paste shortcut.
@@ -139,19 +172,18 @@ fn is_protected_field(field: &FieldInfo) -> bool {
 /// still rejects a move into a password field but cannot tell same-field apart from a move.
 /// Where the key is not an id of its own, the place has to fit too.
 fn same_focus_for_injection(initial: &FieldInfo, current: &FieldInfo) -> bool {
-    match (initial.focus_key.as_deref(), current.focus_key.as_deref()) {
-        (Some(start), Some(now)) if start == now => match (initial.focus_bounds, current.focus_bounds) {
+    initial.app_id == current.app_id
+        && initial.is_terminal == current.is_terminal
+        && initial.focus_key == current.focus_key
+        && match (initial.focus_bounds, current.focus_bounds) {
             (Some(start), Some(now)) => keeps_top_or_bottom(start, now),
             (None, None) => true,
             _ => false,
-        },
-        (None, None) => true,
-        _ => false,
-    }
+        }
 }
 
 fn focus_still_safe_for_injection(initial: &FieldInfo, current: &FieldInfo) -> bool {
-    !is_protected_field(current) && same_focus_for_injection(initial, current)
+    current.is_text_field != Some(false) && !is_protected_field(current) && same_focus_for_injection(initial, current)
 }
 
 pub struct Core {
@@ -170,9 +202,7 @@ pub struct Core {
     last_char: Option<char>,
     /// Receive order within a recording; diagnostics never include recognized text.
     received_final_count: u64,
-    /// The send button was pressed while recording: the recording stops, and the send key is
-    /// pressed once the last text went in (when the session ends).
-    send_after_stop: bool,
+    delivery: Delivery,
     /// The template deleted last from the templates menu, and where it was, so that the menu can
     /// put it back (there is no confirmation before deleting).
     deleted_template: Option<(usize, String)>,
@@ -224,13 +254,13 @@ pub struct Core {
     /// Set by the first words of a recording, not before, so a user who has not started speaking
     /// is left to the speech page's own end.
     silence_stop_at: Option<Instant>,
-    /// A stop was sent for this recording: words still arriving (the page waits for the last
-    /// one) do not set `silence_stop_at` again, so the stop is not sent twice.
-    stop_sent: bool,
+    /// Stop sent, waiting for Ended. Independent of a restart that may be queued or cancelled.
+    stop_deadline: Option<Instant>,
     /// Words said while no text field had the focus, or whose field lost it before any of them
     /// went in, kept above the mic until the user copies, inserts or throws them away (plan C11).
     /// Empty when there are none.
     kept: String,
+    review: Option<InterruptedInsert>,
     /// The next setting changed is not saved because config.json could not be read: say so.
     tell_unsaved: bool,
     /// One warning per failed run of local writes, even during a stream of wheel ticks.
@@ -253,7 +283,7 @@ impl Core {
             now: Box::new(Instant::now),
             last_char: None,
             received_final_count: 0,
-            send_after_stop: false,
+            delivery: Delivery::default(),
             deleted_template: None,
             beside_shown: false,
             followed_field: None,
@@ -275,8 +305,9 @@ impl Core {
             hint_due: None,
             hint_until: None,
             silence_stop_at: None,
-            stop_sent: false,
+            stop_deadline: None,
             kept: String::new(),
+            review: None,
             tell_unsaved: false,
             write_failure_shown: false,
         }
@@ -311,7 +342,7 @@ impl Core {
     /// A desktop page first checks the microphone. A hidden page missing the grant closes
     /// itself without ever being asked to record. The first-run window only asks for consent.
     fn ready(&self) -> bool {
-        !self.stop_sent
+        self.stop_deadline.is_none()
             && self.connected()
             && match self.launched {
                 Some(WindowPlacement::Visible) => false,
@@ -393,15 +424,20 @@ impl Core {
         self.platform.set_tray(&self.tray_state());
     }
 
-    fn send_start(&mut self, mode: Option<InputMode>) {
+    fn send_start(&mut self, mode: Option<InputMode>, target: FieldInfo) {
         self.start_offered = self.send(&ToExtension::Start { mode });
+        self.delivery = Delivery::default();
+        // Where nothing is known yet, bind to the first final or send request.
+        if self.start_offered && target != FieldInfo::default() {
+            self.delivery.check_target(&target);
+        }
     }
 
     fn start_if_ready(&mut self) {
         if self.ready() {
             if let Some(p) = self.pending.take() {
                 self.platform.hide_bubble();
-                self.send_start(p.start_mode);
+                self.send_start(p.start_mode, p.target);
             }
         }
     }
@@ -422,7 +458,7 @@ impl Core {
         // Held by a recording or the pointer: those ending say when, not the clock (a time
         // already past would wake the loop again and again).
         let home = self.home_at.filter(|_| self.mic_free());
-        pending.into_iter().chain(relaunch).chain(hint).chain(self.silence_stop_at).chain(home).min()
+        [pending, relaunch, hint, self.silence_stop_at, self.stop_deadline, home].into_iter().flatten().min()
     }
 
     pub fn tick(&mut self) {
@@ -450,29 +486,30 @@ impl Core {
                 }
             }
         }
-        if let Some(Pending { deadline: Some(deadline), .. }) = &self.pending {
-            if now >= *deadline {
-                self.pending = None;
-                // Even after Hello, a hidden window can hang before the mic check.
-                // Don't let it hold the only socket or a later start indefinitely.
-                if self.stop_sent || (self.launched == Some(WindowPlacement::Hidden) && !self.page_ready) {
-                    let connected = self.connected();
-                    self.retire_speech_page();
-                    self.send_after_stop = false;
-                    self.session_active = false;
-                    self.start_offered = false;
-                    if self.stop_sent {
-                        self.end_recording_ui();
-                    }
-                    if connected {
-                        self.update_tray();
-                    }
-                }
-                tracing::warn!("Chrome did not connect in time");
-                self.errors.push("chrome_not_connected");
-                self.platform.tell(&t("native_notifySpeechPageNotConnected"), MESSAGE_HOLD, true);
+        self.expire_wait(now);
+    }
+
+    fn expire_wait(&mut self, now: Instant) {
+        let expired_stop = self.stop_deadline.is_some_and(|at| now >= at);
+        let expired_start = self.pending.as_ref().and_then(|p| p.deadline).is_some_and(|at| now >= at);
+        if !expired_stop && !expired_start {
+            return;
+        }
+        self.pending = None;
+        // Neither an unanswered Stop nor a hung microphone check may hold the only socket.
+        if expired_stop || (self.launched == Some(WindowPlacement::Hidden) && !self.page_ready) {
+            let connected = self.connected();
+            self.retire_speech_page();
+            if expired_stop {
+                self.end_recording();
+            }
+            if connected {
+                self.update_tray();
             }
         }
+        tracing::warn!("speech page did not respond in time");
+        self.errors.push("chrome_not_connected");
+        self.platform.tell(&t("native_notifySpeechPageNotConnected"), MESSAGE_HOLD, true);
     }
 
     fn retire_speech_page(&mut self) {
@@ -554,13 +591,10 @@ impl Core {
                     tracing::info!("extension disconnected");
                     self.host = None;
                     // Its recording will not say it ended: a send asked for meanwhile is void.
-                    self.send_after_stop = false;
-                    if self.stop_sent {
+                    if self.stop_deadline.is_some() {
                         self.pending = None;
                     }
-                    self.start_offered = false;
-                    self.session_active = false;
-                    self.end_recording_ui();
+                    self.end_recording();
                     self.page_closed();
                     self.update_tray();
                 }
@@ -623,6 +657,10 @@ impl Core {
                 None
             }
             Request::FromExtension { message } => {
+                // An event can win the race with recv_timeout just as the stop expires.
+                if self.stop_deadline.is_some() {
+                    self.expire_wait((self.now)());
+                }
                 if self.host.as_ref().is_some_and(|h| h.conn == conn) {
                     self.on_extension_message(message);
                 }
@@ -648,18 +686,26 @@ impl Core {
                 let _ = self.set_mode(next);
             }
             MicButton::Send => {
-                if self.recording {
-                    // Send what is being said, not half of it.
-                    self.send_after_stop = true;
+                if self.session_active {
+                    self.delivery.check_target(&self.platform.focused_field());
+                    if self.stop_deadline.is_none() {
+                        self.delivery.send = Some(self.config.send_key);
+                    }
+                }
+                if self.recognition_busy() {
+                    // Cancel a pending start or restart. Never turn a plain Stop into a send.
                     let _ = self.stop_recording();
                 } else {
-                    self.press(EditKeys::Send(self.config.send_key));
+                    self.send_key(None, self.config.send_key);
                 }
             }
             MicButton::Clear => {
                 let field = self.platform.focused_field();
                 // Only an editable text field: Ctrl+A in a file list or a document selects far more.
                 if field.is_text_field == Some(true) && !is_protected_field(&field) {
+                    if self.session_active {
+                        self.delivery.failed = true; // previously inserted words no longer apply
+                    }
                     self.press(EditKeys::ClearField);
                 } else {
                     self.platform.tell(&t("native_bubbleClearNotField"), MESSAGE_HOLD, false);
@@ -671,7 +717,7 @@ impl Core {
     /// A hint may take the bubble: not while it shows what is being said, the wait for Chrome, or
     /// kept words (the pointer passes over the mic on its way to their buttons).
     fn hint_fits(&self) -> bool {
-        !self.recording && self.pending.is_none() && self.kept.is_empty()
+        !self.recording && self.pending.is_none() && self.kept.is_empty() && self.review.is_none()
     }
 
     /// What the bubble says for the part of the floating mic the pointer rests on.
@@ -717,8 +763,13 @@ impl Core {
         std::thread::sleep(MENU_SETTLE);
         // A template is a text of its own: no space in front of it for the words said before.
         self.last_char = None;
-        if self.insert(&text) && self.config.template_send_immediate {
-            self.press(EditKeys::Send(self.config.send_key));
+        let field = self.platform.focused_field();
+        // A template can change or partly replace what a pending stop would send.
+        if self.session_active {
+            self.delivery.failed = true;
+        }
+        if self.put_in(&text, &field, false) == Put::In && self.config.template_send_immediate {
+            self.send_key(Some(&field), self.config.send_key);
         }
     }
 
@@ -733,27 +784,35 @@ impl Core {
         }
         let copied = match self.platform.copy_selection() {
             Ok(copied) => copied,
-            #[cfg(windows)]
+            Err(PlatformError::SelectionTooLong) => {
+                self.platform.tell(&t("native_bubbleTemplateTooLong"), MESSAGE_HOLD, false);
+                return;
+            }
             Err(PlatformError::ClipboardRestoreFailed { .. }) => {
                 self.notify_clipboard_restore_failed();
                 return;
             }
             Err(e) => {
                 tracing::warn!(error = %e, "could not copy the selection");
-                self.platform.tell(&t("native_bubbleKeysUnsupported"), MESSAGE_HOLD, false);
+                self.platform.tell(&t("native_bubbleSelectionUnavailable"), MESSAGE_HOLD, false);
                 return;
             }
         };
-        // Tidied the way every template is (trimmed, cut to length).
-        let text = config::normalize_templates(copied).into_iter().next();
+        let text = copied.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let message = match text {
             None => t("native_bubbleNoSelection"),
-            Some(text) if self.config.templates.contains(&text) => t("native_bubbleTemplateDuplicate"),
+            Some(text) if text.chars().count() > config::MAX_TEMPLATE_CHARS => t("native_bubbleTemplateTooLong"),
+            Some(text) if self.config.templates.iter().any(|s| s == text) => t("native_bubbleTemplateDuplicate"),
             Some(_) if self.config.templates.len() >= config::MAX_TEMPLATES => t("native_bubbleTemplateFull"),
+            Some(_) if self.config_path.is_none() => t("native_notifyConfigUnreadable"),
             Some(text) => {
-                self.config.templates.push(text);
-                self.save_config();
-                t("native_bubbleTemplateAdded")
+                self.config.templates.push(text.to_owned());
+                if self.try_save_config() {
+                    t("native_bubbleTemplateAdded")
+                } else {
+                    self.config.templates.pop();
+                    t("native_notifyConfigWriteFailed")
+                }
             }
         };
         self.platform.tell(&message, MESSAGE_HOLD, false);
@@ -793,6 +852,33 @@ impl Core {
         self.platform.refresh_templates(&self.template_list());
     }
 
+    fn recognition_busy(&self) -> bool {
+        self.recording || self.pending.is_some() || self.start_offered || self.stop_deadline.is_some()
+    }
+
+    /// Recheck after insertion and after any wait for recognition, immediately before the key.
+    fn send_key(&self, target: Option<&FieldInfo>, key: config::SendKey) {
+        if self.recognition_busy() {
+            return;
+        }
+        let field = self.platform.focused_field();
+        // The user can press Send directly while idle. A deferred keystroke, including
+        // one following a template, needs positive evidence that this is the same field.
+        if let Some(start) = target {
+            if ![start, &field]
+                .iter()
+                .all(|f| f.focus_key.is_some() && f.is_text_field == Some(true) && f.is_password == Some(false))
+                || !focus_still_safe_for_injection(start, &field)
+            {
+                self.platform.tell(&t("native_bubbleSendSkipped"), MESSAGE_HOLD, false);
+                return;
+            }
+        } else if !focus_still_safe_for_injection(&field, &field) {
+            return;
+        }
+        self.press(EditKeys::Send(key));
+    }
+
     fn press(&self, keys: EditKeys) {
         if let Err(e) = self.platform.press_keys(keys) {
             tracing::warn!(error = %e, ?keys, "could not press the keys");
@@ -801,7 +887,7 @@ impl Core {
     }
 
     fn toggle(&mut self, mode: Option<InputMode>) -> Reply {
-        if (self.recording && !self.stop_sent) || self.pending.is_some() || self.start_offered {
+        if (self.recording && self.stop_deadline.is_none()) || self.pending.is_some() || self.start_offered {
             self.stop_recording()
         } else {
             self.start_recording(mode)
@@ -809,13 +895,16 @@ impl Core {
     }
 
     fn start_recording(&mut self, mode: Option<InputMode>) -> Reply {
+        if self.stop_deadline.is_some() {
+            self.expire_wait((self.now)());
+        }
         // The page can serve only one session. A Start during Stop must wait for
         // Ended, otherwise the old Started can also be mistaken for the new one.
-        if self.start_offered || (self.session_active && !self.stop_sent) {
+        if self.start_offered || (self.session_active && self.stop_deadline.is_none()) {
             return Reply::Ok;
         }
         if self.ready() {
-            self.send_start(mode);
+            self.send_start(mode, self.platform.focused_field());
             return Reply::Ok;
         }
         if let Some(p) = self.pending.as_mut() {
@@ -823,9 +912,12 @@ impl Core {
             p.start_mode = mode;
             return Reply::Ok;
         }
-        let waiting_for_hidden = self.connected() && self.launched == Some(WindowPlacement::Hidden);
-        let deadline = (self.stop_sent || waiting_for_hidden).then(|| (self.now)() + CHROME_WAIT);
-        self.pending = Some(Pending { start_mode: mode, deadline });
+        let waiting_for_hidden = self.connected() && self.launched == Some(WindowPlacement::Hidden) && !self.page_ready;
+        if self.stop_deadline.is_some() {
+            self.delivery.send = None;
+        }
+        let deadline = waiting_for_hidden.then(|| (self.now)() + CHROME_WAIT);
+        self.pending = Some(Pending { start_mode: mode, target: self.platform.focused_field(), deadline });
         if self.connected() || self.relaunch.is_some() {
             return Reply::Ok; // the first-run window is up, or Chrome is about to start again
         }
@@ -845,7 +937,13 @@ impl Core {
     /// missing comes back on screen: for consent as the first-run window, for the microphone as a
     /// window that stays (the grant did not hold, so hiding it again would only ask again).
     fn page_closed(&mut self) {
-        let next = match self.launched.take() {
+        // The socket can disconnect while the setup window is still open. A new launch
+        // retires this id, but a reconnect of the same page may still deliver its choice.
+        let placement = self.launched.take();
+        if placement == Some(WindowPlacement::Visible) {
+            self.launched = placement;
+        }
+        let next = match placement {
             Some(WindowPlacement::Visible) if self.config.consented => Some(WindowPlacement::Hidden),
             Some(WindowPlacement::Hidden) if self.needs_setup => {
                 if self.config.consented {
@@ -877,8 +975,10 @@ impl Core {
 
     fn stop_recording(&mut self) -> Reply {
         self.silence_stop_at = None;
-        let already_stopping = self.stop_sent;
-        self.stop_sent |= self.start_offered || self.session_active;
+        let already_stopping = self.stop_deadline.is_some();
+        if !already_stopping && (self.start_offered || self.session_active) {
+            self.stop_deadline = Some((self.now)() + CHROME_WAIT);
+        }
         // Withdraw unacknowledged starts. An already active session can still finish its
         // last words before Ended (including the user's "stop and send" action).
         self.start_offered = false;
@@ -890,6 +990,7 @@ impl Core {
         if already_stopping || self.send(&ToExtension::Stop) || cancelled {
             Reply::Ok
         } else {
+            self.delivery.send = None;
             Reply::error("not_connected", "the vtype extension is not connected")
         }
     }
@@ -948,8 +1049,9 @@ impl Core {
     fn on_extension_message(&mut self, message: Value) {
         let msg = match serde_json::from_value::<FromExtension>(message) {
             Ok(m) => m,
-            Err(e) => {
-                tracing::warn!(error = %e, "unreadable message from the extension");
+            Err(_) => {
+                self.delivery.failed = true;
+                tracing::warn!("unreadable message from the extension");
                 return;
             }
         };
@@ -970,7 +1072,7 @@ impl Core {
                 self.send(&ToExtension::GetState);
                 // The first-run window only asks; the recording starts once it is hidden.
                 self.start_if_ready();
-                if !self.stop_sent && self.launched != Some(WindowPlacement::Hidden) {
+                if self.stop_deadline.is_none() && self.launched != Some(WindowPlacement::Hidden) {
                     // Visible setup can take as long as the user needs. A hidden page
                     // still has to report its microphone check within the launch timeout.
                     if let Some(p) = self.pending.as_mut() {
@@ -980,24 +1082,12 @@ impl Core {
                 self.update_tray();
             }
             FromExtension::Consent { autostart } => {
-                if !matches!(self.launched, Some(WindowPlacement::Visible | WindowPlacement::Kept)) {
-                    // Consent is a user gesture in the visible setup window, not an off-channel API.
-                    tracing::warn!("consent refused: no visible setup window is waiting for it");
-                    return;
-                }
-                tracing::info!("the user agreed on the speech page");
-                if !self.config.consented {
-                    self.config.consented = true;
-                    self.save_config();
-                }
-                // The first-run screen's "start vtype when you sign in".
-                if let Some(enabled) = autostart {
-                    let _ = self.set_autostart(enabled);
-                }
+                let ok = self.save_consent(autostart);
+                self.send(&ToExtension::ConsentSaved { ok });
             }
             FromExtension::PageState { consented, mic_granted } => {
                 tracing::info!(consented, mic_granted, "speech page state");
-                self.page_ready = consented && mic_granted;
+                self.page_ready = self.config.consented && consented && mic_granted;
                 self.needs_setup = !self.page_ready;
                 if self.needs_setup && self.launched == Some(WindowPlacement::Hidden) && self.pending.is_some() {
                     // The page closes itself; page_closed() starts it again on screen.
@@ -1014,9 +1104,7 @@ impl Core {
                 if self.recording && !recording {
                     // A disconnected recognizer can lose Ended. Don't keep its
                     // pending send or accept text once it reports being idle.
-                    self.session_active = false;
-                    self.send_after_stop = false;
-                    self.end_recording_ui();
+                    self.end_recording();
                     self.start_if_ready();
                 }
                 self.update_tray();
@@ -1032,10 +1120,10 @@ impl Core {
                     );
                     let _entered = span.enter();
                     tracing::info!("recognized segment received");
-                    self.session_event(event);
+                    self.session_event(event, recognition_id);
                     tracing::info!("recognized segment handled");
                 } else {
-                    self.session_event(event);
+                    self.session_event(event, recognition_id);
                 }
             }
             FromExtension::SetNativeConfig { config } => {
@@ -1046,6 +1134,7 @@ impl Core {
             }
             FromExtension::Error { code } => {
                 tracing::warn!(code = %code, "extension error");
+                self.delivery.failed = true;
                 self.errors.push(code);
             }
             FromExtension::OpenSettings => {
@@ -1067,20 +1156,32 @@ impl Core {
         }
     }
 
-    fn end_recording_ui(&mut self) {
+    fn end_recording(&mut self) -> Delivery {
+        let delivery = std::mem::take(&mut self.delivery);
+        if !delivery.manual.is_empty() && !delivery.manual_copied && self.can_keep() {
+            self.keep(&delivery.manual);
+        }
         self.recording = false;
+        self.session_active = false;
+        self.start_offered = false;
         self.silence_stop_at = None;
-        self.stop_sent = false;
+        self.stop_deadline = None;
         self.platform.hide_bubble();
         self.show_icon(IconState::Idle);
         // The focus left the fields during the recording: the mic goes back now.
         self.go_home_if_due();
+        // A paste does not change the clipboard. Prompting after each phrase would
+        // tell someone who already pasted the first phrase to paste it again.
+        if delivery.manual_copied {
+            self.platform.tell(&paste_manually(), MESSAGE_HOLD, true);
+        }
         self.show_kept();
+        delivery
     }
 
     /// The bubble is for what is being said: kept words step aside (they stay kept).
     fn hide_kept_while_recording(&self) {
-        if !self.kept.is_empty() {
+        if !self.kept.is_empty() || self.review.is_some() {
             self.platform.show_kept(None);
         }
     }
@@ -1088,12 +1189,17 @@ impl Core {
     /// The kept words in their bubble at the mic's current place, when there are any and no
     /// recording needs the bubble.
     fn show_kept(&self) {
-        if !self.kept.is_empty() && !self.recording {
-            self.platform.show_kept(Some(&self.kept));
+        if self.recording {
+            return;
+        }
+        if let Some(review) = &self.review {
+            self.platform.show_kept(Some(KeptView { text: review.text.clone(), copy_only: true }));
+        } else if !self.kept.is_empty() {
+            self.platform.show_kept(Some(KeptView { text: self.kept.clone(), copy_only: false }));
         }
     }
 
-    /// Words can be kept only above a mic that can be on screen; elsewhere they are typed as before.
+    /// Words can be kept only above a mic that can be on screen.
     fn can_keep(&self) -> bool {
         self.config.icon.visible && self.platform.keeps_words()
     }
@@ -1102,26 +1208,41 @@ impl Core {
     /// unless a recording is on: then they show when it ends.
     fn keep(&mut self, text: &str) {
         let text = if self.kept.is_empty() { text.trim_start() } else { text };
-        if let (Some(a), Some(b)) = (self.kept.chars().last(), text.chars().next()) {
+        Self::append_words(&mut self.kept, text);
+        self.show_kept();
+    }
+
+    fn append_words(words: &mut String, text: &str) {
+        if let (Some(a), Some(b)) = (words.chars().last(), text.chars().next()) {
             if a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric() {
-                self.kept.push(' ');
+                words.push(' ');
             }
         }
-        self.kept.push_str(text);
+        words.push_str(text);
+    }
+
+    fn dismiss_kept(&mut self) {
+        if self.review.take().is_none() {
+            self.kept.clear();
+        }
+        self.platform.show_kept(None);
         self.show_kept();
     }
 
     /// A button of the kept words' bubble (plan C11).
     fn kept_button(&mut self, button: KeptButton) {
-        if self.kept.is_empty() {
+        if self.recording {
+            return;
+        }
+        let words = self.review.as_ref().map_or(&self.kept, |review| &review.text);
+        if words.is_empty() {
             self.platform.show_kept(None);
             return;
         }
         match button {
-            KeptButton::Copy => match self.platform.copy_to_clipboard(&self.kept) {
+            KeptButton::Copy => match self.platform.copy_to_clipboard(words) {
                 Ok(()) => {
-                    self.kept.clear();
-                    self.platform.show_kept(None);
+                    self.dismiss_kept();
                     self.platform.tell(&t("native_bubbleKeptCopied"), COPIED_HOLD, false);
                 }
                 Err(e) => {
@@ -1131,21 +1252,22 @@ impl Core {
                 }
             },
             KeptButton::Insert => {
+                if let Some(review) = &self.review {
+                    self.platform.tell(&review.notice, MESSAGE_HOLD, true);
+                    return;
+                }
                 let text = std::mem::take(&mut self.kept);
                 self.platform.show_kept(None);
                 // Words of their own: no space in front of them for what was typed before.
                 self.last_char = None;
-                // The user chose where they go, so not only into what the OS takes for a text
-                // field. Not into a password field: then they stay.
-                if self.put_in(&text, false) == Put::Refused {
-                    self.kept = text;
-                    self.show_kept();
+                match self.put_in(&text, &self.platform.focused_field(), false) {
+                    Put::Refused => self.kept = text,
+                    Put::Uncertain(notice) => self.review = Some(InterruptedInsert { text, notice }),
+                    _ => return,
                 }
+                self.show_kept();
             }
-            KeptButton::Close => {
-                self.kept.clear();
-                self.platform.show_kept(None);
-            }
+            KeptButton::Close => self.dismiss_kept(),
         }
     }
 
@@ -1153,12 +1275,12 @@ impl Core {
     /// `silence_stop_sec` from now, unless it is off or a stop was sent already.
     fn words_heard(&mut self) {
         let seconds = self.config.silence_stop_sec;
-        if seconds > 0 && self.recording && !self.stop_sent {
+        if seconds > 0 && self.recording && self.stop_deadline.is_none() {
             self.silence_stop_at = Some((self.now)() + Duration::from_secs(seconds.into()));
         }
     }
 
-    fn session_event(&mut self, event: SessionEvent) {
+    fn session_event(&mut self, event: SessionEvent, recognition_id: Option<u64>) {
         match event {
             SessionEvent::Started => {
                 if !std::mem::take(&mut self.start_offered) {
@@ -1167,12 +1289,9 @@ impl Core {
                 }
                 self.session_active = true;
                 self.recording = true;
-                // A send is for the recording it was asked in, never for a later one.
-                self.send_after_stop = false;
                 self.last_char = None;
                 self.received_final_count = 0;
                 self.silence_stop_at = None;
-                self.stop_sent = false;
                 self.show_icon(IconState::Recording);
                 self.hide_kept_while_recording();
                 self.update_tray();
@@ -1187,6 +1306,7 @@ impl Core {
                     self.platform.show_bubble(&text);
                 }
                 if !text.trim().is_empty() {
+                    self.delivery.awaiting.insert(recognition_id);
                     self.words_heard();
                 }
             }
@@ -1200,8 +1320,16 @@ impl Core {
                 }
                 // Speech again after words: the words it brings take a moment to show. Not before
                 // the first words, which would count the silence before speaking.
-                if activity == "speechstart" && self.silence_stop_at.is_some() {
-                    self.words_heard();
+                if activity == "speechstart" {
+                    self.delivery.inserted = false;
+                    // The page may deliver a previous cycle's final before this cycle has
+                    // produced even an interim. Only its own final can complete it.
+                    if recognition_id.is_some() {
+                        self.delivery.awaiting.insert(recognition_id);
+                    }
+                    if self.silence_stop_at.is_some() {
+                        self.words_heard();
+                    }
                 }
             }
             SessionEvent::Final { text } => {
@@ -1210,7 +1338,14 @@ impl Core {
                     return;
                 }
                 self.platform.hide_bubble();
-                let _ = self.insert(&text);
+                self.delivery.awaiting.remove(&recognition_id);
+                let field = self.platform.focused_field();
+                if self.put_in(&text, &field, true) == Put::In {
+                    self.delivery.inserted = true;
+                    self.delivery.check_target(&self.platform.focused_field());
+                } else {
+                    self.delivery.failed = true;
+                }
                 // Chrome sends an empty final for silence: that is not words.
                 if !text.trim().is_empty() {
                     self.words_heard();
@@ -1218,42 +1353,68 @@ impl Core {
             }
             SessionEvent::Ended { reason, code } => {
                 tracing::info!(reason = %reason, code = ?code, "session ended");
-                if !self.stop_sent && self.launched == Some(WindowPlacement::Hidden) {
+                if self.start_offered && reason == "user" && code.is_none() {
+                    // A user stop would have withdrawn the offer. This end predates our Start.
+                    return;
+                }
+                if self.stop_deadline.is_none() && self.launched == Some(WindowPlacement::Hidden) {
                     self.pending = None;
                 }
-                self.session_active = false;
-                self.start_offered = false;
+                let clean_end = self.session_active && reason == "user" && code.is_none();
                 if let Some(code) = code {
                     self.errors.push(code);
                 }
-                self.end_recording_ui();
+                let delivery = self.end_recording();
                 self.update_tray();
-                if std::mem::take(&mut self.send_after_stop) {
-                    self.press(EditKeys::Send(self.config.send_key));
+                // Even a user stop can time out waiting for an interim to become final.
+                if clean_end && delivery.inserted && !delivery.failed && delivery.awaiting.is_empty() {
+                    if let (Some(key), Some(field)) = (delivery.send, delivery.target) {
+                        self.send_key(Some(&field), key);
+                    }
                 }
                 self.start_if_ready();
             }
         }
     }
 
-    #[cfg(windows)]
     fn notify_clipboard_restore_failed(&mut self) {
         self.errors.push("clipboard_restore_failed");
         self.platform.tell(&t("native_notifyClipboardRestoreFailed"), MESSAGE_HOLD, true);
     }
 
-    /// Puts recognized text into the foreground app. Never into a password field; words for
-    /// something the OS says is not a text field are kept above the mic instead. True when the
-    /// text went in.
-    fn insert(&mut self, text: &str) -> bool {
-        self.put_in(text, true) == Put::In
+    /// A platform may already have copied this final alone. Join only the undelivered
+    /// finals, once each, for manual paste. Templates and explicit retries stand alone.
+    fn copy_for_paste(&mut self, text: &str, spoken: bool, copied: bool) -> Put {
+        let ready = if spoken {
+            let first = self.delivery.manual.is_empty();
+            Self::append_words(&mut self.delivery.manual, text);
+            let ready = (first && copied) || self.platform.copy_unrecorded(&self.delivery.manual).is_ok();
+            // Only the last write decides what is offered when recording ends.
+            self.delivery.manual_copied = ready;
+            ready
+        } else {
+            copied || self.platform.copy_unrecorded(text).is_ok()
+        };
+        if ready {
+            if !spoken {
+                self.platform.tell(&paste_manually(), MESSAGE_HOLD, true);
+            }
+            return Put::Copied;
+        }
+        self.errors.push("copy_failed");
+        if self.can_keep() {
+            if !spoken {
+                self.keep(text);
+            }
+            return Put::Kept;
+        }
+        self.platform.tell(&t("native_notifyWordsLost"), MESSAGE_HOLD, true);
+        Put::Refused
     }
 
-    /// Puts words into the foreground app, never into a password field. With `keep_off_fields`,
-    /// words for something the OS says is not a text field are kept above the mic instead, where
-    /// the user can copy or insert them (plan C11). When the OS cannot say, they are typed. Words
-    /// whose field lost the focus before any of them went in are kept there too.
-    fn put_in(&mut self, text: &str, keep_off_fields: bool) -> Put {
+    /// Only speech contributes to the recording's delivery state. An explicit nonfield
+    /// never gets keys, even for a template or when the floating mic is unavailable.
+    fn put_in(&mut self, text: &str, field: &FieldInfo, spoken: bool) -> Put {
         let text = crate::input_safety::sanitize_injected_text(text);
         if text.trim().is_empty() {
             return Put::Refused;
@@ -1272,10 +1433,9 @@ impl Core {
         if std::env::var_os("VTYPE_TEST_NO_INJECT").is_some() {
             tracing::info!("test: final len={}", spaced.chars().count());
             self.last_char = spaced.chars().last();
-            return Put::In;
+            return Put::Refused;
         }
-        let field = self.platform.focused_field();
-        if is_protected_field(&field) {
+        if is_protected_field(field) {
             tracing::info!(len = text.chars().count(), "password field in front; not inserting");
             self.platform.tell(&t("native_notifyPasswordField"), MESSAGE_HOLD, true);
             return Put::Refused;
@@ -1287,27 +1447,32 @@ impl Core {
             self.platform.tell(&t("native_notifyTerminalNewlines"), MESSAGE_HOLD, true);
             return Put::Refused;
         }
-        if keep_off_fields && field.is_text_field == Some(false) && self.can_keep() {
-            tracing::info!(len = text.chars().count(), app = ?field.app_id, "no text field has the focus; keeping");
-            self.keep(words);
-            return Put::Kept;
+        if field.is_text_field == Some(false) {
+            if self.can_keep() {
+                self.keep(words);
+                return Put::Kept;
+            }
+            return self.copy_for_paste(words, spoken, false);
         }
         let text = spaced.as_str();
-        let initial_field = field.clone();
-        let platform = Arc::clone(&self.platform);
-        let should_continue = move || focus_still_safe_for_injection(&initial_field, &platform.focused_field());
-        let newlines = self.config.terminal_newlines;
-        match self.platform.inject_text_guarded(text, self.config.inject, newlines, &should_continue) {
+        let for_copy = if spoken && !self.delivery.manual.is_empty() { words } else { text };
+        let should_continue = || focus_still_safe_for_injection(field, &self.platform.focused_field());
+        let result = if spoken && !self.delivery.check_target(field) && self.stop_deadline.is_some() {
+            // Once stopped, the last words belong to the original field only.
+            Err(PlatformError::FocusChanged { partly_in: false })
+        } else {
+            self.platform.inject_text_guarded(text, self.config.inject, self.config.terminal_newlines, &should_continue)
+        };
+        match result {
             Ok(InjectOutcome::Typed) | Ok(InjectOutcome::Pasted) => {
                 tracing::info!(len = text.chars().count(), "inserted");
                 self.last_char = text.chars().last();
-                self.show_icon(IconState::Done);
+                if !self.recording {
+                    self.show_icon(IconState::Done);
+                }
                 Put::In
             }
-            Ok(InjectOutcome::CopiedOnly) => {
-                self.platform.tell(&paste_manually(), MESSAGE_HOLD, true);
-                Put::Copied
-            }
+            Ok(InjectOutcome::CopiedOnly) => self.copy_for_paste(for_copy, spoken, true),
             Err(PlatformError::FocusChanged { partly_in }) => {
                 tracing::info!(len = text.chars().count(), partly_in, "focus changed during insertion; stopped");
                 self.errors.push("inject_focus_changed");
@@ -1319,17 +1484,20 @@ impl Core {
                     self.keep(words);
                     return Put::Kept;
                 }
-                self.platform.tell(&t("native_notifyFocusChanged"), MESSAGE_HOLD, true);
-                Put::Refused
+                let notice = t("native_notifyFocusChanged");
+                self.platform.tell(&notice, MESSAGE_HOLD, true);
+                if partly_in {
+                    Put::Uncertain(notice)
+                } else {
+                    Put::Refused
+                }
             }
-            #[cfg(windows)]
             Err(PlatformError::ClipboardRestoreFailed { paste_sent }) => {
-                self.send_after_stop = false;
                 self.notify_clipboard_restore_failed();
                 // Never offer to insert the same words a second time after sending
                 // the paste shortcut. Don't send an unconfirmed template either.
                 if paste_sent {
-                    Put::Uncertain
+                    Put::Uncertain(t("native_notifyClipboardRestoreFailed"))
                 } else if self.can_keep() {
                     self.keep(words);
                     Put::Kept
@@ -1337,9 +1505,7 @@ impl Core {
                     Put::Refused
                 }
             }
-            #[cfg(windows)]
             Err(PlatformError::ClipboardUnavailable) => {
-                self.send_after_stop = false;
                 self.errors.push("clipboard_unavailable");
                 if self.can_keep() {
                     self.keep(words);
@@ -1351,18 +1517,7 @@ impl Core {
             Err(e) => {
                 tracing::warn!(error = %e, "could not insert; copying instead");
                 self.errors.push("inject_failed");
-                if self.platform.copy_unrecorded(text).is_ok() {
-                    self.platform.tell(&paste_manually(), MESSAGE_HOLD, true);
-                    return Put::Copied;
-                }
-                // Neither typed nor copied: the words must not vanish without a word.
-                self.errors.push("copy_failed");
-                if self.can_keep() {
-                    self.keep(words);
-                    return Put::Kept;
-                }
-                self.platform.tell(&t("native_notifyWordsLost"), MESSAGE_HOLD, true);
-                Put::Refused
+                self.copy_for_paste(for_copy, spoken, false)
             }
         }
     }
@@ -1384,6 +1539,71 @@ impl Core {
         }
     }
 
+    fn save_consent(&mut self, autostart: Option<bool>) -> bool {
+        if !matches!(self.launched, Some(WindowPlacement::Visible | WindowPlacement::Kept)) {
+            tracing::warn!("consent refused: no visible setup window is waiting for it");
+            return false;
+        }
+        // A lost reply can cause a retry. Never repeat an OS change, or use an old
+        // onboarding page to override a newer choice in the settings page.
+        let change = if let Some(enabled) = autostart {
+            let Ok(current) = self.platform.autostart() else { return false };
+            if current.enabled == enabled {
+                None
+            } else if self.config.consented || !current.can_change {
+                return false;
+            } else {
+                Some(enabled)
+            }
+        } else {
+            None
+        };
+        if self.config.consented {
+            return true;
+        }
+        let Some(path) = self.config_path.clone() else {
+            self.warn_if_unsaved();
+            return false;
+        };
+        // Keep the last confirmed config in place until the OS confirms the choice.
+        // Rolling consent back with a second file write can itself fail.
+        let mut next = self.config.clone();
+        next.consented = true;
+        let mut switched = None;
+        match config::save_if(&path, &next, || {
+            let Some(enabled) = change else { return true };
+            if matches!(self.set_autostart(enabled), Reply::Autostart { autostart } if autostart.enabled == enabled) {
+                switched = Some(enabled);
+                true
+            } else {
+                false
+            }
+        }) {
+            Ok(true) => {
+                self.config.consented = true;
+                self.config_revision = self.config_revision.wrapping_add(1);
+                self.write_failure_shown = false;
+                true
+            }
+            Ok(false) => false,
+            Err(e) => {
+                if let Some(enabled) = switched {
+                    // A last-moment rename failure left the previous config in effect.
+                    if matches!(self.platform.autostart(), Ok(a) if a.can_change && a.enabled == enabled) {
+                        self.set_autostart(!enabled);
+                    }
+                }
+                self.config_write_failed(e);
+                false
+            }
+        }
+    }
+
+    fn config_write_failed(&mut self, error: std::io::Error) {
+        tracing::warn!(%error, "could not save config.json");
+        self.errors.push("config_save_failed");
+    }
+
     fn save_config(&mut self) {
         if !self.try_save_config() {
             self.warn_write_failure();
@@ -1399,8 +1619,7 @@ impl Core {
             return true; // local actions still work in memory when the file was unreadable
         };
         if let Err(e) = config::save(path, &self.config) {
-            tracing::warn!(error = %e, "could not save config.json");
-            self.errors.push("config_save_failed");
+            self.config_write_failed(e);
             return false;
         }
         self.write_failure_shown = false;
@@ -1498,6 +1717,10 @@ impl Core {
     /// floating mic comes to the field, and goes back to the corner once the focus has been off
     /// the fields for `HOME_DELAY`.
     fn field_changed(&mut self, probe: &FieldProbe, at: Instant) {
+        if self.session_active && !self.delivery.failed {
+            // A probe can be a hover. Only the actual focus can invalidate a later send.
+            self.delivery.check_target(&self.platform.focused_field());
+        }
         if let Some(app) = probe.app_id.as_ref().filter(|_| !probe.on_taskbar) {
             self.last_app = Some(app.clone());
         }
@@ -1841,7 +2064,6 @@ pub mod tests {
         pub chrome: Mutex<Option<Result<(), PlatformError>>>,
         /// What `copy_selection` finds selected.
         pub selection: Mutex<Option<String>>,
-        #[cfg(windows)]
         pub selection_error: Mutex<Option<PlatformError>>,
         /// Acts like Windows: the floating mic comes to fields.
         pub icon_follows: Mutex<bool>,
@@ -1853,8 +2075,12 @@ pub mod tests {
         pub autostart: Mutex<Option<Autostart>>,
         /// Switching starting at sign-in fails.
         pub autostart_fails: Mutex<bool>,
+        pub observe_consent: Mutex<Option<PathBuf>>,
         /// The clipboard cannot be written (another program holds it open).
         pub copy_fails: Mutex<bool>,
+        /// Only the synthetic clipboard's current contents, never part of the call log.
+        pub clipboard: Mutex<String>,
+        pub focus_after_inject: Mutex<Option<FieldInfo>>,
         /// The focus moves here right after the next question about `field` was answered: the
         /// words were on their way when the user went to another field.
         pub focus_moves_to: Mutex<Option<FieldInfo>>,
@@ -1897,7 +2123,14 @@ pub mod tests {
         }
         fn inject_text(&self, text: &str, method: InjectMethod) -> Result<InjectOutcome, PlatformError> {
             self.log(format!("inject {text} {method:?}"));
-            self.inject.lock().unwrap().clone().unwrap_or(Ok(InjectOutcome::Typed))
+            let outcome = self.inject.lock().unwrap().clone().unwrap_or(Ok(InjectOutcome::Typed));
+            if outcome == Ok(InjectOutcome::CopiedOnly) {
+                *self.clipboard.lock().unwrap() = text.into();
+            }
+            if let Some(field) = self.focus_after_inject.lock().unwrap().take() {
+                *self.field.lock().unwrap() = field;
+            }
+            outcome
         }
         fn inject_text_guarded(
             &self,
@@ -1926,7 +2159,6 @@ pub mod tests {
         }
         fn copy_selection(&self) -> Result<Option<String>, PlatformError> {
             self.log("copy selection".into());
-            #[cfg(windows)]
             if let Some(error) = self.selection_error.lock().unwrap().take() {
                 return Err(error);
             }
@@ -1962,9 +2194,10 @@ pub mod tests {
         fn keeps_words(&self) -> bool {
             !*self.cannot_keep.lock().unwrap()
         }
-        fn show_kept(&self, text: Option<&str>) {
+        fn show_kept(&self, text: Option<KeptView>) {
             match text {
-                Some(text) => self.log(format!("kept {text}")),
+                Some(view) if view.copy_only => self.log(format!("copy-only {}", view.text)),
+                Some(view) => self.log(format!("kept {}", view.text)),
                 None => self.log("kept gone".into()),
             }
         }
@@ -1973,6 +2206,9 @@ pub mod tests {
         }
         fn set_autostart(&self, enabled: bool) -> Result<(), PlatformError> {
             self.log(format!("autostart {enabled}"));
+            if let Some(path) = self.observe_consent.lock().unwrap().as_ref() {
+                self.log(format!("on-disk consent {}", config::load(path).0.consented));
+            }
             if *self.autostart_fails.lock().unwrap() {
                 return Err(PlatformError::Failed("no".into()));
             }
@@ -1995,6 +2231,7 @@ pub mod tests {
             if *self.copy_fails.lock().unwrap() {
                 return Err(PlatformError::Failed("the clipboard is busy".into()));
             }
+            *self.clipboard.lock().unwrap() = text.into();
             Ok(())
         }
         fn copy_unrecorded(&self, text: &str) -> Result<(), PlatformError> {
@@ -2002,6 +2239,7 @@ pub mod tests {
             if *self.copy_fails.lock().unwrap() {
                 return Err(PlatformError::Failed("the clipboard is busy".into()));
             }
+            *self.clipboard.lock().unwrap() = text.into();
             Ok(())
         }
         fn os_description(&self) -> String {
@@ -2225,9 +2463,24 @@ pub mod tests {
         format!("chrome {}", chrome_launch::speech_args(Path::new("/p"), url, placement).join(" "))
     }
 
+    struct SetupFile(PathBuf);
+
+    impl Drop for SetupFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn setup_harness() -> (Harness, SetupFile) {
+        let mut h = Harness::new();
+        let path = std::env::temp_dir().join(format!("vtype-setup-{}.json", getrandom::u64().unwrap()));
+        h.core.config_path = Some(path.clone());
+        (h, SetupFile(path))
+    }
+
     #[test]
     fn the_first_press_opens_the_setup_window_and_records_once_it_is_hidden() {
-        let mut h = Harness::new();
+        let (mut h, _file) = setup_harness();
         assert_eq!(h.cli(Request::Toggle { mode: Some(InputMode::En) }), Reply::Ok);
         let calls = h.fake.take();
         assert!(calls.contains(&chrome_call(&format!("{PAGE}?setup=1"), WindowPlacement::Visible)), "{calls:?}");
@@ -2372,7 +2625,7 @@ pub mod tests {
 
     #[test]
     fn consent_does_not_restart_a_cancelled_recording() {
-        let mut h = Harness::new();
+        let (mut h, _file) = setup_harness();
         h.cli(Request::Start { mode: None });
         h.page_hello();
         h.cli(Request::Stop);
@@ -2504,6 +2757,7 @@ pub mod tests {
             }
             session(&mut h, json!({"kind":"ended","reason":"user"}));
             assert_eq!(h.sent(), vec![json!({"type":"start","mode":"kana"})]);
+            session(&mut h, json!({"kind":"ended","reason":"user"})); // old duplicate before Started
             h.ext(json!({"type":"state","mode":"normal","recording":false}));
             session(&mut h, json!({"kind":"started"}));
             assert!(h.core.session_active && h.core.recording);
@@ -2567,7 +2821,7 @@ pub mod tests {
     #[test]
     fn toggling_again_cancels_connection_consent_relaunch_and_start_waits() {
         for stage in 0..4 {
-            let mut h = Harness::new();
+            let (mut h, _file) = setup_harness();
             h.core.handle(Event::Platform(PlatformEvent::ToggleRequested));
             if stage > 0 {
                 h.page_hello();
@@ -2639,7 +2893,8 @@ pub mod tests {
         let inject: Vec<_> = calls.iter().filter(|c| c.starts_with("inject")).collect();
         assert_eq!(inject, vec!["inject hello Auto"]);
         assert!(calls.contains(&"bubble hel".to_string()));
-        assert!(calls.contains(&"icon Done".to_string()));
+        let icons: Vec<_> = calls.iter().filter(|c| c.starts_with("icon ")).map(String::as_str).collect();
+        assert_eq!(icons, ["icon Recording", "icon Idle"]);
         assert!(!h.core.recording);
     }
 
@@ -2656,13 +2911,13 @@ pub mod tests {
     #[test]
     fn the_send_button_presses_the_chosen_key() {
         let mut h = Harness::new();
-        h.connect();
+        h.page_hello(); // connected and idle, no Start outstanding
         h.fake.take();
         h.core.handle(Event::Platform(PlatformEvent::MicButton(MicButton::Send)));
-        assert!(h.fake.take().contains(&"keys Send(Enter)".to_string()));
+        assert_eq!(h.fake.take(), ["keys Send(Enter)"]);
         h.core.config.send_key = crate::config::SendKey::CtrlEnter;
         h.core.handle(Event::Platform(PlatformEvent::MicButton(MicButton::Send)));
-        assert!(h.fake.take().contains(&"keys Send(CtrlEnter)".to_string()));
+        assert_eq!(h.fake.take(), ["keys Send(CtrlEnter)"]);
     }
 
     fn hover(h: &mut Harness, part: Option<MicPart>) {
@@ -2826,6 +3081,7 @@ pub mod tests {
     #[test]
     fn sending_while_recording_stops_first_and_sends_after_the_last_text() {
         let mut h = Harness::new();
+        *h.fake.field.lock().unwrap() = field_with_key("reply");
         h.connect();
         h.ext(json!({"type":"session","event":{"kind":"started"}}));
         h.fake.take();
@@ -2864,6 +3120,507 @@ pub mod tests {
         *h.clock.lock().unwrap()
     }
 
+    fn send_button(h: &mut Harness) {
+        h.core.handle(Event::Platform(PlatformEvent::MicButton(MicButton::Send)));
+    }
+
+    fn assert_no_send(h: &Harness) {
+        let calls = h.fake.take();
+        assert!(!calls.iter().any(|c| c.starts_with("keys Send")), "{calls:?}");
+    }
+
+    #[test]
+    fn send_cancels_a_connection_an_unacknowledged_start_or_a_queued_restart() {
+        let mut h = Harness::new();
+        h.core.config.consented = true;
+        h.cli(Request::Start { mode: None });
+        send_button(&mut h);
+        h.page_hello();
+        h.ext(json!({"type":"page-state","consented":true,"micGranted":true}));
+        assert!(!h.sent().iter().any(|m| m["type"] == "start"));
+        assert_no_send(&h);
+
+        for active in [false, true] {
+            let mut h = Harness::new();
+            if active {
+                recording(&mut h);
+                session(&mut h, json!({"kind":"final","text":"previous"}));
+                send_button(&mut h);
+                h.cli(Request::Start { mode: None });
+            } else {
+                h.connect();
+            }
+            send_button(&mut h);
+            assert_eq!(h.sent(), [json!({"type":"stop"})]);
+            assert!(h.core.pending.is_none() && !h.core.start_offered);
+            send_button(&mut h); // still waiting for Ended
+            session(&mut h, json!({"kind":"started"}));
+            if !active {
+                session(&mut h, json!({"kind":"final","text":"late"}));
+                assert!(!h.fake.calls.lock().unwrap().iter().any(|c| c.starts_with("inject")));
+            }
+            session(&mut h, json!({"kind":"ended","reason":"user"}));
+            assert!(h.sent().is_empty());
+            assert_no_send(&h);
+        }
+    }
+
+    #[test]
+    fn complete_finals_in_the_same_field_send_the_requested_key_once() {
+        let mut h = Harness::new();
+        *h.fake.field.lock().unwrap() = FieldInfo { app_id: Some("editor".into()), ..field_with_key("reply") };
+        h.core.config.send_key = config::SendKey::CtrlEnter;
+        recording(&mut h);
+        for id in [1, 2] {
+            h.ext(json!({"type":"session","recognitionId":id,"event":{"kind":"interim","text":"wait"}}));
+        }
+        *h.fake.inject.lock().unwrap() = Some(Ok(InjectOutcome::Pasted));
+        for id in [2, 1] {
+            h.ext(json!({"type":"session","recognitionId":id,"event":{"kind":"final","text":"yes"}}));
+        }
+        send_button(&mut h);
+        send_button(&mut h);
+        assert_eq!(stops_sent(&h), 1);
+        assert_no_send(&h);
+        h.core.config.send_key = config::SendKey::Enter;
+        h.advance(CHROME_WAIT - Duration::from_millis(1));
+        session(&mut h, json!({"kind":"ended","reason":"user"}));
+        session(&mut h, json!({"kind":"ended","reason":"user"}));
+        let keys: Vec<_> = h.fake.take().into_iter().filter(|c| c.starts_with("keys")).collect();
+        assert_eq!(keys, ["keys Send(CtrlEnter)"]);
+        assert!(h.core.next_deadline().is_none());
+    }
+
+    #[test]
+    fn opening_chrome_or_editing_the_field_cannot_redirect_an_automatic_send() {
+        for change in ["launch", "focus", "clear", "template", "plain stop"] {
+            let mut h = Harness::new();
+            let target = field_with_key("subject");
+            *h.fake.field.lock().unwrap() = target.clone();
+            if change == "launch" {
+                h.core.config.consented = true;
+                h.cli(Request::Start { mode: None });
+                *h.fake.field.lock().unwrap() = field_with_key("body");
+                h.page_hello();
+                h.ext(json!({"type":"page-state","consented":true,"micGranted":true}));
+                session(&mut h, json!({"kind":"started"}));
+            } else {
+                recording(&mut h);
+            }
+            session(&mut h, json!({"kind":"final","text":"hello"}));
+            match change {
+                "focus" => {
+                    *h.fake.field.lock().unwrap() = field_with_key("body");
+                    focus(&mut h, text_field());
+                    *h.fake.field.lock().unwrap() = target;
+                }
+                "clear" => {
+                    h.core.handle(Event::Platform(PlatformEvent::MicButton(MicButton::Clear)));
+                }
+                "template" => {
+                    h.core.config.templates = vec!["text".into()];
+                    h.core.config.template_send_immediate = true;
+                    send_button(&mut h);
+                    *h.fake.inject.lock().unwrap() = Some(Err(PlatformError::FocusChanged { partly_in: true }));
+                    h.core.insert_template(0);
+                }
+                "plain stop" => assert_eq!(h.cli(Request::Stop), Reply::Ok),
+                _ => {}
+            }
+            send_button(&mut h);
+            session(&mut h, json!({"kind":"ended","reason":"user"}));
+            assert_no_send(&h);
+        }
+    }
+
+    #[test]
+    fn a_send_needs_a_successful_final_and_a_clean_end() {
+        for end in [
+            json!({"kind":"ended","reason":"error"}),
+            json!({"kind":"ended","reason":"user","code":"network"}),
+            json!({"kind":"ended","reason":"aborted"}),
+            json!({"kind":"ended","reason":"superseded"}),
+            json!({"kind":"ended","reason":"silence"}),
+        ] {
+            let mut h = Harness::new();
+            recording(&mut h);
+            session(&mut h, json!({"kind":"final","text":"first"}));
+            send_button(&mut h);
+            session(&mut h, end);
+            assert_no_send(&h);
+        }
+        for tail in ["none", "voice", "interim", "error", "invalid", "blocked", "empty", "partial", "copied", "failed"]
+        {
+            let mut h = Harness::new();
+            recording(&mut h);
+            if tail != "none" {
+                session(&mut h, json!({"kind":"final","text":"first"}));
+            }
+            send_button(&mut h);
+            match tail {
+                "none" => {}
+                "voice" => session(&mut h, json!({"kind":"activity","activity":"speechstart"})),
+                "interim" => session(&mut h, json!({"kind":"interim","text":"unfinished"})),
+                "error" => h.ext(json!({"type":"error","code":"network"})),
+                "invalid" => session(&mut h, json!({"kind":"final"})),
+                "blocked" => {
+                    h.fake.field.lock().unwrap().is_terminal = true;
+                    session(&mut h, json!({"kind":"final","text":"a\nb"}));
+                }
+                "empty" => session(&mut h, json!({"kind":"final","text":"\u{001b}"})),
+                _ => {
+                    *h.fake.inject.lock().unwrap() = Some(match tail {
+                        "partial" => Err(PlatformError::FocusChanged { partly_in: true }),
+                        "copied" => Ok(InjectOutcome::CopiedOnly),
+                        _ => Err(PlatformError::Failed("busy".into())),
+                    });
+                    session(&mut h, json!({"kind":"final","text":"last"}));
+                }
+            }
+            session(&mut h, json!({"kind":"ended","reason":"user"}));
+            assert_no_send(&h);
+        }
+    }
+
+    #[test]
+    fn a_late_final_does_not_complete_a_new_speech_start_without_an_interim() {
+        for complete in [false, true] {
+            let mut h = Harness::new();
+            *h.fake.field.lock().unwrap() = field_with_key("reply");
+            recording(&mut h);
+            for id in [1, 2] {
+                h.ext(json!({"type":"session","recognitionId":id,
+                             "event":{"kind":"activity","activity":"speechstart"}}));
+            }
+            h.ext(json!({"type":"session","recognitionId":1,"isCurrent":false,
+                         "event":{"kind":"final","text":"earlier"}}));
+            send_button(&mut h);
+            if complete {
+                h.ext(json!({"type":"session","recognitionId":2,"isCurrent":false,
+                             "event":{"kind":"final","text":"later"}}));
+            }
+            session(&mut h, json!({"kind":"ended","reason":"user"}));
+            let calls = h.fake.take();
+            assert_eq!(calls.iter().filter(|c| c.starts_with("keys Send")).count(), usize::from(complete), "{calls:?}");
+        }
+    }
+
+    #[test]
+    fn a_later_success_does_not_erase_a_failed_or_unfinished_utterance() {
+        for missed in ["copy", "password", "nonfield", "error", "interim"] {
+            let mut h = Harness::new();
+            recording(&mut h);
+            match missed {
+                "error" => h.ext(json!({"type":"error","code":"network"})),
+                "interim" => h.ext(json!({"type":"session","recognitionId":1,"event":{"kind":"interim","text":"one"}})),
+                _ => {
+                    match missed {
+                        "copy" => *h.fake.inject.lock().unwrap() = Some(Ok(InjectOutcome::CopiedOnly)),
+                        "password" => h.fake.field.lock().unwrap().is_password = Some(true),
+                        _ => *h.fake.field.lock().unwrap() = not_a_field(),
+                    }
+                    session(&mut h, json!({"kind":"final","text":"one"}));
+                }
+            }
+            *h.fake.field.lock().unwrap() = FieldInfo::default();
+            *h.fake.inject.lock().unwrap() = Some(Ok(InjectOutcome::Pasted));
+            h.ext(json!({"type":"session","recognitionId":2,"event":{"kind":"final","text":"two"}}));
+            send_button(&mut h);
+            session(&mut h, json!({"kind":"ended","reason":"user"}));
+            assert_no_send(&h);
+        }
+    }
+
+    #[test]
+    fn a_delayed_send_needs_a_field_that_can_actually_be_identified() {
+        for unknown in [
+            FieldInfo::default(),
+            FieldInfo { focus_key: None, ..field_with_key("reply") },
+            FieldInfo { is_password: None, ..field_with_key("reply") },
+            FieldInfo { is_text_field: None, ..field_with_key("reply") },
+        ] {
+            let mut h = Harness::new();
+            *h.fake.field.lock().unwrap() = unknown;
+            recording(&mut h);
+            session(&mut h, json!({"kind":"final","text":"draft"}));
+            send_button(&mut h);
+            session(&mut h, json!({"kind":"ended","reason":"user"}));
+            assert_no_send(&h);
+            h.core.config.templates = vec!["template".into()];
+            h.core.config.template_send_immediate = true;
+            h.core.insert_template(0);
+            assert_no_send(&h);
+        }
+    }
+
+    #[test]
+    fn send_checks_the_app_and_field_at_the_button_the_last_words_and_the_key() {
+        let start = FieldInfo { app_id: Some("editor".into()), ..field_with_key("subject") };
+        for moved in [
+            FieldInfo { app_id: Some("other".into()), ..start.clone() },
+            FieldInfo { focus_key: Some("body".into()), ..start.clone() },
+            FieldInfo { focus_key: None, ..start.clone() },
+            FieldInfo { is_password: Some(true), ..start.clone() },
+            FieldInfo { is_text_field: Some(false), ..start.clone() },
+        ] {
+            for stage in ["button", "tail", "end"] {
+                let mut h = Harness::new();
+                *h.fake.field.lock().unwrap() = start.clone();
+                recording(&mut h);
+                session(&mut h, json!({"kind":"final","text":"first"}));
+                h.fake.take();
+                if stage == "button" {
+                    *h.fake.field.lock().unwrap() = moved.clone();
+                }
+                send_button(&mut h);
+                *h.fake.field.lock().unwrap() = moved.clone();
+                if stage == "tail" {
+                    session(&mut h, json!({"kind":"final","text":"last"}));
+                }
+                if stage != "end" {
+                    *h.fake.field.lock().unwrap() = start.clone();
+                }
+                session(&mut h, json!({"kind":"ended","reason":"user"}));
+                let calls = h.fake.take();
+                assert!(!calls.iter().any(|c| c.starts_with("keys") || c.starts_with("inject")), "{stage} {calls:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_template_or_last_word_can_move_focus_after_insertion_but_before_send() {
+        for template in [false, true] {
+            let mut h = Harness::new();
+            *h.fake.field.lock().unwrap() = field_with_key("first");
+            *h.fake.focus_after_inject.lock().unwrap() = Some(field_with_key("second"));
+            if template {
+                h.core.config.templates = vec!["words".into()];
+                h.core.config.template_send_immediate = true;
+                h.core.insert_template(0);
+            } else {
+                recording(&mut h);
+                send_button(&mut h);
+                session(&mut h, json!({"kind":"final","text":"words"}));
+                // Even if focus returns by the time Ended arrives.
+                *h.fake.field.lock().unwrap() = field_with_key("first");
+                session(&mut h, json!({"kind":"ended","reason":"user"}));
+            }
+            let calls = h.fake.take();
+            assert!(calls.contains(&"inject words Auto".into()));
+            assert!(!calls.iter().any(|c| c.starts_with("keys")));
+        }
+    }
+
+    #[test]
+    fn a_quiet_page_cannot_hold_a_stop_or_send_late() {
+        for stage in ["start", "recording", "plain stop", "cancelled restart", "late end"] {
+            let mut h = Harness::new();
+            h.core.config.consented = true;
+            if stage == "start" {
+                h.connect();
+            } else {
+                recording(&mut h);
+                session(&mut h, json!({"kind":"final","text":"sentences"}));
+            }
+            if stage == "plain stop" {
+                h.cli(Request::Stop);
+            } else {
+                send_button(&mut h);
+            }
+            let deadline = now(&h) + CHROME_WAIT;
+            assert_eq!(h.core.next_deadline(), Some(deadline));
+            h.advance(CHROME_WAIT - Duration::from_millis(1));
+            if stage == "cancelled restart" {
+                h.cli(Request::Start { mode: None });
+                h.cli(Request::Stop);
+            }
+            h.core.tick();
+            assert!(h.core.connected());
+            assert_eq!(h.core.next_deadline(), Some(deadline));
+            h.advance(Duration::from_millis(1));
+            if stage == "late end" {
+                // The event loop can receive an event just before it calls tick.
+                session(&mut h, json!({"kind":"ended","reason":"user"}));
+            }
+            h.core.tick();
+            assert!(!h.core.connected() && !h.core.recording && !h.core.session_active);
+            assert_eq!(stops_sent(&h), 1);
+            assert!(h.core.next_deadline().is_none());
+            session(&mut h, json!({"kind":"ended","reason":"user"}));
+            assert_no_send(&h);
+            h.cli(Request::Start { mode: None });
+            assert!(h.fake.take().iter().any(|c| c.starts_with("chrome ")));
+        }
+    }
+
+    #[test]
+    fn a_fresh_start_at_the_deadline_is_not_retired_by_the_previous_page() {
+        let mut h = Harness::new();
+        h.core.config.consented = true;
+        recording(&mut h);
+        session(&mut h, json!({"kind":"final","text":"old"}));
+        send_button(&mut h);
+        h.advance(CHROME_WAIT);
+        // Start can also win the race with the event loop's tick.
+        h.cli(Request::Start { mode: None });
+        h.core.tick();
+        h.core.handle(Event::Request {
+            conn: 2,
+            req: Request::HostHello { origin: PAGE.into(), launch_id: h.core.launch_id },
+            out: h.host_tx.clone(),
+        });
+        let fresh = |h: &mut Harness, message| {
+            h.core.handle(Event::Request { conn: 2, req: Request::FromExtension { message }, out: h.host_tx.clone() });
+        };
+        fresh(&mut h, json!({"type":"hello","extensionVersion":"desktop-page"}));
+        fresh(&mut h, json!({"type":"page-state","consented":true,"micGranted":true}));
+        assert_eq!(h.sent().iter().filter(|m| m["type"] == "start").count(), 1);
+        fresh(&mut h, json!({"type":"session","event":{"kind":"started"}}));
+        session(&mut h, json!({"kind":"ended","reason":"user"})); // stale connection 1
+        h.core.handle(Event::Closed { conn: 1 });
+        assert!(h.core.recording && h.core.connected());
+        fresh(&mut h, json!({"type":"session","event":{"kind":"final","text":"new"}}));
+        fresh(&mut h, json!({"type":"session","event":{"kind":"ended","reason":"user"}}));
+        assert_no_send(&h);
+    }
+
+    #[test]
+    fn the_recording_icon_survives_a_final_and_the_done_timer() {
+        let mut h = Harness::new();
+        h.connect();
+        h.core.config.beside_field.enabled = true;
+        focus(&mut h, text_field());
+        h.fake.take();
+        session(&mut h, json!({"kind":"started"}));
+        session(&mut h, json!({"kind":"final","text":"one"}));
+        h.advance(Duration::from_millis(801));
+        h.core.tick();
+        let calls = h.fake.take();
+        for prefix in ["icon ", "beside look "] {
+            let last = calls.iter().rev().find(|c| c.starts_with(prefix)).unwrap();
+            assert_eq!(last, &format!("{prefix}Recording"));
+        }
+        assert!(h.core.tray_state().recording);
+        session(&mut h, json!({"kind":"ended","reason":"user"}));
+        assert!(h.fake.take().contains(&"icon Idle".into()));
+    }
+
+    #[test]
+    fn partially_inserted_kept_words_are_only_recoverable_by_an_explicit_copy() {
+        let mut h = Harness::new();
+        h.core.keep("one two");
+        h.fake.take();
+        *h.fake.inject.lock().unwrap() = Some(Err(PlatformError::FocusChanged { partly_in: true }));
+        kept_button(&mut h, KeptButton::Insert);
+        let calls = h.fake.take();
+        assert!(calls.contains(&format!("tell {} 6s notify=true", t("native_notifyFocusChanged"))));
+        assert!(calls.contains(&"copy-only one two".into()));
+        assert!(!calls.iter().any(|c| c.starts_with("copy ") || c == "kept one two"));
+        *h.fake.inject.lock().unwrap() = None;
+        kept_button(&mut h, KeptButton::Insert);
+        assert!(!h.fake.take().iter().any(|c| c.starts_with("inject")));
+        h.core.keep("later");
+        *h.fake.copy_fails.lock().unwrap() = true;
+        kept_button(&mut h, KeptButton::Copy);
+        *h.fake.copy_fails.lock().unwrap() = false;
+        kept_button(&mut h, KeptButton::Copy);
+        assert_eq!(*h.fake.clipboard.lock().unwrap(), "one two");
+        assert_eq!(h.core.kept, "later");
+        kept_button(&mut h, KeptButton::Insert);
+        let inserted: Vec<_> = h.fake.take().into_iter().filter(|c| c.starts_with("inject")).collect();
+        assert_eq!(inserted, ["inject later Auto"]);
+        assert!(h.core.kept.is_empty());
+    }
+
+    #[test]
+    fn only_the_untyped_words_of_this_recording_are_copied_together() {
+        for outcome in [Ok(InjectOutcome::CopiedOnly), Err(PlatformError::Failed("busy".into()))] {
+            let mut h = Harness::new();
+            recording(&mut h);
+            session(&mut h, json!({"kind":"final","text":"先"}));
+            *h.fake.inject.lock().unwrap() = Some(outcome);
+            for word in ["one", "one", "two", "次", "次"] {
+                session(&mut h, json!({"kind":"final","text":word}));
+            }
+            assert_eq!(*h.fake.clipboard.lock().unwrap(), "one one two次次");
+            assert!(!h.core.diagnostics().to_string().contains("one one"));
+            *h.fake.inject.lock().unwrap() = None;
+            session(&mut h, json!({"kind":"final","text":"後"}));
+            send_button(&mut h);
+            session(&mut h, json!({"kind":"ended","reason":"user"}));
+            let calls = h.fake.take();
+            assert!(calls.contains(&"inject 後 Auto".into()));
+            assert!(!calls.iter().any(|c| c.starts_with("keys") || c.contains("one one") || c.starts_with("kept ")));
+            h.cli(Request::Start { mode: None });
+            session(&mut h, json!({"kind":"started"}));
+            *h.fake.inject.lock().unwrap() = Some(Err(PlatformError::Unsupported));
+            session(&mut h, json!({"kind":"final","text":"new"}));
+            assert_eq!(*h.fake.clipboard.lock().unwrap(), "new");
+        }
+    }
+
+    #[test]
+    fn one_paste_prompt_after_all_untyped_phrases() {
+        for outcome in [Ok(InjectOutcome::CopiedOnly), Err(PlatformError::Unsupported)] {
+            let mut h = Harness::new();
+            recording(&mut h);
+            *h.fake.inject.lock().unwrap() = Some(outcome);
+            h.fake.take();
+            session(&mut h, json!({"kind":"final","text":"one"}));
+            // A paste consumes no clipboard data. Don't ask the user to paste a prefix.
+            assert_eq!(*h.fake.clipboard.lock().unwrap(), "one");
+            session(&mut h, json!({"kind":"final","text":"one"}));
+            session(&mut h, json!({"kind":"final","text":"two"}));
+            let prompts =
+                |calls: Vec<String>| calls.iter().filter(|c| c.starts_with("tell ") && c.contains("+V")).count();
+            assert_eq!(prompts(h.fake.take()), 0);
+            session(&mut h, json!({"kind":"ended","reason":"user"}));
+            assert_eq!(*h.fake.clipboard.lock().unwrap(), "one one two");
+            assert_eq!(prompts(h.fake.take()), 1);
+            session(&mut h, json!({"kind":"ended","reason":"user"}));
+            assert_eq!(prompts(h.fake.take()), 0);
+        }
+    }
+
+    #[test]
+    fn a_busy_clipboard_does_not_split_a_recordings_manual_copy() {
+        for (can_keep, stays_busy) in [(false, false), (true, false), (true, true)] {
+            let mut h = Harness::new();
+            recording(&mut h);
+            *h.fake.cannot_keep.lock().unwrap() = !can_keep;
+            *h.fake.inject.lock().unwrap() = Some(Ok(InjectOutcome::CopiedOnly));
+            for word in ["first", "middle", "last"] {
+                *h.fake.copy_fails.lock().unwrap() = word == "middle" || stays_busy;
+                session(&mut h, json!({"kind":"final","text":word}));
+            }
+            session(&mut h, json!({"kind":"ended","reason":"user"}));
+            if stays_busy {
+                assert_eq!(h.core.kept, "first middle last");
+                *h.fake.copy_fails.lock().unwrap() = false;
+                kept_button(&mut h, KeptButton::Copy);
+            }
+            assert_eq!(*h.fake.clipboard.lock().unwrap(), "first middle last");
+            assert!(h.core.kept.is_empty());
+        }
+    }
+
+    #[test]
+    fn idle_send_and_immediate_templates_respect_a_known_nonfield_or_password() {
+        for field in [not_a_field(), FieldInfo { is_password: Some(true), ..FieldInfo::default() }] {
+            let mut h = Harness::new();
+            *h.fake.cannot_keep.lock().unwrap() = true;
+            *h.fake.field.lock().unwrap() = field.clone();
+            h.core.config.templates = vec!["text".into()];
+            h.core.config.template_send_immediate = true;
+            send_button(&mut h);
+            h.core.insert_template(0);
+            let calls = h.fake.take();
+            assert!(!calls.iter().any(|c| c.starts_with("inject") || c.starts_with("keys")));
+            let expected = if is_protected_field(&field) { "" } else { "text" };
+            assert_eq!(*h.fake.clipboard.lock().unwrap(), expected);
+        }
+    }
+
     #[test]
     fn stops_the_set_seconds_after_the_last_words_and_not_before() {
         let mut h = Harness::new();
@@ -2876,7 +3633,8 @@ pub mod tests {
         h.advance(Duration::from_millis(1));
         h.core.tick();
         assert_eq!(stops_sent(&h), 1);
-        assert!(h.core.next_deadline().is_none());
+        assert!(h.core.silence_stop_at.is_none());
+        assert_eq!(h.core.next_deadline(), Some(now(&h) + CHROME_WAIT));
         // Another setting, another wait.
         let mut h = Harness::new();
         h.core.config.silence_stop_sec = 7;
@@ -2965,8 +3723,9 @@ pub mod tests {
         // The page waits for the last words before it ends.
         session(&mut h, json!({"kind":"final","text":"hello"}));
         session(&mut h, json!({"kind":"activity","activity":"speechstart"}));
-        assert!(h.core.next_deadline().is_none());
-        h.advance(Duration::from_secs(10));
+        assert!(h.core.silence_stop_at.is_none());
+        assert_eq!(h.core.next_deadline(), Some(now(&h) + CHROME_WAIT));
+        h.advance(CHROME_WAIT - Duration::from_millis(1));
         h.core.tick();
         assert_eq!(stops_sent(&h), 0);
         // The same after the user stopped.
@@ -2977,7 +3736,8 @@ pub mod tests {
         h.cli(Request::Stop);
         assert_eq!(stops_sent(&h), 1);
         session(&mut h, json!({"kind":"final","text":"hello"}));
-        assert!(h.core.next_deadline().is_none());
+        assert!(h.core.silence_stop_at.is_none());
+        assert_eq!(h.core.next_deadline(), Some(now(&h) + CHROME_WAIT));
         // The next recording counts again.
         session(&mut h, json!({"kind":"ended","reason":"user"}));
         h.cli(Request::Start { mode: None });
@@ -3040,7 +3800,8 @@ pub mod tests {
     #[test]
     fn the_templates_button_opens_the_menu_and_a_chosen_template_goes_in() {
         let mut h = Harness::new();
-        h.connect();
+        h.page_hello();
+        *h.fake.field.lock().unwrap() = field_with_key("reply");
         h.core.config.templates = vec!["お世話になっております。".into(), "hello".into()];
         h.fake.take();
         h.core.handle(Event::Platform(PlatformEvent::MicButton(MicButton::Templates)));
@@ -3131,7 +3892,7 @@ pub mod tests {
 
     #[test]
     fn the_selection_becomes_a_template_once() {
-        let mut h = Harness::new();
+        let (mut h, file) = setup_harness();
         h.connect();
         let add = |h: &mut Harness, selected: Option<&str>| {
             *h.fake.selection.lock().unwrap() = selected.map(str::to_string);
@@ -3144,13 +3905,40 @@ pub mod tests {
         assert!(told(&add(&mut h, Some("よろしくお願いします。")), "native_bubbleTemplateDuplicate"));
         assert!(told(&add(&mut h, None), "native_bubbleNoSelection"));
         assert!(told(&add(&mut h, Some("   ")), "native_bubbleNoSelection"));
+        let full = "🎤".repeat(config::MAX_TEMPLATE_CHARS);
+        assert!(told(&add(&mut h, Some(&format!("{full}末"))), "native_bubbleTemplateTooLong"));
+        let tmp = file.0.with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(told(&add(&mut h, Some(&full)), "native_notifyConfigWriteFailed"));
+        std::fs::remove_dir(tmp).unwrap();
+        assert_eq!(h.core.config.templates.len(), 1);
+        assert!(told(&add(&mut h, Some(&full)), "native_bubbleTemplateAdded"));
+        assert_eq!(config::load(&file.0).0.templates[1], full);
         h.core.config.templates = (0..config::MAX_TEMPLATES).map(|i| format!("t{i}")).collect();
         assert!(told(&add(&mut h, Some("one more")), "native_bubbleTemplateFull"));
         assert_eq!(h.core.config.templates.len(), config::MAX_TEMPLATES);
     }
 
     #[test]
-    #[cfg(windows)]
+    fn uncertain_or_truncated_selections_do_not_change_saved_templates() {
+        for (error, key) in [
+            (PlatformError::SelectionTooLong, "native_bubbleTemplateTooLong"),
+            (PlatformError::Unsupported, "native_bubbleSelectionUnavailable"),
+            (PlatformError::FocusChanged { partly_in: false }, "native_bubbleSelectionUnavailable"),
+        ] {
+            let (mut h, file) = setup_harness();
+            h.connect();
+            h.core.config.templates = vec!["untouched".into()];
+            config::save(&file.0, h.core.config()).unwrap();
+            *h.fake.selection_error.lock().unwrap() = Some(error);
+            h.core.handle(Event::Platform(PlatformEvent::Menu(MenuAction::AddSelectionAsTemplate)));
+            assert!(h.fake.take().iter().any(|c| c.contains(&t(key))));
+            assert_eq!(h.core.config.templates, ["untouched"]);
+            assert_eq!(config::load(&file.0).0.templates, ["untouched"]);
+        }
+    }
+
+    #[test]
     fn a_failed_selection_restore_reports_the_problem_without_saving_a_template() {
         let mut h = Harness::new();
         h.connect();
@@ -3458,9 +4246,12 @@ pub mod tests {
         *h.fake.inject.lock().unwrap() = Some(Ok(InjectOutcome::CopiedOnly));
         session(&mut h, json!({"kind":"final","text":"line1\nline2"}));
         assert_eq!(*h.fake.newlines.lock().unwrap(), Some(TerminalNewlines::Block));
+        session(&mut h, json!({"kind":"ended","reason":"user"}));
         let calls = h.fake.take();
         assert!(calls.contains(&format!("tell {} 6s notify=true", paste_manually())), "{calls:?}");
         h.core.config.terminal_newlines = TerminalNewlines::Allow;
+        h.cli(Request::Start { mode: None });
+        session(&mut h, json!({"kind":"started"}));
         session(&mut h, json!({"kind":"final","text":"line1\nline2"}));
         assert_eq!(*h.fake.newlines.lock().unwrap(), Some(TerminalNewlines::Allow));
     }
@@ -3536,7 +4327,7 @@ pub mod tests {
     }
 
     #[test]
-    fn words_are_typed_when_the_os_cannot_say_or_no_mic_can_keep_them() {
+    fn an_unknown_target_allows_typing_but_a_nonfield_without_a_mic_allows_only_manual_paste() {
         // The OS cannot say what has the focus: typed, as before.
         let mut h = Harness::new();
         recording(&mut h);
@@ -3553,9 +4344,16 @@ pub mod tests {
             }
             recording(&mut h);
             session(&mut h, json!({"kind":"final","text":"hello"}));
-            session(&mut h, json!({"kind":"ended","reason":"stopped"}));
+            send_button(&mut h);
+            session(&mut h, json!({"kind":"final","text":"hello"}));
+            session(&mut h, json!({"kind":"ended","reason":"user"}));
             let calls = h.fake.take();
-            assert!(calls.contains(&"inject hello Auto".to_string()));
+            assert!(!calls.iter().any(|c| c.starts_with("inject") || c.starts_with("keys")));
+            assert!(calls.contains(&"copy unrecorded 11".into()));
+            assert_eq!(*h.fake.clipboard.lock().unwrap(), "hello hello");
+            let notice = format!("tell {} 6s notify=true", paste_manually());
+            let shown = calls.iter().rposition(|c| *c == notice).unwrap();
+            assert!(!calls[shown..].iter().any(|c| c == "hide bubble"));
             assert!(!calls.iter().any(|c| c.starts_with("kept")));
         }
     }
@@ -3596,7 +4394,7 @@ pub mod tests {
     }
 
     #[test]
-    fn insert_types_the_kept_words_wherever_the_focus_is() {
+    fn insert_waits_until_the_focus_leaves_a_known_nonfield() {
         let mut h = Harness::new();
         h.connect();
         *h.fake.field.lock().unwrap() = not_a_field();
@@ -3605,7 +4403,10 @@ pub mod tests {
         session(&mut h, json!({"kind":"ended","reason":"stopped"}));
         h.core.last_char = Some('x');
         h.fake.take();
-        // Still not what the OS takes for a text field: the user chose, so in they go, unspaced.
+        kept_button(&mut h, KeptButton::Insert);
+        assert!(!h.fake.take().iter().any(|c| c.starts_with("inject") || c.starts_with("keys")));
+        assert_eq!(h.core.kept, "hello");
+        *h.fake.field.lock().unwrap() = field_with_key("body");
         kept_button(&mut h, KeptButton::Insert);
         let calls = h.fake.take();
         assert!(calls.contains(&"kept gone".to_string()));
@@ -3682,6 +4483,7 @@ pub mod tests {
         *h.fake.inject.lock().unwrap() = Some(Err(PlatformError::Failed("x".into())));
         h.ext(json!({"type":"session","event":{"kind":"started"}}));
         h.ext(json!({"type":"session","event":{"kind":"final","text":"abc"}}));
+        h.ext(json!({"type":"session","event":{"kind":"ended","reason":"user"}}));
         let calls = h.fake.take();
         // Not the user's own "Copy": kept out of the clipboard history.
         assert!(calls.contains(&"copy unrecorded 3".to_string()), "{calls:?}");
@@ -3690,15 +4492,15 @@ pub mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
     fn a_failed_restore_does_not_trigger_a_second_paste_or_send() {
         for paste_sent in [false, true] {
             let mut h = Harness::new();
             recording(&mut h);
+            session(&mut h, json!({"kind":"final","text":"first"}));
             h.core.handle(Event::Platform(PlatformEvent::MicButton(MicButton::Send)));
             *h.fake.inject.lock().unwrap() = Some(Err(PlatformError::ClipboardRestoreFailed { paste_sent }));
             session(&mut h, json!({"kind":"final","text":"words"}));
-            session(&mut h, json!({"kind":"ended","reason":"stopped"}));
+            session(&mut h, json!({"kind":"ended","reason":"user"}));
             let calls = h.fake.take();
             assert!(!calls.iter().any(|c| c.starts_with("copy ") || c.starts_with("keys ")));
             assert_eq!(h.core.kept, if paste_sent { "" } else { "words" });
@@ -3708,7 +4510,6 @@ pub mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
     fn an_unpreserved_clipboard_is_never_overwritten_by_a_fallback_copy() {
         for cannot_keep in [false, true] {
             let mut h = Harness::new();
@@ -4032,19 +4833,106 @@ pub mod tests {
 
     #[test]
     fn the_first_run_screen_decides_starting_at_sign_in() {
-        let mut h = Harness::new();
+        let (mut h, _file) = setup_harness();
         h.cli(Request::Start { mode: None });
         h.page_hello();
         h.ext(json!({"type":"consent","autostart":true}));
         assert!(h.fake.take().contains(&"autostart true".to_string()));
         assert!(h.core.config().consented);
         // A page from before the choice existed says nothing about it: nothing is switched.
-        let mut h = Harness::new();
+        let (mut h, _file) = setup_harness();
         h.cli(Request::Start { mode: None });
         h.page_hello();
         h.ext(json!({"type":"consent"}));
         assert!(!h.fake.take().iter().any(|c| c.starts_with("autostart")));
         assert!(h.core.config().consented);
+    }
+
+    #[test]
+    fn setup_reconnects_and_acknowledges_each_choice_without_applying_it_twice() {
+        for enabled in [true, false] {
+            let (mut h, file) = setup_harness();
+            *h.fake.autostart.lock().unwrap() = Some(Autostart { enabled: !enabled, can_change: true });
+            h.cli(Request::Start { mode: None });
+            h.page_hello();
+            // A disconnect before delivery cancels recording but the same setup page can retry.
+            h.core.handle(Event::Closed { conn: 1 });
+            for _ in 0..2 {
+                h.page_hello();
+                h.sent();
+                h.ext(json!({"type":"consent","autostart":enabled}));
+                assert_eq!(h.sent(), vec![json!({"type":"consent-saved","ok":true})]);
+                assert!(config::load(&file.0).0.consented);
+                h.core.handle(Event::Closed { conn: 1 });
+            }
+            let writes: Vec<_> = h.fake.take().into_iter().filter(|c| c.starts_with("autostart ")).collect();
+            assert_eq!(writes, [format!("autostart {enabled}")]);
+            assert!(h.core.pending.is_none());
+            assert!(h.core.relaunch.is_none());
+        }
+    }
+
+    #[test]
+    fn consent_is_unpublished_until_the_autostart_choice_is_confirmed() {
+        let (mut h, file) = setup_harness();
+        h.cli(Request::Start { mode: None });
+        h.page_hello();
+        h.sent();
+        config::save(&file.0, h.core.config()).unwrap();
+        *h.fake.observe_consent.lock().unwrap() = Some(file.0.clone());
+        for fail in [true, false] {
+            *h.fake.autostart_fails.lock().unwrap() = fail;
+            h.ext(json!({"type":"consent","autostart":true}));
+            assert_eq!(h.sent(), [json!({"type":"consent-saved","ok":!fail})]);
+            assert!(h.fake.take().contains(&"on-disk consent false".into()));
+            assert_eq!(config::load(&file.0).0.consented, !fail);
+            assert!(!file.0.with_extension("json.tmp").exists());
+        }
+    }
+
+    #[test]
+    fn a_failed_consent_rename_restores_the_autostart_setting() {
+        let (mut h, file) = setup_harness();
+        h.cli(Request::Start { mode: None });
+        h.page_hello();
+        h.sent();
+        std::fs::create_dir(&file.0).unwrap();
+        h.ext(json!({"type":"consent","autostart":true}));
+        std::fs::remove_dir(&file.0).unwrap();
+        assert_eq!(h.sent(), [json!({"type":"consent-saved","ok":false})]);
+        assert!(!h.core.config().consented);
+        let writes: Vec<_> = h.fake.take().into_iter().filter(|c| c.starts_with("autostart ")).collect();
+        assert_eq!(writes, ["autostart true", "autostart false"]);
+        assert!(!file.0.with_extension("json.tmp").exists());
+    }
+
+    #[test]
+    fn setup_does_not_acknowledge_a_failed_write_or_override_an_os_policy() {
+        let (mut h, file) = setup_harness();
+        h.cli(Request::Start { mode: None });
+        h.page_hello();
+        h.sent();
+        let agree = json!({"type":"consent","autostart":true});
+        let rejected = vec![json!({"type":"consent-saved","ok":false})];
+        let tmp = file.0.with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        h.ext(agree.clone());
+        std::fs::remove_dir(tmp).unwrap();
+        assert_eq!(h.sent(), rejected);
+        assert!(!h.core.config().consented);
+        *h.fake.autostart.lock().unwrap() = Some(Autostart { enabled: false, can_change: false });
+        h.ext(agree.clone());
+        assert_eq!(h.sent(), rejected);
+        assert!(!h.fake.take().iter().any(|c| c.starts_with("autostart")));
+        *h.fake.autostart.lock().unwrap() = None;
+        *h.fake.autostart_fails.lock().unwrap() = true;
+        h.ext(agree.clone());
+        assert_eq!(h.sent(), rejected);
+        assert!(!config::load(&file.0).0.consented);
+        *h.fake.autostart_fails.lock().unwrap() = false;
+        h.ext(agree);
+        assert_eq!(h.sent(), vec![json!({"type":"consent-saved","ok":true})]);
+        assert!(config::load(&file.0).0.consented);
     }
 
     #[test]

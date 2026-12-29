@@ -429,6 +429,98 @@ describe("[C7d 1] live insert into input / textarea", () => {
     expect(field.value).toBe("anewd");
   });
 
+  it.each(["input", "textarea"] as const)("notices a synchronous %s rollback without retrying it", async (tag) => {
+    const field = document.body.appendChild(document.createElement(tag));
+    field.value = "draft";
+    field.setSelectionRange(2, 2);
+    const events = recordInputs(field);
+    field.addEventListener("input", () => {
+      field.value = "draft";
+      field.setSelectionRange(0, 3);
+    });
+    const written = vi.fn();
+    const live = beginLiveInsert(field);
+    expect(await live.commit("new", written)).toEqual({ ok: false, reason: "field-changed" });
+    expect(written).not.toHaveBeenCalled();
+    expect(live.committedText).toBe("");
+    expect(await live.commit("again")).toEqual({ ok: false, reason: "ended" });
+    expect(await insertAtCursor(field, "once")).toEqual({ ok: false, reason: "field-changed" });
+    expect(field.value).toBe("draft");
+    expect([field.selectionStart, field.selectionEnd]).toEqual([0, 3]);
+    expect(events).toHaveLength(2);
+  });
+
+  it.each(["noop", "restore"])("keeps a refused rich edit recoverable (%s)", async (mode) => {
+    const host = pick<HTMLElement>(mount('<div contenteditable="true" id="f">draft</div>'), "#f");
+    host.focus();
+    caretIn(host, 5);
+    stubExecCommand(() => mode === "noop");
+    host.addEventListener("input", () => { host.textContent = "draft"; });
+    const live = beginLiveInsert(host);
+    expect(await live.commit("spoken")).toEqual({ ok: false, reason: "field-changed" });
+    expect(host.textContent).toBe("draft");
+    expect(live.committedText).toBe("");
+  });
+
+  it("uses the value accepted by a formatter for the next write", async () => {
+    const field = pick<HTMLInputElement>(mount('<input id="f">'), "#f");
+    field.addEventListener("input", () => {
+      field.value = field.value.toUpperCase();
+    });
+    const live = beginLiveInsert(field, { protectEdits: true });
+    expect(await live.update("a")).toEqual({ ok: true });
+    expect(await live.update("ab")).toEqual({ ok: true });
+    expect(await live.commit("ab")).toEqual({ ok: true });
+    expect(await live.commit(" cd")).toEqual({ ok: true });
+    expect(field.value).toBe("AB CD");
+  });
+
+  it("does not erase an unrelated change made by the host along with a preview", async () => {
+    const field = pick<HTMLInputElement>(mount('<input id="f" value="ab">'), "#f");
+    field.setSelectionRange(1, 1);
+    field.addEventListener("input", () => { field.value += "!"; }, { once: true });
+    const live = beginLiveInsert(field);
+    await live.update("x");
+    expect(field.value).toBe("axb!");
+    live.end();
+    expect(field.value).toBe("ab!");
+  });
+
+  it.each(["empty final", "cancel"] as const)("restores a backward selection on %s", async (end) => {
+    const field = pick<HTMLTextAreaElement>(mount('<textarea id="f">前下書き後</textarea>'), "#f");
+    field.setSelectionRange(1, 4, "backward");
+    const live = beginLiveInsert(field);
+    await live.update("か");
+    await live.update("かな");
+    expect(field.value).toBe("前かな後");
+    if (end === "cancel") live.end();
+    else await live.update("");
+    expect(field.value).toBe("前下書き後");
+    expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([1, 4, "backward"]);
+    if (end === "empty final") {
+      await live.commit("確定");
+      await live.update("仮");
+      await live.update("");
+      expect(field.value).toBe("前確定後");
+      expect([field.selectionStart, field.selectionEnd]).toEqual([3, 3]);
+    }
+  });
+
+  it.each(["edit", "selection"] as const)("does not roll back a manual %s over an interim", async (change) => {
+    const field = pick<HTMLInputElement>(mount('<input id="f" value="draft">'), "#f");
+    field.select();
+    const live = beginLiveInsert(field);
+    await live.update("guess");
+    if (change === "edit") field.value = "typed";
+    else field.select();
+    const events = recordInputs(field);
+    await live.update("");
+    live.end();
+    expect(field.value).toBe(change === "edit" ? "typed" : "guess");
+    expect(field.selectionStart).toBe(change === "edit" ? 5 : 0);
+    expect(events).toHaveLength(0);
+  });
+
   it("an empty interim removes what was shown", async () => {
     const ta = pick<HTMLTextAreaElement>(mount(`<textarea id="f">keep</textarea>`), "#f");
     ta.setSelectionRange(4, 4);
@@ -520,6 +612,36 @@ describe("[C7d 4] live insert into contenteditable goes through execCommand", ()
     expect(host.textContent).toBe("draft spoken words");
   });
 
+  it("replaces a preview split by the editor before the next styled run", async () => {
+    const host = pick(mount('<div id="f" contenteditable tabindex="0"><i>後</i></div>'), "#f");
+    host.focus();
+    const sel = document.getSelection()!;
+    sel.collapse(host, 0);
+    stubExecCommand((command, ui, value) => {
+      if (value !== "かな") return editorLikeInsertText(command, ui, value);
+      host.prepend(document.createTextNode("か"), document.createTextNode("な"));
+      sel.collapse(host, 2);
+      return true;
+    });
+    const live = beginLiveInsert(host);
+    await live.update("かな");
+    expect(await live.commit("仮名")).toEqual({ ok: true });
+    expect(host.innerHTML).toBe("仮名<i>後</i>");
+  });
+
+  it("does not fall back onto a selection moved by a refusing editor", async () => {
+    const host = pick(mount('<div id="f" contenteditable tabindex="0">draft</div>'), "#f");
+    host.focus();
+    caretIn(host, 2);
+    stubExecCommand(() => {
+      document.getSelection()?.selectAllChildren(host);
+      return false;
+    });
+    expect(await beginLiveInsert(host).commit("new")).toEqual({ ok: false, reason: "field-changed" });
+    expect(host.textContent).toBe("draft");
+    expect(document.getSelection()?.toString()).toBe("draft");
+  });
+
   it("an empty update after a commit leaves the committed text alone", async () => {
     // Chrome's empty final during silence, or a replacement rule that removes the whole word,
     // reaches the session as update(""): it must remove the interim, not write the text again.
@@ -547,6 +669,78 @@ describe("[C7d 4] live insert into contenteditable goes through execCommand", ()
     await live.update("first and more");
     expect(host.textContent).toBe("first and more");
     expect(insertNode).toHaveBeenCalled();
+  });
+
+  it.each(["missing", "refused"])("replaces only the interim before a rich suffix (execCommand %s)", async (mode) => {
+    stubExecCommand(mode === "missing" ? undefined : () => false);
+    const host = pick(mount('<div id="f" contenteditable tabindex="0"><b>前後</b><i>末尾</i></div>'), "#f");
+    const bold = pick(host, "b");
+    const suffix = pick(host, "i");
+    host.focus();
+    caretIn(bold, 1);
+    const live = beginLiveInsert(host);
+    const events = recordInputs(host);
+    await live.update("か");
+    expect(bold.textContent).toBe("前か後");
+    await live.update("かな");
+    expect(bold.textContent).toBe("前かな後");
+    expect(await live.commit("仮名")).toEqual({ ok: true });
+    expect(bold.textContent).toBe("前仮名後");
+    expect(pick(host, "i")).toBe(suffix);
+    expect(suffix.textContent).toBe("末尾");
+    expect(events.map((e) => e.data)).toEqual(["か", "かな", "仮名"]);
+    await live.update("次");
+    await live.update("");
+    await live.commit("!");
+    expect(host.textContent).toBe("前仮名!後末尾");
+  });
+
+  it.each(["move", "select", "edit", "leave"])("protects an editable after a manual %s", async (change) => {
+    stubExecCommand(undefined);
+    const host = pick(mount('<div id="f" contenteditable tabindex="0">前後</div>'), "#f");
+    host.focus();
+    caretIn(host, 1);
+    const live = beginLiveInsert(host);
+    await live.update("仮");
+    const sel = document.getSelection()!;
+    if (change === "move") caretIn(host, 0);
+    if (change === "select") sel.getRangeAt(0).setStart(host.firstChild!, 0); // same end, different start
+    if (change === "edit") (host.childNodes[1] as Text).data = "手";
+    if (change === "leave") document.body.appendChild(document.createElement("input")).focus();
+    const active = document.activeElement;
+    const before = host.innerHTML;
+    const range = sel.toString();
+    const events = recordInputs(host);
+    expect(await live.commit("確定")).toEqual({ ok: false, reason: "field-changed" });
+    expect(document.activeElement).toBe(active);
+    expect(host.innerHTML).toBe(before);
+    expect(sel.toString()).toBe(range);
+    expect(events).toHaveLength(0);
+  });
+
+  it("preserves a rich selection across a withdrawn preview and rechecks it after composition", async () => {
+    vi.useFakeTimers();
+    stubExecCommand(undefined);
+    const host = pick(mount('<div id="f" contenteditable tabindex="0"><b>前半</b><i>後半</i></div>'), "#f");
+    host.focus();
+    const sel = document.getSelection()!;
+    const selected = document.createRange();
+    selected.setStart(pick(host, "b").firstChild!, 1);
+    selected.setEnd(pick(host, "i").firstChild!, 1);
+    sel.removeAllRanges();
+    sel.addRange(selected);
+    const live = beginLiveInsert(host);
+    await live.update("予測");
+    await live.update("");
+    expect(host.innerHTML).toBe("<b>前半</b><i>後半</i>");
+    expect(sel.toString()).toBe("半後");
+    host.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    const pending = live.commit("確定");
+    host.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    caretIn(pick(host, "i"), 1);
+    await vi.advanceTimersByTimeAsync(5);
+    expect(await pending).toEqual({ ok: false, reason: "field-changed" });
+    expect(host.innerHTML).toBe("<b>前半</b><i>後半</i>");
   });
 });
 

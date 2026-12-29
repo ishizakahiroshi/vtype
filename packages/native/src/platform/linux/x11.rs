@@ -5,6 +5,7 @@
 //! the keyboard layout.
 
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,16 +19,16 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 use x11rb::CURRENT_TIME;
 
+use super::{key_chord, ui, with_clipboard};
 use crate::config::{InjectMethod, SendKey};
 use crate::linux_setup::{
-    is_speech_chrome_wm_class, is_terminal_wm_class, keysym_batches, keysym_for, XK_A, XK_BACKSPACE, XK_C,
-    XK_CONTROL_L, XK_RETURN, XK_SHIFT_L, XK_TAB, XK_V,
+    is_speech_chrome_wm_class, is_terminal_wm_class, keysym_batches, keysym_for, XK_A, XK_BACKSPACE, XK_CONTROL_L,
+    XK_RETURN, XK_SHIFT_L, XK_TAB, XK_V,
 };
 use crate::platform::{EditKeys, InjectOutcome, PlatformError};
 
 /// How long an app gets to notice a changed keyboard mapping before the keys come.
 const MAPPING_SETTLE: Duration = Duration::from_millis(20);
-const PASTE_RESTORE_DELAY: Duration = Duration::from_millis(300);
 /// At most this many keys are lent at once.
 const MAX_SPARE: usize = 16;
 
@@ -58,6 +59,19 @@ impl Drop for LentKeys<'_> {
         }
         let _ = self.keyboard.sync();
     }
+}
+
+/// Mark the attempt before XTest. A lost reply cannot tell us whether the key went in.
+fn tap_guarded(
+    typed: &Cell<bool>,
+    check: &dyn Fn() -> bool,
+    tap: impl FnOnce() -> Result<(), PlatformError>,
+) -> Result<(), PlatformError> {
+    if !check() {
+        return Err(PlatformError::FocusChanged { partly_in: typed.get() });
+    }
+    typed.set(true);
+    tap()
 }
 
 impl Keyboard {
@@ -98,13 +112,12 @@ impl Keyboard {
 
     fn key(&self, code: Keycode, down: bool) -> Result<(), PlatformError> {
         let kind = if down { KEY_PRESS_EVENT } else { KEY_RELEASE_EVENT };
-        self.conn.xtest_fake_input(kind, code, CURRENT_TIME, self.root, 0, 0, 0).map_err(err)?;
-        Ok(())
+        self.conn.xtest_fake_input(kind, code, CURRENT_TIME, self.root, 0, 0, 0).map_err(err)?.check().map_err(err)
     }
 
     fn tap(&self, code: Keycode) -> Result<(), PlatformError> {
-        self.key(code, true)?;
-        self.key(code, false)
+        let down = self.key(code, true);
+        down.and(self.key(code, false))
     }
 
     /// Waits until the server has handled everything sent so far.
@@ -139,13 +152,9 @@ impl Keyboard {
             }
             self.sync()?;
             thread::sleep(MAPPING_SETTLE);
-            if !should_continue() {
-                return Err(PlatformError::FocusChanged { partly_in: typed.get() });
-            }
-            typed.set(true);
             for k in &batch {
                 if let Some((_, code)) = lent.iter().find(|(s, _)| s == k) {
-                    self.tap(*code)?;
+                    tap_guarded(typed, should_continue, || self.tap(*code))?;
                 }
             }
             self.sync()?;
@@ -163,13 +172,9 @@ impl Keyboard {
         typed: &Cell<bool>,
         should_continue: &dyn Fn() -> bool,
     ) -> Result<(), PlatformError> {
-        if !should_continue() {
-            return Err(PlatformError::FocusChanged { partly_in: typed.get() });
-        }
         match self.keycode_for(keysym) {
             Some(code) => {
-                typed.set(true);
-                self.tap(code)?;
+                tap_guarded(typed, should_continue, || self.tap(code))?;
                 self.sync()
             }
             None => self.type_keysyms(&[keysym], spare, typed, should_continue),
@@ -239,81 +244,34 @@ pub fn type_text(text: &str, typed: &Cell<bool>, should_continue: &dyn Fn() -> b
     }
 }
 
-/// Pastes the text. `typed`: a part of it may have gone in already, by typing that failed.
-pub fn paste_text(text: &str, typed: bool, should_continue: &dyn Fn() -> bool) -> Result<(), PlatformError> {
-    if !should_continue() {
-        return Err(PlatformError::FocusChanged { partly_in: typed });
+fn paste_text(text: &str, shared: &Arc<ui::Shared>, check: &dyn Fn() -> bool) -> Result<(), PlatformError> {
+    if !check() {
+        return Err(PlatformError::FocusChanged { partly_in: false });
     }
     let kb = Keyboard::open()?;
     let (Some(ctrl), Some(v)) = (kb.keycode_for(XK_CONTROL_L), kb.keycode_for(XK_V)) else {
         return Err(err("no Control or V key on this keyboard"));
     };
-    let shift = kb.active_window_is_terminal().then(|| kb.keycode_for(XK_SHIFT_L)).flatten();
-    use arboard::SetExtLinux;
-    let mut clipboard = arboard::Clipboard::new().map_err(err)?;
-    let previous = clipboard.get_text().ok();
-    clipboard.set().exclude_from_history().text(text.to_string()).map_err(err)?;
-    if !should_continue() {
-        match previous {
-            Some(old) => {
-                let _ = clipboard.set().exclude_from_history().text(old);
-            }
-            None => {
-                let _ = clipboard.clear();
-            }
-        }
-        return Err(PlatformError::FocusChanged { partly_in: typed });
-    }
-    kb.key(ctrl, true)?;
-    if let Some(s) = shift {
-        kb.key(s, true)?;
-    }
-    kb.tap(v)?;
-    if let Some(s) = shift {
-        kb.key(s, false)?;
-    }
-    kb.key(ctrl, false)?;
-    kb.sync()?;
-    thread::sleep(PASTE_RESTORE_DELAY);
-    match previous {
-        Some(old) => {
-            let _ = clipboard.set().exclude_from_history().text(old);
-        }
-        // As on Windows: the typed voice text does not linger on the clipboard.
-        None => {
-            let _ = clipboard.clear();
-        }
-    }
-    Ok(())
-}
-
-/// Ctrl+C, to copy the active window's selection.
-pub fn press_copy() -> Result<(), PlatformError> {
-    let kb = Keyboard::open()?;
-    let (Some(ctrl), Some(c)) = (kb.keycode_for(XK_CONTROL_L), kb.keycode_for(XK_C)) else {
-        return Err(err("no Control or C key on this keyboard"));
+    let shift = if kb.active_window_is_terminal() {
+        Some(kb.keycode_for(XK_SHIFT_L).ok_or_else(|| err("no Shift key on this keyboard"))?)
+    } else {
+        None
     };
-    kb.key(ctrl, true)?;
-    kb.tap(c)?;
-    kb.key(ctrl, false)?;
-    kb.sync()
+    with_clipboard(shared, text, None, check, |ready| {
+        let pressed = key_chord(Some(ctrl), shift, v, ready, |code, down| kb.key(code, down).is_ok());
+        let synced = kb.sync().map_err(|_| PlatformError::FocusChanged { partly_in: true });
+        pressed.and(synced)
+    })
 }
 
 /// The floating mic's buttons: Ctrl+A then BackSpace, or the send key.
-pub fn press_keys(keys: EditKeys) -> Result<(), PlatformError> {
+pub fn press_keys(keys: EditKeys, check: &dyn Fn() -> bool) -> Result<(), PlatformError> {
     let kb = Keyboard::open()?;
     let code = |keysym: Keysym| kb.keycode_for(keysym).ok_or_else(|| err("a key is missing on this keyboard"));
     let chord = |ctrl: bool, keysym: Keysym| -> Result<(), PlatformError> {
         let key = code(keysym)?;
         let control = if ctrl { Some(code(XK_CONTROL_L)?) } else { None };
-        if let Some(c) = control {
-            kb.key(c, true)?;
-        }
-        kb.tap(key)?;
-        if let Some(c) = control {
-            kb.key(c, false)?;
-        }
-        Ok(())
+        key_chord(control, None, key, check, |code, down| kb.key(code, down).is_ok())
     };
     match keys {
         EditKeys::ClearField => {
@@ -326,28 +284,34 @@ pub fn press_keys(keys: EditKeys) -> Result<(), PlatformError> {
     kb.sync()
 }
 
-pub fn inject(text: &str, method: InjectMethod) -> Result<InjectOutcome, PlatformError> {
-    inject_guarded(text, method, &|| true)
-}
-
 pub fn inject_guarded(
     text: &str,
     method: InjectMethod,
+    shared: &Arc<ui::Shared>,
     should_continue: &dyn Fn() -> bool,
 ) -> Result<InjectOutcome, PlatformError> {
-    if method == InjectMethod::Paste {
-        return paste_text(text, false, should_continue).map(|()| InjectOutcome::Pasted);
+    if !should_continue() {
+        return Err(PlatformError::FocusChanged { partly_in: false });
     }
-    let typed = Cell::new(false);
-    match type_text(text, &typed, should_continue) {
-        Ok(()) => Ok(InjectOutcome::Typed),
-        Err(e @ PlatformError::FocusChanged { .. }) => Err(e),
-        Err(e) if method == InjectMethod::Auto => {
-            tracing::info!(error = %e, "typing failed; pasting instead");
-            paste_text(text, typed.get(), should_continue).map(|()| InjectOutcome::Pasted)
+    inject_with(method, |typed| type_text(text, typed, should_continue), || paste_text(text, shared, should_continue))
+}
+
+fn inject_with(
+    method: InjectMethod,
+    type_text: impl FnOnce(&Cell<bool>) -> Result<(), PlatformError>,
+    paste: impl FnOnce() -> Result<(), PlatformError>,
+) -> Result<InjectOutcome, PlatformError> {
+    if method != InjectMethod::Paste {
+        let typed = Cell::new(false);
+        match type_text(&typed) {
+            Ok(()) => return Ok(InjectOutcome::Typed),
+            Err(_) if typed.get() => return Err(PlatformError::FocusChanged { partly_in: true }),
+            Err(e @ PlatformError::FocusChanged { .. }) => return Err(e),
+            Err(e) if method != InjectMethod::Auto => return Err(e),
+            Err(e) => tracing::info!(error = %e, "typing failed; pasting instead"),
         }
-        Err(e) => Err(e),
     }
+    paste().map(|()| InjectOutcome::Pasted)
 }
 
 struct Watch {
@@ -394,15 +358,28 @@ impl Watch {
     }
 }
 
-/// Whether the active X11 window's `WM_CLASS` matches a known terminal emulator.
-pub fn active_window_is_terminal() -> bool {
+/// Ask the X server for the actual keyboard focus, including when AT-SPI has no element.
+/// None and PointerRoot do not identify a target.
+pub fn focused_window() -> (Option<Window>, bool) {
     WATCH.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.is_none() {
             *slot = open_watch();
         }
-        slot.as_ref().is_some_and(Watch::active_is_terminal)
+        let Some(w) = slot.as_ref() else { return (None, false) };
+        let terminal = w.active_is_terminal();
+        let Ok(Ok(reply)) = w.conn.get_input_focus().map(|c| c.reply()) else {
+            *slot = None;
+            return (None, terminal);
+        };
+        ((reply.focus > 1 && reply.focus != w.root).then_some(reply.focus), terminal)
     })
+}
+
+pub fn clipboard_empty() -> bool {
+    let Ok((conn, _)) = x11rb::connect(None) else { return false };
+    let Ok(Ok(atom)) = conn.intern_atom(false, b"CLIPBOARD").map(|c| c.reply()) else { return false };
+    matches!(conn.get_selection_owner(atom.atom).map(|c| c.reply()), Ok(Ok(reply)) if reply.owner == x11rb::NONE)
 }
 
 /// Whether the active window asked the window manager for full screen. No answer means no.
@@ -545,4 +522,45 @@ pub fn hide_speech_chrome_window(restore_focus: Option<Window>) {
         thread::sleep(OFF_SCREEN_POLL);
     }
     tracing::warn!("the hidden Chrome speech window did not show; it may stay visible on X11");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_pastes_only_if_no_typing_was_attempted() {
+        let fail = |_: &Cell<bool>| Err(err("no spare keys"));
+        assert_eq!(inject_with(InjectMethod::Auto, fail, || Ok(())), Ok(InjectOutcome::Pasted));
+        let result = inject_with(
+            InjectMethod::Auto,
+            |typed| tap_guarded(typed, &|| true, || Err(err("lost XTest reply"))),
+            || panic!("would repeat the prefix"),
+        );
+        assert_eq!(result, Err(PlatformError::FocusChanged { partly_in: true }));
+    }
+
+    #[test]
+    fn repeated_text_stops_at_the_first_unsafe_key() {
+        for limit in [0, 3, 16] {
+            let sent = Cell::new(0);
+            let result = inject_with(
+                InjectMethod::Auto,
+                |typed| {
+                    for batch in keysym_batches(&[97; 33], 1) {
+                        for _ in batch {
+                            tap_guarded(typed, &|| sent.get() < limit, || {
+                                sent.set(sent.get() + 1);
+                                Ok(())
+                            })?;
+                        }
+                    }
+                    Ok(())
+                },
+                || panic!("must not paste"),
+            );
+            assert_eq!(sent.get(), limit);
+            assert_eq!(result, Err(PlatformError::FocusChanged { partly_in: limit > 0 }));
+        }
+    }
 }

@@ -144,14 +144,19 @@ export function extensionStorage(): StorageView | null {
 
 /** The stored mode, or the default when it is unset, unreadable or not one of the two values. */
 export async function readTrigger(storage: StorageView | null): Promise<TriggerMode> {
-  const area = storage?.sync;
-  if (area === undefined) return DEFAULT_TRIGGER;
+  return (await readStoredTrigger(storage)) ?? DEFAULT_TRIGGER;
+}
+
+/** The options page must distinguish an unset preference from one it could not verify. */
+export async function readStoredTrigger(storage: StorageView | null): Promise<TriggerMode | null> {
   try {
-    const stored = await area.get([TRIGGER_KEY]);
-    const value = stored?.[TRIGGER_KEY];
-    return isTriggerMode(value) ? value : DEFAULT_TRIGGER;
+    const stored = await storage?.sync?.get([TRIGGER_KEY]);
+    if (!stored) return null;
+    const value = stored[TRIGGER_KEY];
+    if (value === undefined) return DEFAULT_TRIGGER;
+    return isTriggerMode(value) ? value : null;
   } catch {
-    return DEFAULT_TRIGGER;
+    return null;
   }
 }
 
@@ -347,13 +352,16 @@ export function watchInputMode(storage: StorageView | null, onChange: (mode: Inp
 
 /** The stored table, cleaned (normalizeReplacementRules); empty when nothing can be read. */
 export async function readReplacements(storage: StorageView | null): Promise<ReplacementRule[]> {
-  const area = storage?.local;
-  if (area === undefined) return [];
+  return (await readStoredReplacements(storage)) ?? [];
+}
+
+/** An unreadable table is not an empty table that is safe to overwrite. */
+export async function readStoredReplacements(storage: StorageView | null): Promise<ReplacementRule[] | null> {
   try {
-    const stored = await area.get([REPLACEMENTS_KEY]);
-    return normalizeReplacementRules(stored?.[REPLACEMENTS_KEY]);
+    const stored = await storage?.local?.get([REPLACEMENTS_KEY]);
+    return stored ? normalizeReplacementRules(stored[REPLACEMENTS_KEY]) : null;
   } catch {
-    return [];
+    return null;
   }
 }
 

@@ -94,6 +94,24 @@ pub const MAX_TEMPLATES: usize = 100;
 /// Characters per template.
 pub const MAX_TEMPLATE_CHARS: usize = 8000;
 
+/// Reading an old settings file is forgiving. A new save must not silently drop
+/// part of a list or shorten a template and then acknowledge the smaller result.
+pub fn settings_update(body: &[u8]) -> Option<NativeConfig> {
+    let requested: Value = serde_json::from_slice(body).ok()?;
+    let config = NativeConfig::deserialize(&requested).ok()?;
+    if let Some(templates) = requested.get("templates") {
+        if *templates != serde_json::to_value(&config.templates).ok()? {
+            return None;
+        }
+    }
+    if let Some(rules) = requested.get("replacements") {
+        if *rules != serde_json::to_value(&config.replacements).ok()? {
+            return None;
+        }
+    }
+    Some(config)
+}
+
 /// Trimmed, non-empty, cut to `MAX_TEMPLATE_CHARS`, no duplicates, at most `MAX_TEMPLATES`.
 pub fn normalize_templates(items: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -337,6 +355,12 @@ fn restrict_to_owner(path: &Path) -> io::Result<()> {
 
 /// Writes through a temporary file so a crash never leaves half a config behind.
 pub fn save(path: &Path, cfg: &NativeConfig) -> io::Result<()> {
+    save_if(path, cfg, || true).map(|_| ())
+}
+
+/// Prepare and restrict the new file first. A rejected OS setting must not make
+/// unconfirmed consent visible to a later process, even briefly.
+pub fn save_if(path: &Path, cfg: &NativeConfig, confirm: impl FnOnce() -> bool) -> io::Result<bool> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -350,7 +374,15 @@ pub fn save(path: &Path, cfg: &NativeConfig) -> io::Result<()> {
     }
     #[cfg(windows)]
     restrict_to_owner(&tmp)?;
-    fs::rename(&tmp, path)
+    if !confirm() {
+        fs::remove_file(&tmp)?;
+        return Ok(false);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

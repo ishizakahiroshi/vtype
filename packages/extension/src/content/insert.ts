@@ -22,14 +22,14 @@
 // In both cases a non-collapsed selection is replaced by the text, and the caret ends up right
 // after the inserted text.
 
-import { resolveTarget } from "./detect";
+import { deepActiveElement, resolveTarget } from "./detect";
 
 /** Which mechanism put the text in. */
 export type InsertPath = "native-setter" | "execCommand" | "range";
 
 export type InsertResult =
   | { ok: true; path: InsertPath; waitedForComposition: boolean }
-  | { ok: false; reason: "not-a-target" | "disconnected" | "empty-text" | "composition-timeout" };
+  | { ok: false; reason: "not-a-target" | "disconnected" | "empty-text" | "composition-timeout" | "field-changed" };
 
 export interface InsertOptions {
   /**
@@ -170,7 +170,13 @@ export function insertAtCursor(field: Element, text: string, options: InsertOpti
     // Re-checked at insertion time: the page may have turned the field into a password field
     // (or made it readonly) while we waited.
     if (resolveTarget(field) !== field) return { ok: false, reason: "not-a-target" };
-    const path = isTextControl(field) ? insertIntoTextControl(field, text) : insertIntoEditable(field as HTMLElement, text);
+    let path: InsertPath;
+    if (isTextControl(field)) {
+      if (!replaceSelection(field, snapshot(field), text)) return { ok: false, reason: "field-changed" };
+      path = "native-setter";
+    } else {
+      path = insertIntoEditable(field as HTMLElement, text);
+    }
     return { ok: true, path, waitedForComposition: waited };
   });
   queues.set(
@@ -180,19 +186,32 @@ export function insertAtCursor(field: Element, text: string, options: InsertOpti
   return run;
 }
 
-function insertIntoTextControl(el: TextControl, text: string): InsertPath {
+function snapshot(el: TextControl) {
   const value = readNativeValue(el);
   // input type=email has no selection API (selectionStart is null): append at the end.
   const start = el.selectionStart ?? value.length;
   const end = el.selectionEnd ?? start;
-  writeNativeValue(el, value.slice(0, start) + text + value.slice(end), "insertText", text);
-  const caret = start + text.length;
+  return { value, start, end, direction: el.selectionDirection };
+}
+
+/** Replace a selection, or put it back when its provisional replacement was withdrawn. */
+function replaceSelection(el: TextControl, base: ReturnType<typeof snapshot>, text: string): boolean {
+  const { value, start, end, direction } = base;
+  const before = readNativeValue(el);
+  const next = text === "" ? value : value.slice(0, start) + text + value.slice(end);
+  nativeValueDescriptor(el).set!.call(el, next);
   try {
-    el.setSelectionRange(caret, caret);
+    if (text === "") el.setSelectionRange(start, end, direction ?? undefined);
+    else el.setSelectionRange(start + text.length, start + text.length);
   } catch {
     // types without a selection API
   }
-  return "native-setter";
+  dispatchInput(el, text === "" ? "deleteContent" : "insertText", text || null);
+  if (!el.isConnected || resolveTarget(el) !== el) return false;
+  // A controlled field may synchronously reject the write. A formatter that accepted
+  // different text is fine: keep its result and its caret, never force our value back.
+  const actual = readNativeValue(el);
+  return actual === next || (actual !== before && actual !== value);
 }
 
 function selectionFor(host: HTMLElement): Selection | null {
@@ -211,6 +230,14 @@ function selectionInside(host: HTMLElement, sel: Selection | null): boolean {
   return host.contains(range.startContainer) && host.contains(range.endContainer);
 }
 
+/** Whether an insertion would replace part of the user's draft. */
+export function hasSelection(field: Element): boolean {
+  if (isTextControl(field)) return field.selectionStart !== field.selectionEnd;
+  if (!(field instanceof HTMLElement)) return false;
+  const sel = selectionFor(field);
+  return sel !== null && !sel.isCollapsed && selectionInside(field, sel);
+}
+
 function caretAtEnd(host: HTMLElement, sel: Selection): void {
   const range = host.ownerDocument.createRange();
   range.selectNodeContents(host);
@@ -222,9 +249,7 @@ function caretAtEnd(host: HTMLElement, sel: Selection): void {
 /** Focus the editing host (if needed) and make sure the selection is inside it. */
 export function prepareEditable(host: HTMLElement): Selection | null {
   const doc = host.ownerDocument;
-  let active: Element | null = doc.activeElement;
-  while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
-  if (active !== host) host.focus({ preventScroll: true });
+  if (deepActiveElement(doc) !== host) host.focus({ preventScroll: true });
   const sel = selectionFor(host);
   if (sel !== null && !selectionInside(host, sel)) caretAtEnd(host, sel);
   return sel;
@@ -248,7 +273,7 @@ function insertIntoEditable(host: HTMLElement, text: string): InsertPath {
   return "range";
 }
 
-function insertWithRange(host: HTMLElement, sel: Selection | null, text: string): void {
+function insertWithRange(host: HTMLElement, sel: Selection | null, text: string): Text {
   const doc = host.ownerDocument;
   let range: Range;
   if (sel !== null && selectionInside(host, sel)) {
@@ -269,18 +294,16 @@ function insertWithRange(host: HTMLElement, sel: Selection | null, text: string)
     sel.addRange(after);
   }
   dispatchInput(host, "insertText", text);
+  return node;
 }
 
 // ---- live insertion (plan C7d) ------------------------------------------------------------
 //
 // While recognition runs, what was heard so far is written into the field itself and replaced
-// as it is refined, instead of being collected in the panel. `insertAtCursor` above is a
-// single shot and stays as it is (C8 still uses it).
+// as it is refined. `insertAtCursor` above is a single shot.
 //
 // input / textarea: the text around the caret is remembered at the start
-// (many-ai-cli's voice.ts keeps an `interimStart` index the same way, though it appends at the
-// end of the field; vtype writes at the caret, as decided for this product), and every update
-// rewrites "prefix + confirmed + interim + suffix" through the native setter.
+// and after each accepted final, so withdrawing an interim can restore the selected draft.
 //
 // contenteditable: the previous interim is selected and replaced with
 // execCommand("insertText"), never by rebuilding nodes: rich editors keep their own model of
@@ -294,74 +317,77 @@ export interface LiveInsert {
   readonly field: Element;
   /** False once the session ended or the field became unusable. */
   readonly active: boolean;
-  /** What this session has put into the field (confirmed text plus the current interim). */
+  /** What this session has heard (confirmed text plus the current interim). */
   readonly text: string;
   /** Only the confirmed part (the interim tail can still be replaced). */
   readonly committedText: string;
+  /** A preview over a rich selection stays in the panel until it is accepted. */
+  readonly deferredText: string;
+  /** A controlled editor may undo a successful write after dispatching input. */
+  takeRolledBack(): string;
   /** Show `interim` as the not-yet-final tail, replacing the previous one. */
   update(interim: string): Promise<LiveResult>;
   /** Keep `segment` in the field for good; later interim text goes after it. */
   commit(segment: string, onCommit?: () => void): Promise<LiveResult>;
   /** Take the field as it is now as the new starting point (after × emptied it, or the user typed). */
   resync(): void;
-  /** Stop writing. The text written so far stays in the field. */
-  end(): void;
+  /** Cancellation rolls back the preview. A normal stop or send keeps what is shown. */
+  end(keepInterim?: boolean): void;
 }
 
-interface TextControlAnchor {
-  kind: "text-control";
-  prefix: string;
-  suffix: string;
+/** Never use a live Range as a snapshot: the browser moves it as the page edits the DOM. */
+function editableGuard(host: HTMLElement): () => boolean {
+  const sel = selectionFor(host);
+  if (!sel || !selectionInside(host, sel)) return () => false;
+  const { startContainer, startOffset, endContainer, endOffset } = sel.getRangeAt(0);
+  const value = host.textContent;
+  return () => {
+    const current = selectionFor(host);
+    if (deepActiveElement(host.ownerDocument) !== host || !current || !selectionInside(host, current)) return false;
+    const range = current.getRangeAt(0);
+    return (
+      range.startContainer === startContainer && range.startOffset === startOffset &&
+      range.endContainer === endContainer && range.endOffset === endOffset && host.textContent === value
+    );
+  };
 }
 
-interface EditableAnchor {
-  kind: "editable";
-  /** Number of characters of the current interim that a new one replaces. */
-  interimLength: number;
-  /** Where the caret was left after our last write, to notice the user moving it. */
-  caretNode: Node | null;
-  caretOffset: number;
-}
-
-function readCaret(sel: Selection | null): { node: Node | null; offset: number } {
-  if (sel === null || sel.rangeCount === 0) return { node: null, offset: 0 };
-  const range = sel.getRangeAt(0);
-  return { node: range.endContainer, offset: range.endOffset };
-}
-
-/** Select the `count` characters before the caret, inside `host`. */
-function selectBefore(host: HTMLElement, sel: Selection, count: number): boolean {
-  if (count <= 0 || sel.rangeCount === 0) return false;
-  const doc = host.ownerDocument;
-  const end = sel.getRangeAt(0);
-  const walker = doc.createTreeWalker(host, NodeFilter.SHOW_TEXT);
-  const texts: Text[] = [];
-  for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) texts.push(node as Text);
-  let index = texts.indexOf(end.endContainer as Text);
-  let offset = end.endOffset;
-  if (index === -1) {
-    // The caret sits between elements: start from the last text node before it.
-    index = texts.length - 1;
-    offset = texts[index]?.data.length ?? 0;
-    if (index < 0) return false;
-  }
-  let remaining = count;
-  while (remaining > 0) {
-    if (offset >= remaining) {
-      offset -= remaining;
-      remaining = 0;
-      break;
+/** Select only the preview we inserted. A caret between children need not be at the end. */
+function selectPreview(host: HTMLElement, sel: Selection, text: string, inserted: Text | null): boolean {
+  const caret = sel.getRangeAt(0);
+  if (!caret.collapsed) return false;
+  const range = host.ownerDocument.createRange();
+  if (inserted !== null) {
+    if (!host.contains(inserted) || inserted.data !== text) return false;
+    range.selectNode(inserted);
+  } else {
+    // execCommand leaves the caret in the editor's own text node or just after it.
+    let node = caret.endContainer;
+    let offset = caret.endOffset;
+    if (node.nodeType !== Node.TEXT_NODE) {
+      const previous = node.childNodes[offset - 1];
+      if (!previous) return false;
+      node = previous;
+      while (node.lastChild) node = node.lastChild;
+      offset = node.textContent?.length ?? 0;
     }
-    remaining -= offset;
-    index -= 1;
-    if (index < 0) return false;
-    offset = texts[index]?.data.length ?? 0;
+    if (node.nodeType !== Node.TEXT_NODE) return false;
+    range.setEnd(node, offset);
+    // The editor may have split the preview across inline runs. Walk back from the
+    // actual caret, never from the last child of the whole editor.
+    const walker = host.ownerDocument.createTreeWalker(host, NodeFilter.SHOW_TEXT);
+    walker.currentNode = node;
+    let remaining = text.length;
+    while (offset < remaining) {
+      remaining -= offset;
+      const previous = walker.previousNode();
+      if (!previous) return false;
+      node = previous;
+      offset = node.textContent?.length ?? 0;
+    }
+    range.setStart(node, offset - remaining);
+    if (range.toString() !== text) return false;
   }
-  const start = texts[index];
-  if (start === undefined) return false;
-  const range = doc.createRange();
-  range.setStart(start, offset);
-  range.setEnd(end.endContainer, end.endOffset);
   sel.removeAllRanges();
   sel.addRange(range);
   return true;
@@ -376,95 +402,104 @@ export function beginLiveInsert(
   let active = true;
   let confirmed = "";
   let interim = "";
-  let anchor: TextControlAnchor | EditableAnchor = isTextControl(field)
-    ? { kind: "text-control", prefix: "", suffix: "" }
-    : { kind: "editable", interimLength: 0, caretNode: null, caretOffset: 0 };
-  /** The value this session wrote last, to notice edits made by anyone else. */
-  let lastWritten: string | null = null;
-  let matchesField: (() => boolean) | null = null;
+  let base: ReturnType<typeof snapshot> | null = null;
+  let inserted: Text | null = null;
+  let shown = "";
+  let deferred = "";
+  let matchesField: () => boolean = () => false;
   let waitedForIme = false;
+  let checkpoint = "";
+  let lastFinal: { before: string; segment: string } | null = null;
 
-  function remember(field: TextControl, value: string): void {
-    const { selectionStart, selectionEnd, selectionDirection } = field;
-    matchesField = () =>
-      readNativeValue(field) === value &&
-      field.selectionStart === selectionStart &&
-      field.selectionEnd === selectionEnd &&
-      field.selectionDirection === selectionDirection;
+  function valueNow(): string {
+    return isTextControl(field) ? readNativeValue(field) : field.textContent ?? "";
+  }
+
+  function remember(control: TextControl): void {
+    const { value, start, end, direction } = snapshot(control);
+    matchesField = () => {
+      const now = snapshot(control);
+      return value === now.value && start === now.start && end === now.end && direction === now.direction;
+    };
   }
 
   function anchorNow(): void {
-    lastWritten = null;
+    shown = "";
+    deferred = "";
+    inserted = null;
+    if (!field.isConnected || resolveTarget(field) !== field) return;
+    checkpoint = valueNow();
     if (isTextControl(field)) {
-      const value = readNativeValue(field);
-      const start = field.selectionStart ?? value.length;
-      const end = field.selectionEnd ?? start;
-      anchor = { kind: "text-control", prefix: value.slice(0, start), suffix: value.slice(end) };
-      remember(field, value);
+      base = snapshot(field);
+      remember(field);
     } else {
-      anchor = { kind: "editable", interimLength: 0, caretNode: null, caretOffset: 0 };
+      const host = field as HTMLElement;
+      if (!isComposing(host) && deepActiveElement(host.ownerDocument) === host) prepareEditable(host);
+      matchesField = editableGuard(host);
     }
   }
 
-  function writeTextControl(): void {
-    if (!isTextControl(field)) return;
-    let a = anchor as TextControlAnchor;
-    // Someone else changed the field since our last write (the user typed, the page reset it,
-    // × emptied it): take the field as it is now as the new base. The text still to be shown
-    // is kept; what was confirmed earlier is gone with the old content.
-    if (lastWritten !== null && readNativeValue(field) !== lastWritten) {
-      confirmed = "";
-      anchorNow();
-      a = anchor as TextControlAnchor;
+  function writeEditable(host: HTMLElement, text: string): boolean {
+    const sel = selectionFor(host);
+    if (!sel || !selectionInside(host, sel)) return false;
+    if (shown !== "" && !selectPreview(host, sel, shown, inserted)) return false;
+    inserted = null;
+    const before = host.textContent;
+    const selection = sel.getRangeAt(0).toString();
+    const unchanged = shown === "" ? matchesField : editableGuard(host);
+    const command = text === "" ? "delete" : "insertText";
+    if (!tryExecCommand(host.ownerDocument, command, text || undefined)) {
+      if (!unchanged() || isComposing(host) || resolveTarget(host) !== host) return false;
+      if (text === "") {
+        const range = sel.getRangeAt(0);
+        range.deleteContents();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        dispatchInput(host, "deleteContent", null);
+      } else {
+        inserted = insertWithRange(host, sel, text);
+      }
     }
-    const body = confirmed + interim;
-    const next = a.prefix + body + a.suffix;
-    writeNativeValue(field, next, "insertText", interim === "" ? confirmed : interim);
-    lastWritten = next;
-    const caret = (a.prefix + body).length;
-    try {
-      field.setSelectionRange(caret, caret);
-    } catch {
-      // input types without a selection API
-    }
-    remember(field, next);
+    if (!host.isConnected || resolveTarget(host) !== host) return false;
+    // execCommand may claim success even if the editor discarded the change.
+    if (before === host.textContent && selection !== text) return false;
+    matchesField = editableGuard(host);
+    return true;
   }
 
-  function writeEditable(text: string): void {
-    const host = field as HTMLElement;
-    const a = anchor as EditableAnchor;
-    const sel = prepareEditable(host);
-    if (sel === null) return;
-    const caret = readCaret(sel);
-    // The caret is not where we left it (the user clicked elsewhere, or × emptied the field):
-    // start a new interim here instead of eating their text.
-    if (a.caretNode !== null && (caret.node !== a.caretNode || caret.offset !== a.caretOffset)) {
-      a.interimLength = 0;
-    }
-    const replacing = a.interimLength > 0 && selectBefore(host, sel, a.interimLength);
-    if (text === "") {
-      if (replacing) {
-        if (!tryExecCommand(host.ownerDocument, "delete")) {
-          const range = sel.getRangeAt(0);
-          range.deleteContents();
-          dispatchInput(host, "deleteContent", null);
+  function write(text: string, final = false): boolean {
+    deferred = "";
+    if (text === "" && shown === "") return true;
+    if (isTextControl(field)) {
+      if (base === null) return false;
+      // The guarded preview is already there, including any formatting the host applied.
+      if (shown === text) return true;
+      if (!replaceSelection(field, base, text)) return false;
+      if (!final && text !== "") {
+        // Keep changes outside the preview, even those made by an input listener. If a
+        // formatter obscured its boundaries, don't guess what is safe to replace next.
+        const { value, start, end } = base;
+        const actual = readNativeValue(field);
+        const after = start + text.length;
+        if (actual.slice(start, after).toLowerCase() === text.toLowerCase()) {
+          base.value = actual.slice(0, start) + value.slice(start, end) + actual.slice(after);
+        } else {
+          base = null;
         }
       }
-    } else if (!tryExecCommand(host.ownerDocument, "insertText", text)) {
-      // Selected text is replaced by the Range path as well (deleteContents first).
-      insertWithRange(host, sel, text);
+      remember(field);
+    } else {
+      const host = field as HTMLElement;
+      // Replacing a rich selection and then writing its plain text back would destroy
+      // markup. Leave the original DOM and selection intact until the final arrives.
+      if (!final && shown === "" && !selectionFor(host)?.getRangeAt(0).collapsed) {
+        deferred = text;
+        return true;
+      }
+      if (!writeEditable(host, text)) return false;
     }
-    a.interimLength = text.length;
-    const after = readCaret(selectionFor(host));
-    a.caretNode = after.node;
-    a.caretOffset = after.offset;
-  }
-
-  function write(): void {
-    if (isTextControl(field)) writeTextControl();
-    // An empty interim removes the one shown (as writeTextControl does); the confirmed text is
-    // already in the field and must not be written again.
-    else writeEditable(interim);
+    shown = text;
+    return true;
   }
 
   function refusal(): LiveResult | null {
@@ -487,26 +522,31 @@ export function beginLiveInsert(
    * Write the current state. Synchronous unless an IME composition is in progress (C6): then it
    * waits for the composition to end, until `deadline` (set when the write was asked for).
    */
-  function apply(deadline: number): LiveResult | Promise<LiveResult> {
+  function apply(deadline: number, final = false): LiveResult | Promise<LiveResult> {
     const refused = refusal();
     if (refused !== null) return refused;
     if (isComposing(field)) {
       waitedForIme = true;
       return waitForCompositionEnd(field, Math.max(0, deadline - Date.now())).then((ended) =>
-        ended ? apply(deadline) : { ok: false, reason: "composition-timeout" },
+        ended ? apply(deadline, final) : { ok: false, reason: "composition-timeout" },
       );
     }
-    // Recheck after an IME wait and throughout a recording carrying pending text.
-    if (matchesField !== null && (lastWritten === null || waitedForIme || options.protectEdits)) {
-      if (!matchesField()) {
-        active = false;
-        interim = "";
-        return { ok: false, reason: "field-changed" };
-      }
-      waitedForIme = false;
-      if (lastWritten === null && interim === "") return { ok: true }; // No interim to remove yet.
+    // Continue after typing at a collapsed caret following a completed segment. Never replace
+    // an edit, selection or IME commit with the contents of an old snapshot.
+    if (
+      !waitedForIme && !options.protectEdits && confirmed !== "" && shown === "" &&
+      isTextControl(field) && field.selectionStart === field.selectionEnd && readNativeValue(field) !== base?.value
+    ) {
+      confirmed = "";
+      lastFinal = null;
+      anchorNow();
     }
-    write();
+    waitedForIme = false;
+    if (!matchesField() || !write(interim, final)) {
+      active = false;
+      interim = "";
+      return { ok: false, reason: "field-changed" };
+    }
     return { ok: true };
   }
 
@@ -558,6 +598,19 @@ export function beginLiveInsert(
     get committedText() {
       return confirmed;
     },
+    get deferredText() {
+      return deferred;
+    },
+    takeRolledBack(): string {
+      if (!lastFinal || !active || !field.isConnected || resolveTarget(field) !== field || isComposing(field)) {
+        return "";
+      }
+      if (valueNow() !== lastFinal.before) return "";
+      const lost = lastFinal.segment.trim();
+      lastFinal = null;
+      active = false;
+      return lost;
+    },
     update(next: string): Promise<LiveResult> {
       if (!active) return Promise.resolve<LiveResult>({ ok: false, reason: "ended" });
       const deadline = Date.now() + timeoutMs;
@@ -572,9 +625,11 @@ export function beginLiveInsert(
       // The segment becomes part of the confirmed text; the next interim follows it.
       const settle = (result: LiveResult): LiveResult => {
         if (result.ok) {
+          const before = checkpoint;
           confirmed += segment;
           interim = "";
-          if (anchor.kind === "editable") anchor.interimLength = 0;
+          anchorNow();
+          lastFinal = checkpoint === before ? null : { before, segment };
           // A synchronous write may be followed by cancellation before the caller resumes.
           onCommit?.();
         } else {
@@ -584,17 +639,24 @@ export function beginLiveInsert(
       };
       return enqueue(() => {
         interim = segment;
-        const result = apply(deadline);
+        const result = apply(deadline, true);
         return result instanceof Promise ? result.then(settle) : settle(result);
       });
     },
     resync(): void {
+      lastFinal = null;
       confirmed = "";
       interim = "";
       anchorNow();
     },
-    end(): void {
+    end(keepInterim = false): void {
+      const restore = !keepInterim && shown !== "" && refusal() === null && !isComposing(field) && matchesField();
       active = false;
+      if (restore) write("");
+      if (!keepInterim) {
+        deferred = "";
+        interim = "";
+      }
     },
   };
 }

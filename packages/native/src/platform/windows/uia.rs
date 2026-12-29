@@ -11,9 +11,13 @@ use windows::Win32::System::Ole::{
     SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetElemsize, SafeArrayGetLBound, SafeArrayGetUBound,
     SafeArrayUnaccessData,
 };
-use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomationElement};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern, UIA_TextPatternId,
+};
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-use crate::platform::{FieldInfo, Rect};
+use crate::platform::{FieldInfo, PlatformError, Rect};
 
 thread_local! {
     static AUTOMATION: RefCell<Option<IUIAutomation>> = const { RefCell::new(None) };
@@ -81,6 +85,88 @@ fn runtime_id(element: &IUIAutomationElement) -> Option<String> {
         let _ = SafeArrayUnaccessData(array);
         finish(Some(hex))
     }
+}
+
+/// A runtime id alone need not distinguish two processes or a change of foreground window.
+#[derive(PartialEq, Eq)]
+pub(super) struct InputSource {
+    pub window: HWND,
+    pub pid: u32,
+    key: String,
+}
+
+impl InputSource {
+    pub fn is_current(&self) -> bool {
+        input_source().as_ref() == Some(self)
+    }
+}
+
+fn source_of(element: &IUIAutomationElement) -> Option<InputSource> {
+    unsafe {
+        let window = GetForegroundWindow();
+        let mut pid = 0;
+        if window.is_null()
+            || GetWindowThreadProcessId(window, &mut pid) == 0
+            || pid == 0
+            || u32::try_from(element.CurrentProcessId().ok()?).ok()? != pid
+            || !element.CurrentHasKeyboardFocus().ok()?.as_bool()
+            || element.CurrentIsPassword().ok()?.as_bool()
+            || matches!(
+                super::system_process_name(pid)?.as_str(),
+                "credentialuibroker.exe" | "consent.exe" | "logonui.exe"
+            )
+        {
+            return None;
+        }
+        let key = runtime_id(element).filter(|id| !id.is_empty())?;
+        (GetForegroundWindow() == window).then_some(InputSource { window, pid, key })
+    }
+}
+
+pub(super) fn input_source() -> Option<InputSource> {
+    source_of(&focused_element()?)
+}
+
+/// Read just the focused element's selection. An empty range is a caret: Ctrl+C in some
+/// editors would copy the entire line. Only fall back when there is no text provider.
+pub(super) fn selection_or(
+    copy: impl FnOnce(&InputSource) -> Result<Option<String>, PlatformError>,
+) -> Result<Option<String>, PlatformError> {
+    let Some(element) = focused_element() else { return Ok(None) };
+    let Some(source) = source_of(&element) else { return Ok(None) };
+    let Ok(pattern) = (unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }) else {
+        return copy(&source);
+    };
+    let read = || unsafe {
+        let ranges = pattern.GetSelection().ok()?;
+        if ranges.Length().ok()? != 1 {
+            return None;
+        }
+        let range = ranges.GetElement(0).ok()?;
+        // Ask for one extra UTF-16 code unit. A full-length emoji selection followed
+        // by more text must not look like an exact fit.
+        range.GetText((crate::config::MAX_TEMPLATE_CHARS * 2 + 1) as i32).ok()
+    };
+    let Some(text) = read().filter(|_| source.is_current()) else { return Ok(None) };
+    selection_text(&text)
+}
+
+fn selection_text(units: &[u16]) -> Result<Option<String>, PlatformError> {
+    if units.len() > crate::config::MAX_TEMPLATE_CHARS * 2 {
+        return Err(PlatformError::SelectionTooLong);
+    }
+    Ok(String::from_utf16(units).ok().filter(|text| !text.is_empty()))
+}
+
+#[test]
+fn a_bounded_selection_cannot_register_a_truncated_emoji_template() {
+    let text = "🎤".repeat(crate::config::MAX_TEMPLATE_CHARS);
+    let mut units: Vec<_> = text.encode_utf16().collect();
+    assert_eq!(selection_text(&units), Ok(Some(text)));
+    units.push(0xd83c);
+    assert_eq!(selection_text(&units), Err(PlatformError::SelectionTooLong));
+    assert_eq!(selection_text(&[0xd83c]), Ok(None));
+    assert_eq!(selection_text(&[]), Ok(None));
 }
 
 pub fn describe(element: &IUIAutomationElement) -> FieldInfo {

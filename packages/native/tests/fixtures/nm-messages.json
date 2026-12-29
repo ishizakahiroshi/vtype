@@ -7,6 +7,8 @@
     { "type": "stop" },
     { "type": "set-mode", "mode": "en" },
     { "type": "get-state" },
+    { "type": "consent-saved", "ok": true },
+    { "type": "consent-saved", "ok": false },
     {
       "type": "native-config",
       "config": {
@@ -64,6 +66,8 @@
     { "type": "open-settings" }
   ],
   "invalidToExtension": [
+    { "type": "consent-saved" },
+    { "type": "consent-saved", "ok": "false" },
     { "type": "set-mode", "mode": "katakana" },
     { "type": "hello", "os": "Windows" },
     { "type": "launch-missiles" }

@@ -20,7 +20,6 @@ use gtk::{cairo, gdk, glib};
 use tiny_skia::Pixmap;
 use tray_icon::menu::{ContextMenu, Menu};
 
-use crate::i18n::t;
 use crate::icon_draw::{
     draw_floating, draw_kept, draw_rounded_panel, opaque_spans, to_premultiplied_bgra, SHAPE_MIN_ALPHA,
 };
@@ -633,7 +632,8 @@ impl Overlay {
     }
 
     /// The kept words' bubble (plan C11) above the mic, with its buttons.
-    pub fn show_kept(&mut self, words: &str) {
+    pub fn show_kept(&mut self, kept: &crate::kept_bubble::KeptView) {
+        let words = kept.text.as_str();
         // The words: at most TEXT_LINES, the latest, as the speech bubble shows them.
         let max_height = self.text_height("Xg") * TEXT_LINES + 1;
         let mut shown = words.to_string();
@@ -648,27 +648,40 @@ impl Overlay {
         };
         let b = &self.bubble;
         let small = BUBBLE_FONT_SIZE - 1024;
-        b.caption.set_markup(&markup_in(&t("native_keptCaption"), kept_bubble::CAPTION_COLOR, small));
-        b.copy.set_markup(&markup_in(&t("native_keptCopy"), kept_bubble::COPY_LABEL_COLOR, small));
-        b.insert.set_markup(&markup_in(&t("native_keptInsert"), kept_bubble::INSERT_LABEL_COLOR, small));
+        let labels = kept.labels();
+        b.caption.set_markup(&markup_in(&labels[0], kept_bubble::CAPTION_COLOR, small));
+        b.copy.set_markup(&markup_in(&labels[1], kept_bubble::COPY_LABEL_COLOR, small));
+        b.insert.set_markup(&markup_in(&labels[2], kept_bubble::INSERT_LABEL_COLOR, small));
         let (_, caption_height) = b.caption.preferred_height_for_width(CAPTION_WIDTH as i32);
         let (_, copy_width) = b.copy.preferred_width();
-        let (_, insert_width) = b.insert.preferred_width();
+        let (_, insert_width) = if kept.copy_only { (0, 0) } else { b.insert.preferred_width() };
         let (_, button_height) = b.copy.preferred_height();
-        let layout =
-            kept_bubble::layout(caption_height as f32, words_height as f32, copy_width as f32, insert_width as f32);
+        let layout = kept_bubble::layout(
+            caption_height as f32,
+            words_height as f32,
+            copy_width as f32,
+            (!kept.copy_only).then_some(insert_width as f32),
+        );
 
         let at = |v: f32| v.round() as i32;
         b.fixed.move_(&b.caption, at(layout.caption.x), at(layout.caption.y));
         // The words' label keeps its padding as a margin.
         b.fixed.move_(&b.label, at(layout.text.x) - BUBBLE_PADDING, at(layout.text.y) - BUBBLE_PADDING);
         for (label, width, area) in [(&b.copy, copy_width, layout.copy), (&b.insert, insert_width, layout.insert)] {
+            if area.width == 0.0 {
+                continue;
+            }
             let x = at(area.x + (area.width - width as f32) / 2.0);
             let y = at(area.y + (area.height - button_height as f32) / 2.0);
             b.fixed.move_(label, x, y);
         }
-        for extra in [&b.caption, &b.copy, &b.insert] {
+        for extra in [&b.caption, &b.copy] {
             extra.show();
+        }
+        if kept.copy_only {
+            b.insert.hide();
+        } else {
+            b.insert.show();
         }
 
         let size = (at(layout.width), at(layout.height));
@@ -681,6 +694,9 @@ impl Overlay {
         b.window.queue_draw();
         if !self.bubble.shown {
             self.bubble.window.show_all();
+            if kept.copy_only {
+                b.insert.hide();
+            }
             self.bubble.shown = true;
         }
     }

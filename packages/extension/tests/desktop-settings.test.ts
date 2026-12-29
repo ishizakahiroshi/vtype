@@ -3,7 +3,7 @@
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { apiUrl, initSettingsPage, templateFromHref } from "../src/desktop-settings/settings";
 import { translate } from "../src/shared/i18n";
 
@@ -162,7 +162,69 @@ const flush = () => new Promise((r) => setTimeout(r, 0));
 /** What the page saved, in order (each save reads the config as it is now first). */
 const posts = (app: { calls: Call[] }) => app.calls.filter((c) => c.method === "POST");
 
+/** Pause before the app processes a write, without relying on timing or a real OS. */
+function holdPost(app: ReturnType<typeof fakeApp>, endpoint = API, nth = 1) {
+  let arrived!: () => void;
+  let release!: () => void;
+  const started = new Promise<void>((resolve) => { arrived = resolve; });
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const fetch: typeof app.fetch = async (url, init) => {
+    if (url === endpoint && init?.method === "POST" && --nth === 0) {
+      arrived();
+      await gate;
+    }
+    return app.fetch(url, init);
+  };
+  return { fetch, started, release };
+}
+
+function templateAction(index: number, action: string, doc = document): void {
+  const row = doc.querySelectorAll("#tpl-list li")[index]!;
+  [...row.querySelectorAll("button")].find((b) => b.textContent === translate(action, "en"))!.click();
+}
+
+const editor = (doc = document) => doc.querySelector<HTMLTextAreaElement>("#tpl-list .tpl-edit")!;
+
 beforeEach(mount);
+
+describe("settings layout and save feedback", () => {
+  function luminance(hex: string): number {
+    const digits = hex.length === 4 ? hex.slice(1).replace(/./g, "$&$&") : hex.slice(1);
+    const channel = (at: number) => {
+      const c = Number.parseInt(digits.slice(at, at + 2), 16) / 255;
+      return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    };
+    return 0.2126 * channel(0) + 0.7152 * channel(2) + 0.0722 * channel(4);
+  }
+
+  it.each([false, true])("lets fields shrink and keeps status text visible at 4.5:1 (dark: %s)", (dark) => {
+    const html = readFileSync(join(__dirname, "..", "src", "desktop-settings", "settings.html"), "utf8");
+    const style = document.createElement("style");
+    style.textContent = /<style>([\s\S]+)<\/style>/.exec(html)![1]!
+      .replace("(prefers-color-scheme: dark)", dark ? "all" : "not all");
+    document.head.append(style);
+    try {
+      const css = (element: Element) => getComputedStyle(element);
+      expect(css($("nc-form").querySelector("fieldset")!).minInlineSize).toBe("0");
+      expect(css($("nc-inject")).maxWidth).toBe("100%");
+      expect(css($("nc-hotkey")).boxSizing).toBe("border-box");
+      expect(css($("tpl-add").parentElement!).flexWrap).toBe("wrap");
+      expect(css($("tpl-list")).paddingLeft).toBe("4ch");
+      const status = $("status");
+      expect($("nc-save").getAttribute("aria-describedby")).toBe(status.id);
+      expect(status.getAttribute("role")).toBe("status");
+      expect(css(status).position).toBe("sticky");
+      const background = luminance(css(document.body).backgroundColor);
+      for (const name of ["ok", "err"]) {
+        status.className = name;
+        const text = luminance(css(status).color);
+        expect((Math.max(text, background) + 0.05) / (Math.min(text, background) + 0.05)).toBeGreaterThanOrEqual(4.5);
+      }
+    } finally {
+      style.remove();
+    }
+  });
+});
 
 describe("apiUrl", () => {
   it("sits next to the page, under the same token", () => {
@@ -253,6 +315,84 @@ describe("the desktop settings page", () => {
     await flush();
     expect(posts(app)[0]).toMatchObject({ url: API, method: "POST", body: { ...CONFIG, inputMode: "kana" } });
     expect($("status").textContent).toBe(translate("optionsSaved", "en"));
+  });
+
+  it.each([200, 412, 500])("saves a return to the original choices during a delayed %i", async (status) => {
+    const app = fakeApp({ ...CONFIG, terminalNewlines: "block" });
+    const hold = holdPost(app);
+    await initSettingsPage({ href: PAGE, fetch: hold.fetch }).loaded;
+    const form = $("nc-form");
+    const choices = Object.entries({
+      "nc-hotkey": "Ctrl+Alt+V", "nc-terminal-newlines": "allow", "nc-inject": "paste",
+      "nc-send-key": "ctrl-enter", "nc-silence-stop": "8", "nc-beside-trigger": "hover",
+    }).map(([id, value]) => {
+      const field = $<HTMLInputElement | HTMLSelectElement>(id);
+      return { field, value, original: field.value };
+    });
+    const boxes = ["nc-icon-visible", "nc-icon-fullscreen", "nc-beside", "nc-beside-chrome", "nc-autostart"];
+    const toggle = () => boxes.forEach((id) => {
+      const box = $<HTMLInputElement>(id);
+      box.checked = !box.checked;
+    });
+    for (const { field, value } of choices) field.value = value;
+    toggle();
+    form.dispatchEvent(new Event("submit", { cancelable: true }));
+    await hold.started;
+    for (const { field, original } of choices) field.value = original;
+    toggle();
+    form.dispatchEvent(new Event("submit", { cancelable: true }));
+    if (status === 412) app.changeElsewhere({ icon: { ...CONFIG.icon, scale: 137, x: 72 } });
+    if (status === 500) app.failNextConfigPost();
+    hold.release();
+    await flush();
+    const writes = posts(app);
+    expect(writes).toHaveLength(status === 412 ? 3 : 2);
+    expect(writes[0]!.body).toMatchObject({ terminalNewlines: "allow", inject: "paste" });
+    expect(writes.at(-1)!.body).toMatchObject({
+      ...CONFIG, terminalNewlines: "block", sendKey: "enter", silenceStopSec: 3,
+      besideField: { ...CONFIG.besideField, inChrome: true },
+      icon: status === 412 ? { ...CONFIG.icon, scale: 137, x: 72 } : CONFIG.icon,
+    });
+    expect($<HTMLSelectElement>("nc-terminal-newlines").value).toBe("block");
+    expect(app.os.autostart.enabled).toBe(true);
+    expect($("status").className).toBe(status === 500 ? "err" : "ok");
+  });
+
+  it("reports a failed final save and shows what is still in effect", async () => {
+    const app = fakeApp();
+    const hold = holdPost(app, API, 2);
+    await initSettingsPage({ href: PAGE, fetch: hold.fetch }).loaded;
+    const select = $<HTMLSelectElement>("nc-terminal-newlines");
+    for (const value of ["allow", "block"]) {
+      select.value = value;
+      $("nc-form").dispatchEvent(new Event("submit", { cancelable: true }));
+    }
+    await hold.started;
+    expect(select.value).toBe("block");
+    expect($("status").className).not.toBe("ok");
+    app.failNextConfigPost();
+    hold.release();
+    await flush();
+    expect(posts(app)[1]!.body).toMatchObject({ terminalNewlines: "block" });
+    expect(select.value).toBe("allow");
+    expect($("status").className).toBe("err");
+  });
+
+  it("waits for sign-in and keeps its failure visible through a queued success", async () => {
+    const app = fakeApp();
+    const hold = holdPost(app, AUTOSTART_API);
+    await initSettingsPage({ href: PAGE, fetch: hold.fetch, language: "en" }).loaded;
+    $<HTMLInputElement>("nc-autostart").checked = false;
+    $("nc-form").dispatchEvent(new Event("submit", { cancelable: true }));
+    await hold.started;
+    expect($("status").className).not.toBe("ok");
+    $("ja-spaces").click();
+    app.failAutostart();
+    hold.release();
+    await flush();
+    expect($("status").textContent).toBe(translate("settings_autostartFailed", "en"));
+    expect($("status").className).toBe("err");
+    expect(posts(app).at(-1)!.body).toMatchObject({ removeJapaneseSpaces: false });
   });
 
   it("keeps mode, Japanese spaces and mic size when all three change before a save returns", async () => {
@@ -480,16 +620,39 @@ describe("the desktop settings page", () => {
     expect(app.calls.at(-1)!.body).toMatchObject({ inputMode: "kana", removeJapaneseSpaces: false });
   });
 
-  it("saves the replacement table and reports lines it could not read", async () => {
+  it("saves the replacement table only after all lines are valid", async () => {
     const app = fakeApp();
     await initSettingsPage({ href: PAGE, fetch: app.fetch, language: "en" }).loaded;
     $<HTMLTextAreaElement>("repl-text").value = "a => b\nno arrow\n  c=>d  ";
     $("repl-save").click();
     await flush();
-    expect(posts(app)[0]!.body).toMatchObject({ replacements: [{ from: "a", to: "b" }, { from: "c", to: "d" }] });
+    expect(posts(app)).toHaveLength(0);
     expect($("repl-bad").hidden).toBe(false);
     expect($("repl-bad").textContent).toContain("2");
+    expect($("status").className).toBe("err");
+    $<HTMLTextAreaElement>("repl-text").value = "a => b\n  c=>d  ";
+    $("repl-save").click();
+    await flush();
+    expect(posts(app)[0]!.body).toMatchObject({ replacements: [{ from: "a", to: "b" }, { from: "c", to: "d" }] });
+    expect($("repl-bad").hidden).toBe(true);
     expect($("repl-count").textContent).toBe(translate("optionsReplCount", "en", { count: 2 }));
+  });
+
+  it.each(["en", "ja"])("reports duplicates and overflow in %s while keeping every line", async (language) => {
+    const app = fakeApp({ ...CONFIG, replacements: [{ from: "old", to: "kept" }] });
+    await initSettingsPage({ href: PAGE, fetch: app.fetch, language }).loaded;
+    const area = $<HTMLTextAreaElement>("repl-text");
+    const draft = ["test => a", "Test => b", ...Array.from({ length: 200 }, (_, i) => i + " =>")].join("\n");
+    area.value = draft;
+    $("repl-save").click();
+    await flush();
+    expect(posts(app)).toHaveLength(0);
+    expect(area.value).toBe(draft);
+    expect(area.getAttribute("aria-invalid")).toBe("true");
+    expect($("repl-bad").textContent).toContain(translate("optionsReplDuplicateLines", language, { lines: "2" }));
+    expect($("repl-bad").textContent).toContain(translate("optionsReplTooMany", language, { max: 200 }));
+    expect($("repl-count").textContent).toBe(translate("optionsReplCount", language, { count: 1 }));
+    expect($("status").textContent).toBe(translate("optionsReplNotSaved", language));
   });
 
   it("keeps the lines it could not read in the box, where the message points at them", async () => {
@@ -538,6 +701,209 @@ describe("the desktop settings page", () => {
     $("nc-form").dispatchEvent(new Event("submit", { cancelable: true }));
     await flush();
     expect(posts(app)[2]!.body).toMatchObject({ inject: "paste", sendKey: "ctrl-enter", icon: { visible: false } });
+  });
+
+  it("keeps each edit and its selection through a switch, reorder, deletion and save until cancelled", async () => {
+    const app = fakeApp({ ...CONFIG, templates: ["one", "two", "three"] });
+    await initSettingsPage({ href: PAGE + "#template-0", fetch: app.fetch, language: "en" }).loaded;
+    editor().value = "One 🎤";
+    editor().setSelectionRange(1, 4, "backward");
+    templateAction(1, "settings_templatesEdit");
+    editor().value = "Two!";
+    editor().setSelectionRange(2, 2);
+    templateAction(0, "settings_templatesEdit");
+    expect(editor().value).toBe("One 🎤");
+    editor().focus();
+    const live = editor();
+    $("ja-spaces").click();
+    await flush();
+    expect(editor()).toBe(live);
+    expect(document.activeElement).toBe(live);
+    templateAction(1, "settings_templatesUp");
+    await flush();
+    templateAction(2, "settings_templatesDelete");
+    await flush();
+    expect(posts(app).at(-1)!.body).toMatchObject({ templates: ["two", "one"] });
+    expect([editor().value, editor().selectionStart, editor().selectionEnd, editor().selectionDirection])
+      .toEqual(["One 🎤", 1, 4, "backward"]);
+    templateAction(1, "settings_templatesCancel");
+    templateAction(1, "settings_templatesEdit");
+    expect(editor().value).toBe("one");
+    templateAction(0, "settings_templatesEdit");
+    expect([editor().value, editor().selectionStart]).toEqual(["Two!", 2]);
+  });
+
+  it("hands off all drafts by original text while keeping the requested template open", async () => {
+    const app = fakeApp({ ...CONFIG, templates: ["one", "two", "three"] });
+    const channel = channels();
+    const first = { language: "en", fetch: app.fetch, channelKey: "same-session" };
+    await initSettingsPage({ ...first, href: PAGE + "#template-0", channel: channel(), openedAt: 1, close: () => {} }).loaded;
+    editor().value = "ONE!";
+    editor().setSelectionRange(1, 3);
+    templateAction(1, "settings_templatesEdit");
+    editor().value = "TWO!";
+    editor().setSelectionRange(2, 2);
+    $<HTMLInputElement>("nc-hotkey").value = "Ctrl+Alt+V";
+    const add = $<HTMLTextAreaElement>("tpl-new");
+    add.value = "new draft";
+    add.setSelectionRange(1, 5);
+    app.changeElsewhere({ templates: ["two", "three", "one"], icon: { ...CONFIG.icon, visible: false, scale: 137 } });
+    const doc = secondWindow();
+    await initSettingsPage({ ...first, doc, href: PAGE + "#template-1", channel: channel(), openedAt: 2 }).loaded;
+    await flush();
+    await flush();
+    const draft = doc.querySelector<HTMLTextAreaElement>("#tpl-new")!;
+    expect([draft.value, draft.selectionStart, draft.selectionEnd]).toEqual(["new draft", 1, 5]);
+    expect(doc.querySelector<HTMLInputElement>("#nc-hotkey")!.value).toBe("Ctrl+Alt+V");
+    expect(doc.querySelector<HTMLInputElement>("#nc-icon-visible")!.checked).toBe(false);
+    expect(doc.querySelector<HTMLInputElement>("#nc-icon-scale")!.value).toBe("137");
+    expect(editor(doc).value).toBe("three");
+    templateAction(0, "settings_templatesEdit", doc);
+    expect([editor(doc).value, editor(doc).selectionStart]).toEqual(["TWO!", 2]);
+    templateAction(2, "settings_templatesEdit", doc);
+    expect([editor(doc).value, editor(doc).selectionStart, editor(doc).selectionEnd]).toEqual(["ONE!", 1, 3]);
+    expect(posts(app)).toEqual([]);
+  });
+
+  it("refreshes the list around the same draft when the mic menu reordered it", async () => {
+    const app = fakeApp({ ...CONFIG, templates: ["one", "two"] });
+    const { doc, win } = isolatedWindowDocument();
+    await initSettingsPage({ doc, href: PAGE + "#template-0", fetch: app.fetch, language: "en" }).loaded;
+    editor(doc).value = "editing";
+    editor(doc).setSelectionRange(2, 5);
+    app.changeElsewhere({ templates: ["two", "one"] });
+    win.dispatchEvent(new Event("focus"));
+    await flush();
+    expect(doc.querySelector("#tpl-list li:last-child .tpl-edit")).toBe(editor(doc));
+    expect([editor(doc).value, editor(doc).selectionStart, editor(doc).selectionEnd]).toEqual(["editing", 2, 5]);
+    expect(posts(app)).toEqual([]);
+  });
+
+  it("rejects duplicate edits and oversized Unicode text without posting or losing the draft", async () => {
+    const app = fakeApp({ ...CONFIG, templates: ["one", "two"] });
+    await initSettingsPage({ href: PAGE + "#template-0", fetch: app.fetch, language: "en" }).loaded;
+    const add = $<HTMLTextAreaElement>("tpl-new");
+    const limit = "🎤".repeat(8000);
+    const duplicate = translate("settings_templatesDuplicate", "en");
+    const length = translate("settings_templatesLength", "en", { max: 8000 });
+    for (const [value, error] of [
+      ["  two  ", duplicate], ["\u0085two", duplicate], [limit + "あ", length], [" \n ", length], ["\ud800", length],
+    ] as const) {
+      editor().value = value;
+      editor().setSelectionRange(1, 2);
+      templateAction(0, "settings_templatesDone");
+      await flush();
+      expect(posts(app)).toEqual([]);
+      expect([editor().value, editor().selectionStart, editor().selectionEnd]).toEqual([value, 1, Math.min(2, value.length)]);
+      expect($("status").className).toBe("err");
+      expect($("status").textContent).toBe(error);
+      add.value = value;
+      $("tpl-add").click();
+      await flush();
+      expect(posts(app)).toEqual([]);
+      expect(add.value).toBe(value);
+      expect($("status").className).toBe("err");
+      expect($("status").textContent).toBe(error);
+    }
+    editor().value = limit;
+    templateAction(0, "settings_templatesDone");
+    await flush();
+    expect(posts(app)[0]!.body).toMatchObject({ templates: [limit, "two"] });
+  });
+
+  it.each([false, true])("checks queued additions against the latest list (full: %s)", async (full) => {
+    const templates = Array.from({ length: full ? 99 : 1 }, (_, i) => String(i));
+    const app = fakeApp({ ...CONFIG, templates });
+    const hold = holdPost(app);
+    await initSettingsPage({ href: PAGE, fetch: hold.fetch, language: "en" }).loaded;
+    const add = $<HTMLTextAreaElement>("tpl-new");
+    add.value = "next";
+    $("tpl-add").click();
+    await hold.started;
+    const second = full ? "extra" : "next";
+    add.value = second;
+    $("tpl-add").click();
+    hold.release();
+    await flush();
+    expect(posts(app)).toHaveLength(1);
+    expect(posts(app)[0]!.body).toMatchObject({ templates: [...templates, "next"] });
+    expect(add.value).toBe(second);
+    expect($("status").textContent).toBe(translate(full ? "settings_templatesFull" : "settings_templatesDuplicate", "en"));
+    expect($("status").className).toBe("err");
+  });
+
+  it("keeps a removed draft separate when a 412 fills the list before an edit can be saved", async () => {
+    const app = fakeApp({ ...CONFIG, templates: ["one"] });
+    const hold = holdPost(app);
+    await initSettingsPage({ href: PAGE + "#template-0", fetch: hold.fetch, language: "en" }).loaded;
+    const add = $<HTMLTextAreaElement>("tpl-new");
+    add.value = "another draft";
+    editor().value = "edited";
+    templateAction(0, "settings_templatesDone");
+    await hold.started;
+    app.changeElsewhere({ templates: Array.from({ length: 100 }, (_, i) => String(i)) });
+    hold.release();
+    await flush();
+    expect(posts(app)).toHaveLength(1);
+    expect($("status").textContent).toBe(translate("settings_templatesFull", "en"));
+    expect(add.value).toBe("another draft");
+    expect(editor().value).toBe("edited");
+    templateAction(100, "settings_templatesCancel");
+    expect(editor()).toBeNull();
+    templateAction(0, "settings_templatesEdit");
+    editor().value = "changed";
+    templateAction(0, "settings_templatesDone");
+    await flush();
+    expect((posts(app)[1]!.body as { templates: string[] }).templates).toHaveLength(100);
+    expect($("status").className).toBe("ok");
+  });
+
+  it("keeps a draft that returns to the old text before a rename finishes", async () => {
+    const app = fakeApp({ ...CONFIG, templates: ["one"] });
+    const hold = holdPost(app);
+    await initSettingsPage({ href: PAGE + "#template-0", fetch: hold.fetch, language: "en" }).loaded;
+    editor().value = "renamed";
+    templateAction(0, "settings_templatesDone");
+    editor().value = "one";
+    editor().setSelectionRange(1, 2);
+    await hold.started;
+    hold.release();
+    await flush();
+    expect(posts(app)[0]!.body).toMatchObject({ templates: ["renamed"] });
+    expect(editor()?.value).toBe("one");
+    expect([editor().selectionStart, editor().selectionEnd]).toEqual([1, 2]);
+  });
+
+  it("retargets a queued edit after a rename and keeps typing after the second save", async () => {
+    const app = fakeApp({ ...CONFIG, templates: ["one", "two"] });
+    const hold = holdPost(app);
+    await initSettingsPage({ href: PAGE + "#template-0", fetch: hold.fetch, language: "en" }).loaded;
+    for (const text of ["first", "second"]) {
+      editor().value = text;
+      templateAction(0, "settings_templatesDone");
+    }
+    editor().value = "still editing";
+    await hold.started;
+    hold.release();
+    await flush();
+    expect(posts(app)[1]!.body).toMatchObject({ templates: ["second", "two"] });
+    expect(editor().value).toBe("still editing");
+  });
+
+  it.each(["Down", "Delete"])("applies %s to the right row when a rename is pending", async (action) => {
+    const app = fakeApp({ ...CONFIG, templates: ["one", "two"] });
+    const hold = holdPost(app);
+    await initSettingsPage({ href: PAGE + "#template-0", fetch: hold.fetch, language: "en" }).loaded;
+    editor().value = "renamed";
+    templateAction(0, "settings_templatesDone");
+    templateAction(1, "settings_templatesEdit");
+    editor().value = "keep";
+    templateAction(0, "settings_templates" + action);
+    await hold.started;
+    hold.release();
+    await flush();
+    expect(posts(app)[1]!.body).toMatchObject({ templates: action === "Down" ? ["two", "renamed"] : ["two"] });
+    expect(editor().value).toBe("keep");
   });
 
   it("adds, edits, moves and deletes templates, and saves the send-right-away switch", async () => {
@@ -648,6 +1014,29 @@ describe("the desktop settings page", () => {
     expect($<HTMLInputElement>("nc-beside-chrome").checked).toBe(false);
   });
 
+  it.each([["ja", true], ["en", "true"]] as const)("explains Auto in %s and only locks a confirmed Wayland session", async (language, isWayland) => {
+    const app = fakeApp({ ...CONFIG, inject: "type" });
+    vi.stubGlobal("__VTYPE_BOOTSTRAP__", { isWayland });
+    try {
+      await initSettingsPage({ href: PAGE, fetch: app.fetch, language }).loaded;
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    const choice = $<HTMLSelectElement>("nc-inject");
+    expect(choice.disabled).toBe(isWayland === true);
+    expect(choice.getAttribute("aria-describedby")).toBe("nc-inject-hint");
+    expect($("nc-inject-auto").textContent).toBe(translate("settings_injectAuto", language));
+    expect($("nc-inject-paste").textContent).toBe(translate("settings_injectPaste", language));
+    const hint = $("nc-inject-hint").textContent;
+    for (const name of ["Windows", "Wayland", "X11", "macOS", translate("optionsNativeInjectAuto", language)]) {
+      expect(hint).toContain(name);
+    }
+    choice.value = "paste";
+    $("nc-form").dispatchEvent(new Event("submit", { cancelable: true }));
+    await flush();
+    expect(posts(app)[0]!.body).toMatchObject({ inject: isWayland === true ? "type" : "paste" });
+  });
+
   it("shows terminal line breaks blocked for an older config and saves allowing them", async () => {
     const app = fakeApp();
     await initSettingsPage({ href: PAGE, fetch: app.fetch, language: "en" }).loaded;
@@ -724,6 +1113,7 @@ describe("the desktop settings page", () => {
     number.dispatchEvent(new Event("change"));
     await flush();
     expect(scale()).toBe(137);
+    expect([number.value, range.value, range.step]).toEqual(["137", "137", "1"]);
     number.value = "900";
     number.dispatchEvent(new Event("change"));
     await flush();
@@ -754,6 +1144,22 @@ describe("the desktop settings page", () => {
     expect(number.value).toBe("100");
     // The rest of the config goes along unchanged.
     expect(app.calls.at(-1)!.body).toEqual({ ...CONFIG, icon: { ...CONFIG.icon, scale: 100 } });
+  });
+
+  it("matches the number and slider in both directions at single-percent steps", async () => {
+    const app = fakeApp();
+    await initSettingsPage({ href: PAGE, fetch: app.fetch }).loaded;
+    const number = $<HTMLInputElement>("nc-icon-scale");
+    const range = $<HTMLInputElement>("nc-icon-scale-range");
+    for (const [field, value] of [[number, "50"], [range, "137"], [number, "499"], [range, "500"]] as const) {
+      field.value = value;
+      field.dispatchEvent(new Event("input"));
+      expect([number.value, range.value]).toEqual([value, value]);
+      field.dispatchEvent(new Event("change"));
+      await flush();
+      expect(posts(app).at(-1)!.body).toMatchObject({ icon: { scale: Number(value) } });
+      expect([number.value, range.value]).toEqual([value, value]);
+    }
   });
 
   it("honours a reset clicked while the number field is still being saved", async () => {

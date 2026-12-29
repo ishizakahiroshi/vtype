@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { startContentScript, type ContentScript } from "../src/content/index";
+import { RESCAN_DELAY_MS, startContentScript, type ContentScript } from "../src/content/index";
 import { START_TIMEOUT_MS, STOP_TIMEOUT_MS } from "../src/content/controller";
 import { COMPOSITION_TIMEOUT_MS } from "../src/content/insert";
 import { createStartGuard, type StartGuard, type VisibilityEntry } from "../src/content/visibility";
@@ -199,6 +199,67 @@ describe("[C7d 3] stopping does not insert the text a second time", () => {
     await pressMic(s);
     expect(field.value).toBe("typed");
   });
+
+  it("an empty final from the previous recognition cannot erase the current interim", async () => {
+    const s = start();
+    const field = pick<HTMLInputElement>(mount('<input id="f">'), "#f");
+    field.focus();
+    const first = await beginRecording(s);
+    first.fireResult("old", false);
+    first.fireEnd();
+    await flush(vi);
+    const next = FakeSpeechRecognition.started();
+    expect(next).not.toBe(first);
+    next.fireStart();
+    next.fireResult("new", false);
+    await flush(vi);
+    expect(field.value).toBe("new");
+    const changes = countInputs(field);
+    first.fireResult("", true);
+    await flush(vi);
+    expect(field.value).toBe("new");
+    expect(changes.n).toBe(0);
+    next.fireResult("", true);
+    await flush(vi);
+    expect(field.value).toBe("");
+  });
+
+  it("restores the selected draft when recognition is cancelled", async () => {
+    const s = start();
+    const field = pick<HTMLInputElement>(mount('<input id="f" value="a draft!">'), "#f");
+    field.focus();
+    field.setSelectionRange(2, 7, "backward");
+    const sr = await beginRecording(s);
+    sr.fireResult("preview", false);
+    await flush(vi);
+    expect(field.value).toBe("a preview!");
+    sr.fireError("aborted");
+    sr.fireEnd();
+    await flush(vi);
+    expect(s.controller.phase).toBe("idle");
+    expect(field.value).toBe("a draft!");
+    expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([2, 7, "backward"]);
+  });
+
+  it("previews over a rich selection in the panel and only replaces it on acceptance", async () => {
+    const s = start();
+    const host = pick(mount('<div id="f" contenteditable tabindex="0"><b>draft</b><i>!</i></div>'), "#f");
+    host.focus();
+    const sel = document.getSelection()!;
+    const range = document.createRange();
+    range.selectNodeContents(pick(host, "b"));
+    sel.removeAllRanges();
+    sel.addRange(range);
+    const sr = await beginRecording(s);
+    sr.fireResult("preview", false);
+    await flush(vi);
+    expect(transcriptText(s)).toBe("preview");
+    expect(host.innerHTML).toBe("<b>draft</b><i>!</i>");
+    sr.fireResult("done", true);
+    await flush(vi);
+    expect(transcriptText(s)).toBe("");
+    expect(host.innerHTML).toBe("<b>done</b><i>!</i>");
+  });
 });
 
 describe("[3] the field chosen at start receives the text even if focus moves", () => {
@@ -211,7 +272,9 @@ describe("[3] the field chosen at start receives the text even if focus moves", 
     const sr = await beginRecording(s);
     b.focus();
     await flush(vi, 10);
-    expect(s.anchor.target).toBe(b);
+    expect(s.anchor.target).toBe(a);
+    expect(s.anchor.ui?.field).toBe(a);
+    expect(document.activeElement).toBe(b);
     sr.fireResult("to the first field", true);
     await flush(vi);
     expect(a.value).toBe("to the first field");
@@ -223,7 +286,7 @@ describe("[3] the field chosen at start receives the text even if focus moves", 
 });
 
 describe("[4] a field that disappeared gets nothing; the text stays in the panel", () => {
-  it("keeps the text and says why; the next recording carries it on", async () => {
+  it("keeps A's unwritten words separate through dictation and send in B until Insert", async () => {
     const s = start();
     const page = mount(`<input id="a" type="text" value=""><input id="b" type="text" value="">`);
     const a = pick<HTMLInputElement>(page, "#a");
@@ -238,23 +301,45 @@ describe("[4] a field that disappeared gets nothing; the text stays in the panel
     a.remove();
     // the next result cannot reach the removed field
     sr.fireResult("lost to the page", true);
-    await flush(vi);
+    await flush(vi, RESCAN_DELAY_MS + 10);
     expect(b.value).toBe("");
     expect(transcriptText(s)).toBe("lost to the page");
     expect(s.controller.pendingText).toBe("lost to the page");
     expect(pick(root(s), ".message").hidden).toBe(false);
     expect(pick(root(s), ".message").textContent).toContain("kept here");
 
-    // Stopping cannot place it either: the field it belongs to is gone, so it stays.
-    await pressMic(s);
-    expect(b.value).toBe("");
+    expect(s.controller.phase).toBe("idle");
+    expect(sr.stopCalls).toBe(1);
+    const sent: string[] = [];
+    b.addEventListener("keydown", (e) => {
+      sent.push(b.value);
+      e.preventDefault();
+    });
+    const send = pick<HTMLButtonElement>(root(s), ".send");
+    b.value = "manual";
+    send.click();
+    await flush(vi);
+    expect(sent).toEqual(["manual"]);
+    b.value = "";
     expect(s.controller.pendingText).toBe("lost to the page");
 
-    // The next recording writes it into the new field, ahead of the new words.
     const sr2 = await beginRecording(s); // b has focus now
+    sr2.fireResult("and", false);
+    await flush(vi);
+    expect(b.value).toBe("and");
     sr2.fireResult("and more", true);
     await flush(vi);
-    expect(b.value).toBe("lost to the page and more");
+    send.click();
+    await flush(vi);
+    expect(b.value).toBe("and more");
+    expect(sent).toEqual(["manual", "and more"]);
+    expect(s.controller.pendingText).toBe("lost to the page");
+    expect(transcriptText(s)).toBe("lost to the page");
+    b.select();
+    pick(root(s), ".message-action").click();
+    await flush(vi);
+    expect(b.value).toBe("lost to the page");
+    expect(sent).toHaveLength(2);
     expect(s.controller.pendingText).toBe("");
     expect(transcriptText(s)).toBe("");
   });
@@ -392,6 +477,80 @@ describe("[C8 0/0b] the send button interrupts recognition", () => {
     return { s, field, sr, order: traceOrder(field, form) };
   }
 
+  it("keeps a final rejected by a controlled input and cancels send", async () => {
+    const { s, field, sr, order } = await recordInForm("input");
+    field.addEventListener("input", () => { field.value = ""; });
+    sr.fireResult("refused", true);
+    await flush(vi);
+    pick<HTMLButtonElement>(root(s), ".send").click();
+    await flush(vi);
+    expect(order).toEqual(["insert", "stop"]);
+    expect(field.value).toBe("");
+    expect(s.controller.pendingText).toBe("refused");
+    expect(transcriptText(s)).toBe("refused");
+  });
+
+  it("keeps a rejected interim when Send interrupts before the final", async () => {
+    const { s, field, sr, order } = await recordInForm("textarea");
+    field.addEventListener("input", () => { field.value = ""; });
+    sr.fireResult("only preview", false);
+    await flush(vi);
+    pick<HTMLButtonElement>(root(s), ".send").click();
+    await flush(vi);
+    expect(order).toEqual(["insert", "stop"]);
+    expect(s.controller.pendingText).toBe("only preview");
+    expect(transcriptText(s)).toBe("only preview");
+  });
+
+  it.each(["microtask", "timer", "frame"])("checks a controlled field again after a %s rollback", async (when) => {
+    const { s, field, sr, order } = await recordInForm("textarea");
+    field.addEventListener("input", () => {
+      const reset = () => { field.value = ""; };
+      if (when === "microtask") queueMicrotask(reset);
+      if (when === "timer") setTimeout(reset, 0);
+      if (when === "frame") requestAnimationFrame(reset);
+    });
+    sr.fireResult("keep me", true);
+    await flush(vi, 50);
+    expect(field.value).toBe("");
+    pick<HTMLButtonElement>(root(s), ".send").click();
+    await flush(vi);
+    expect(order).toEqual(["insert", "stop"]);
+    expect(s.controller.pendingText).toBe("keep me");
+  });
+
+  it("only recovers the final that the site rolled back", async () => {
+    const { s, field, sr, order } = await recordInForm("input");
+    sr.fireResult("accepted", true);
+    await flush(vi);
+    field.addEventListener("input", () => {
+      setTimeout(() => { field.value = "accepted"; }, 5);
+    }, { once: true });
+    sr.fireResult("lost", true);
+    await flush(vi, 20);
+    pick<HTMLButtonElement>(root(s), ".send").click();
+    await flush(vi);
+    expect(order).toEqual(["insert", "insert", "stop"]);
+    expect(field.value).toBe("accepted");
+    expect(s.controller.pendingText).toBe("lost");
+  });
+
+  it("rechecks focus before submitting after an IME wait", async () => {
+    const { s, field, sr, order } = await recordInForm("textarea");
+    const other = document.body.appendChild(document.createElement("input"));
+    field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    sr.fireResult("words", true);
+    await flush(vi);
+    pick<HTMLButtonElement>(root(s), ".send").click();
+    other.focus();
+    field.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    await flush(vi, 10);
+    expect(order).toEqual(["stop", "insert"]);
+    expect(field.value).toBe("words");
+    expect(other.value).toBe("");
+    expect(document.activeElement).toBe(other);
+  });
+
   async function keepAfterEdit() {
     const { s, field, sr, order } = await recordInForm("input");
     field.value = "typed ";
@@ -403,6 +562,34 @@ describe("[C8 0/0b] the send button interrupts recognition", () => {
     order.length = 0;
     return { s, field, order };
   }
+
+  it("retains independent failures and rejects a stale or misdirected recovery click", async () => {
+    const { s, field: a } = await keepAfterEdit();
+    const b = document.body.appendChild(document.createElement("textarea"));
+    b.focus();
+    const sr = await beginRecording(s);
+    b.value = "B";
+    sr.fireResult("other", true);
+    await flush(vi);
+    await pressMic(s);
+    const action = () => pick(root(s), ".message-action");
+    const stale = action();
+    expect(transcriptText(s)).toBe("other");
+    s.anchor.attach(a); // like a hover while B still owns the caret
+    stale.click();
+    expect([a.value, b.value]).toEqual(["typed ", "B"]);
+    s.anchor.attach(b);
+    action().click();
+    await flush(vi);
+    stale.click();
+    expect(b.value).toBe("Bother");
+    expect(transcriptText(s)).toBe("kept");
+    a.focus();
+    action().click();
+    await flush(vi);
+    expect(a.value).toBe("typed kept");
+    expect(s.controller.pendingText).toBe("");
+  });
 
   async function resumeWithKept() {
     const { s, field, order } = await keepAfterEdit();

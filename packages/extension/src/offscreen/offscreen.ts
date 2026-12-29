@@ -13,12 +13,11 @@
 //   ends with `silence` (a forgotten recording must not keep the microphone forever).
 // - Fatal errors (not-allowed, network, audio-capture, aborted, ...) end the session with
 //   `error` and the code. `no-speech` is a silent cycle, not an error.
-// - On the user's stop, a pending interim result may still become final: Chrome delivers it
-//   from the previous instance after stop() (vtype-core contract note 1, isCurrent: false).
-//   We wait up to STOP_GRACE_MS for that final result before reporting `ended: user`.
-// - Everything is keyed on recognitionId (contract note 2): results from instances older than
-//   the session's first one are dropped, and a late error of an old instance that ends the
-//   current recording is treated like a normal end (the cycle restarts).
+// - Stop the mic immediately. Chrome can still deliver a final from the stopped instance
+//   (isCurrent: false), even for speech too short to produce an interim. When there was
+//   sound, wait up to STOP_GRACE_MS for the result. A silent stop ends immediately.
+// - An explicitly stopped session can finish while another records. Its last result is
+//   routed by recognitionId to its original owner. Abort and supersession cancel capture.
 
 //
 // Input modes (native plan C2): each session carries a mode and a replacement table from the
@@ -56,6 +55,7 @@ import { createReadingProvider } from "./reading";
 
 export const SILENT_CYCLE_LIMIT = 3;
 export const STOP_GRACE_MS = 1500;
+const BACKGROUND_SOUND_GRACE_MS = 250;
 
 /** Recognizer errors that only mean "nothing was heard" and keep the session going. */
 const SILENT_ERRORS: ReadonlySet<string> = new Set(["no-speech"]);
@@ -66,6 +66,8 @@ interface OffscreenChrome {
     onMessage: { addListener(listener: (message: unknown) => void): void };
   };
 }
+
+type ResultEvent = Extract<SessionEvent, { kind: "result" }>;
 
 interface Session {
   readonly id: string;
@@ -86,9 +88,10 @@ interface Session {
   silentCycles: number;
   heardTextThisCycle: boolean;
   lastError: SpeechRecognizerError | null;
-  /** Several cycles may still have a final in flight when the user stops. */
-  readonly pendingInterimIds: Set<number>;
-  graceTimer: ReturnType<typeof setTimeout> | null;
+  /** One deadline per stopped cycle. A fresh recording must not prolong it. */
+  readonly pending: Map<number, { interim: boolean; speech?: boolean; timer?: ReturnType<typeof setTimeout> }>;
+  /** Later cycles can finish before an earlier one. Emit their finals in spoken order. */
+  readonly finals: ResultEvent[];
 }
 
 export interface Offscreen {
@@ -115,12 +118,14 @@ export function createOffscreen(options: OffscreenOptions): Offscreen {
   const chrome = options.chrome;
   const baseLang = options.baseLang ?? (() => globalThis.navigator?.language || "en-US");
   let session: Session | null = null;
+  const stopped = new Map<string, Session>();
   // A repeated stop must not answer ahead of a final still waiting for the dictionary.
   const ending = new Set<string>();
   const langOf = (s: Session | null): string => recognitionLangFor(s?.mode ?? "normal", baseLang());
   const lang = (): string => langOf(session);
-  // A result that arrives with no session open is dropped anyway; on is vtype-core's default.
-  const japaneseSpaces = (): boolean => session?.removeJapaneseSpaces ?? true;
+  // Transform using the original session's settings in postResult. A later recording
+  // may have different spacing preferences by the time a final arrives.
+  const japaneseSpaces = (): boolean => false;
   const recognizer =
     options.recognizer ??
     (
@@ -145,7 +150,7 @@ export function createOffscreen(options: OffscreenOptions): Offscreen {
   }
 
   /** A result, shaped for the session's mode. The final one may wait for the dictionary. */
-  function postResult(s: Session, event: Extract<SessionEvent, { kind: "result" }>): void {
+  function postResult(s: Session, event: ResultEvent): void {
     const options = {
       mode: s.mode,
       rules: s.rules,
@@ -167,13 +172,36 @@ export function createOffscreen(options: OffscreenOptions): Offscreen {
     });
   }
 
+  function flushFinals(s: Session): void {
+    const firstPending = Math.min(...s.pending.keys());
+    s.finals.sort((a, b) => a.recognitionId - b.recognitionId);
+    while (s.finals.length && s.finals[0].recognitionId < firstPending) postResult(s, s.finals.shift()!);
+  }
+
   function end(s: Session, reason: EndReason, code?: string): void {
-    if (s.graceTimer !== null) clearTimeout(s.graceTimer);
-    s.graceTimer = null;
+    for (const pending of s.pending.values()) clearTimeout(pending.timer);
+    s.pending.clear();
+    if (reason === "user" || reason === "silence") flushFinals(s);
+    stopped.delete(s.id);
     if (session === s) session = null;
     ending.add(s.id);
     post(s, code === undefined ? { kind: "ended", reason } : { kind: "ended", reason, code });
     void s.outbox.then(() => ending.delete(s.id));
+    // stop() already retired the old instance. Aborting again would target the next one.
+    if (!s.userStopping && (reason === "superseded" || reason === "aborted")) recognizer.abort();
+  }
+
+  function awaitFinal(s: Session, id: number): void {
+    const pending = s.pending.get(id);
+    if (!pending) return;
+    // A stop takes precedence over the shorter wait for a possible noise at
+    // an automatic restart. A duplicate stop never reaches this function.
+    clearTimeout(pending.timer);
+    pending.timer = setTimeout(() => {
+      s.pending.delete(id);
+      flushFinals(s);
+      if (s.userStopping && s.pending.size === 0) end(s, "user");
+    }, s.userStopping || pending.interim || pending.speech ? STOP_GRACE_MS : BACKGROUND_SOUND_GRACE_MS);
   }
 
   function startCycle(s: Session): void {
@@ -200,30 +228,47 @@ export function createOffscreen(options: OffscreenOptions): Offscreen {
 
   recognizer.on("activity", ({ recognitionId, kind }) => {
     const s = session;
-    if (s === null || recognitionId < s.firstRecognitionId) return;
+    if (s === null || s.userStopping || recognitionId < s.firstRecognitionId) return;
+    if (recognitionId === s.currentRecognitionId && recognizer.isRecording()) {
+      if ((kind === "soundstart" || kind === "speechstart") && !s.pending.has(recognitionId)) {
+        s.pending.set(recognitionId, { interim: false });
+      }
+      if (kind === "speechstart") s.pending.get(recognitionId)!.speech = true;
+      if (kind === "nomatch" && !s.pending.get(recognitionId)?.interim) s.pending.delete(recognitionId);
+    }
     post(s, { kind: "activity", recognitionId, activity: kind });
   });
 
   recognizer.on("result", (r) => {
-    const s = session;
-    if (s === null || r.recognitionId < s.firstRecognitionId) return;
-    if (r.isFinal) {
-      if (r.transcript.trim() !== "") {
-        s.heardTextThisCycle = true;
-        s.silentCycles = 0;
-      }
-      s.pendingInterimIds.delete(r.recognitionId);
-    } else if (r.transcript !== "") {
-      s.pendingInterimIds.add(r.recognitionId);
-    }
-    postResult(s, {
+    const id = r.recognitionId;
+    const s = session && id >= session.firstRecognitionId
+      ? session
+      : [...stopped.values()].find((old) => old.pending.has(id));
+    if (!s || (!r.isFinal && !r.isCurrent) || (s.userStopping && (!r.isFinal || !s.pending.has(id)))) return;
+    // An uninterrupted session can still receive an additional final from an
+    // earlier cycle with no interim. Keep its original id for the desktop receiver.
+    if (!r.isFinal && id < s.currentRecognitionId) return;
+    const event: ResultEvent = {
       kind: "result",
-      recognitionId: r.recognitionId,
+      recognitionId: id,
       isCurrent: r.isCurrent,
       transcript: r.transcript,
       isFinal: r.isFinal,
-    });
-    if (s.userStopping && s.pendingInterimIds.size === 0) end(s, "user");
+    };
+    if (r.isFinal) {
+      if (r.transcript.trim() !== "") {
+        if (id === s.currentRecognitionId) s.heardTextThisCycle = true;
+        s.silentCycles = 0;
+      }
+      clearTimeout(s.pending.get(id)?.timer);
+      s.pending.delete(id);
+      s.finals.push(event);
+      flushFinals(s);
+    } else {
+      if (r.transcript !== "") s.pending.set(id, { interim: true });
+      postResult(s, event);
+    }
+    if (s.userStopping && s.pending.size === 0) end(s, "user");
   });
 
   recognizer.on("error", (e) => {
@@ -242,6 +287,8 @@ export function createOffscreen(options: OffscreenOptions): Offscreen {
       end(s, "error", err.code);
       return;
     }
+    if (err?.recognitionId === endedId && !s.pending.get(endedId)?.interim) s.pending.delete(endedId);
+    awaitFinal(s, endedId);
     if (!s.heardTextThisCycle) s.silentCycles += 1;
     if (s.silentCycles >= SILENT_CYCLE_LIMIT) {
       end(s, "silence");
@@ -276,10 +323,11 @@ export function createOffscreen(options: OffscreenOptions): Offscreen {
     removeJapaneseSpaces: boolean,
   ): void {
     const old = session;
+    if (stopped.has(sessionId) || ending.has(sessionId)) return;
     if (old !== null) {
       if (old.id === sessionId) return; // duplicate start
-      end(old, "superseded");
-      recognizer.abort();
+      if (old.userStopping) stopped.set(old.id, old);
+      else end(old, "superseded");
     }
     const s: Session = {
       id: sessionId,
@@ -296,11 +344,11 @@ export function createOffscreen(options: OffscreenOptions): Offscreen {
       silentCycles: 0,
       heardTextThisCycle: false,
       lastError: null,
-      pendingInterimIds: new Set(),
-      graceTimer: null,
+      pending: new Map(),
+      finals: [],
     };
     session = s;
-    // abort() above replaced the instance synchronously; start on the next turn like a cycle.
+    // stop() or abort() retired the previous instance synchronously. Start on the next turn.
     setTimeout(() => {
       s.firstRecognitionId = recognizer.getRecognitionId();
       startCycle(s);
@@ -308,7 +356,7 @@ export function createOffscreen(options: OffscreenOptions): Offscreen {
   }
 
   function onStop(sessionId: string, owner: Owner | null): void {
-    if (ending.has(sessionId)) return;
+    if (ending.has(sessionId) || stopped.has(sessionId)) return;
     const s = session;
     if (s === null || s.id !== sessionId) {
       // Unknown session (already ended, or this document was recreated): let the requester
@@ -329,20 +377,18 @@ export function createOffscreen(options: OffscreenOptions): Offscreen {
     if (s.userStopping) return;
     s.userStopping = true;
     recognizer.stop();
-    if (s.pendingInterimIds.size === 0) {
-      end(s, "user");
-      return;
-    }
-    s.graceTimer = setTimeout(() => end(s, "user"), STOP_GRACE_MS);
+    if (session !== s) return; // A synchronous final already ended this session.
+    if (s.pending.size === 0) end(s, "user");
+    else for (const id of s.pending.keys()) awaitFinal(s, id);
   }
 
   function onAbort(sessionId: string | undefined, tabId: number | undefined): void {
-    const s = session;
-    if (s === null) return;
-    if (sessionId !== undefined && s.id !== sessionId) return;
-    if (sessionId === undefined && (tabId === undefined || s.owner.kind !== "tab" || s.owner.tabId !== tabId)) return;
-    end(s, "aborted");
-    recognizer.abort();
+    for (const s of [session, ...stopped.values()]) {
+      if (!s) continue;
+      if (sessionId !== undefined ? s.id === sessionId : s.owner.kind === "tab" && s.owner.tabId === tabId) {
+        end(s, "aborted");
+      }
+    }
   }
 
   // Owners of sessions this document no longer knows, so a late stop can still be answered.
