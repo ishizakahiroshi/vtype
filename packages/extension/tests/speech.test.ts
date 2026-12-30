@@ -60,7 +60,12 @@ function socket(): FakeSocket {
   return s;
 }
 
-function makePage(href = `${PAGE}?consent=1`, mic = "granted", doc: Document | null = null): SpeechPage {
+function makePage(
+  href = `${PAGE}?consent=1`,
+  mic = "granted",
+  doc: Document | null = null,
+  connect = (url: string) => new FakeSocket(url),
+): SpeechPage {
   return createSpeechPage({
     href,
     doc,
@@ -68,7 +73,7 @@ function makePage(href = `${PAGE}?consent=1`, mic = "granted", doc: Document | n
     // receives this state only in the server's in-memory bootstrap.
     consented: new URL(href).searchParams.get("consent") === "1",
     language: "ja",
-    connect: (url) => new FakeSocket(url),
+    connect,
     queryMicrophone: async () => mic,
     getUserMedia,
     createRecognizer: (lang, removeJapaneseSpaces) =>
@@ -275,6 +280,7 @@ describe("the speech page and the desktop app", () => {
     await flush(vi, RETRY_FIRST_MS * 2);
     expect(closed).toBe(1);
     expect(FakeSocket.all).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
     expect(page.offscreen.sessionId).toBeNull();
   });
 
@@ -331,6 +337,77 @@ function mountPage(): void {
     "utf8",
   ).replace(/<script[^>]*><\/script>/, "");
 }
+
+describe("the connection notice", () => {
+  const setup = `${PAGE}?setup=1`;
+  const warning = translate("speech_disconnected", "ja");
+  const notice = () => document.getElementById("connection")!.textContent;
+
+  beforeEach(mountPage);
+
+  it("stays quiet during startup and cancels the warning on hello", async () => {
+    page = makePage(setup, "prompt", document);
+    expect(notice()).toBe("");
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(notice()).toBe("");
+    const s = socket();
+    s.open();
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(notice()).toBe("");
+    s.receive(HELLO);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(notice()).toBe("");
+  });
+
+  it.each([false, true])("warns after 10 seconds without a valid hello (open: %s)", async (open) => {
+    page = makePage(setup, "prompt", document);
+    const s = socket();
+    if (open) {
+      s.open();
+      s.receive({ type: "hello" });
+    }
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(notice()).toBe("");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(notice()).toBe(warning);
+    expect(FakeSocket.all).toHaveLength(1);
+    if (!open) s.open();
+    s.receive(HELLO);
+    expect(notice()).toBe("");
+    expect(page.step).toBe("consent");
+  });
+
+  it("reports a failed connection attempt and clears the notice on recovery", async () => {
+    const connect = vi.fn((url: string) => new FakeSocket(url)).mockImplementationOnce(() => {
+      throw new Error("unavailable");
+    });
+    page = makePage(setup, "prompt", document, connect);
+    expect(notice()).toBe(warning);
+    await flush(vi, RETRY_FIRST_MS);
+    await connected();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(notice()).toBe("");
+    expect(connect).toHaveBeenCalledTimes(2);
+  });
+
+  it("reports a disconnect immediately and waits for the new socket's hello", async () => {
+    page = makePage(setup, "prompt", document);
+    const first = await connected();
+    first.drop();
+    expect(notice()).toBe(warning);
+    await flush(vi, RETRY_FIRST_MS);
+    const next = socket();
+    next.open();
+    first.open();
+    first.receive(HELLO);
+    expect(notice()).toBe(warning);
+    next.receive(HELLO);
+    expect(notice()).toBe("");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(notice()).toBe("");
+  });
+});
 
 describe("first run", () => {
   it("before consent a start is refused and nothing is recognised", async () => {

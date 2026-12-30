@@ -60,6 +60,7 @@ import { DEFAULT_INPUT_MODE } from "../shared/settings";
 
 export const RETRY_FIRST_MS = 1000;
 export const RETRY_MAX_MS = 30_000;
+const FIRST_HELLO_GRACE_MS = 10_000;
 /** What the page calls itself in its `hello` (the desktop app has no extension version to show). */
 export const PAGE_VERSION = "desktop-page";
 /** How long the first-run window stays up after the setup is done, so the user sees it worked. */
@@ -304,6 +305,7 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
         if (connected) return;
         retryDelay = RETRY_FIRST_MS;
         connected = true;
+        updateConnectionNotice();
         sendConsent();
         render();
         postState();
@@ -337,6 +339,7 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
     try {
       next = connect(socketUrl(href, sessionKey));
     } catch {
+      updateConnectionNotice();
       retry();
       return;
     }
@@ -353,6 +356,7 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
       if (socket !== next) return;
       socket = null;
       connected = false;
+      updateConnectionNotice();
       clearTimeout(consentTimer);
       if (pendingConsent) pendingConsent.inFlight = 0;
       render();
@@ -410,6 +414,10 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
     setText("consent-status", status, retryConsent ? "err" : "");
     show("microphone-step", s === "microphone");
     show("ready-step", s === "ready");
+  }
+
+  function updateConnectionNotice(): void {
+    clearTimeout(firstHelloTimer);
     setText("connection", connected ? "" : t("speech_disconnected"));
   }
 
@@ -494,6 +502,8 @@ export function createSpeechPage(options: SpeechPageOptions = {}): SpeechPage {
       if (blurred && connected) post({ type: "open-settings" });
     });
   }
+  // Give the desktop app time to answer. Opening the socket alone is not a hello.
+  const firstHelloTimer = setTimeout(updateConnectionNotice, FIRST_HELLO_GRACE_MS);
   render();
   void refreshMicrophone();
   open();
