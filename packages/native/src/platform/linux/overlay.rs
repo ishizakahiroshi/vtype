@@ -466,6 +466,8 @@ impl Overlay {
         label.set_size_request(BUBBLE_WIDTH - BUBBLE_PADDING * 2, -1);
         let fixed = gtk::Fixed::new();
         fixed.put(&label, 0, 0);
+        // GTK measures hidden children as zero. Show the label without mapping the window.
+        label.show();
         let caption = kept_label(&fixed);
         caption.set_line_wrap(true);
         caption.set_line_wrap_mode(gtk::pango::WrapMode::WordChar);
@@ -652,6 +654,9 @@ impl Overlay {
         b.caption.set_markup(&markup_in(&labels[0], kept_bubble::CAPTION_COLOR, small));
         b.copy.set_markup(&markup_in(&labels[1], kept_bubble::COPY_LABEL_COLOR, small));
         b.insert.set_markup(&markup_in(&labels[2], kept_bubble::INSERT_LABEL_COLOR, small));
+        b.caption.show();
+        b.copy.show();
+        b.insert.set_visible(!kept.copy_only);
         let (_, caption_height) = b.caption.preferred_height_for_width(CAPTION_WIDTH as i32);
         let (_, copy_width) = b.copy.preferred_width();
         let (_, insert_width) = if kept.copy_only { (0, 0) } else { b.insert.preferred_width() };
@@ -675,14 +680,6 @@ impl Overlay {
             let y = at(area.y + (area.height - button_height as f32) / 2.0);
             b.fixed.move_(label, x, y);
         }
-        for extra in [&b.caption, &b.copy] {
-            extra.show();
-        }
-        if kept.copy_only {
-            b.insert.hide();
-        } else {
-            b.insert.show();
-        }
 
         let size = (at(layout.width), at(layout.height));
         b.kept.set(Some(layout));
@@ -694,9 +691,6 @@ impl Overlay {
         b.window.queue_draw();
         if !self.bubble.shown {
             self.bubble.window.show_all();
-            if kept.copy_only {
-                b.insert.hide();
-            }
             self.bubble.shown = true;
         }
     }
@@ -719,5 +713,47 @@ impl Overlay {
             self.bubble.window.hide();
             self.bubble.shown = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn first_message_and_kept_words_use_visible_label_sizes() {
+        gtk::init().unwrap();
+        let (events, _) = std::sync::mpsc::channel();
+        let mut overlay = Overlay::new(events, Menu::new());
+        let b = &mut overlay.bubble;
+        b.window.remove(&b.fixed);
+        b.window = gtk::OffscreenWindow::new().upcast();
+        b.window.add(&b.fixed);
+
+        for copy_only in [true, false, true] {
+            let text = crate::i18n::t("native_bubbleConnecting");
+            overlay.show_bubble(&text, crate::platform::MESSAGE_LINES);
+            let b = &overlay.bubble;
+            assert_eq!(b.label.text().as_str(), text);
+            assert_eq!(b.size.get().1, b.label.preferred_height_for_width(BUBBLE_WIDTH).1);
+            assert!(b.size.get().1 > BUBBLE_PADDING * 2);
+            assert!(!b.caption.is_visible() && !b.copy.is_visible() && !b.insert.is_visible());
+
+            overlay.hide_bubble();
+            overlay.show_kept(&kept_bubble::KeptView { text: "Xg".into(), copy_only });
+            let b = &overlay.bubble;
+            let layout = b.kept.get().unwrap();
+            assert!(b.caption.is_visible() && b.copy.is_visible());
+            assert_eq!(b.insert.is_visible(), !copy_only);
+            assert!(layout.caption.height > 0.0 && layout.text.height > 0.0);
+            assert!(layout.copy.width > b.copy.preferred_width().1 as f32);
+            if copy_only {
+                assert_eq!(layout.insert.width, 0.0);
+            } else {
+                assert!(layout.insert.width > b.insert.preferred_width().1 as f32);
+            }
+        }
+        overlay.hide_bubble();
     }
 }

@@ -1,9 +1,6 @@
 //! Linux (child plan C7): the tray (AppIndicator, on GTK's loop), the global shortcut (X11 only;
 //! GNOME on Wayland gets a custom shortcut from `vtype install`), typing (XTest on X11, the
 //! three-step fallback on Wayland), AT-SPI for password fields, and the floating mic on X11.
-//!
-//! There is no Linux desktop to try this on: CI builds, lints and tests it, and the parent plan's
-//! checklist lists what only a Linux desktop can show.
 
 mod atspi_focus;
 pub mod gnome;

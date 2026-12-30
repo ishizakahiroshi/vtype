@@ -81,15 +81,11 @@ pub fn launch_chrome(args: &[String]) -> Result<(), PlatformError> {
         return Ok(());
     }
     let chrome = find_chrome().ok_or_else(|| PlatformError::Failed("Chrome was not found".into()))?;
-    let hidden = args.iter().any(|a| a == crate::chrome_launch::OFF_SCREEN_POSITION);
-    let prev_focus = if hidden && crate::linux_setup::current_session() == crate::linux_setup::Session::X11 {
-        super::x11::active_window()
-    } else {
-        None
-    };
     Command::new(chrome).args(args).spawn().map_err(PlatformError::failed)?;
-    if hidden && crate::linux_setup::current_session() == crate::linux_setup::Session::X11 {
-        std::thread::spawn(move || super::x11::hide_speech_chrome_window(prev_focus));
+    if crate::linux_setup::current_session() == crate::linux_setup::Session::X11 {
+        if let Some(instance) = super::x11::hidden_speech_instance(args) {
+            std::thread::spawn(move || super::x11::hide_speech_chrome_window(&instance));
+        }
     }
     Ok(())
 }

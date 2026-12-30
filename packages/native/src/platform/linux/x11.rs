@@ -17,6 +17,7 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 use x11rb::CURRENT_TIME;
 
 use super::{key_chord, ui, with_clipboard};
@@ -447,13 +448,24 @@ pub fn clear_window_shape(xid: Window) {
     });
 }
 
-/// The currently active X11 top-level window (`_NET_ACTIVE_WINDOW`), if any.
-pub fn active_window() -> Option<Window> {
-    let (conn, screen) = x11rb::connect(None).ok()?;
-    let root = conn.setup().roots[screen].root;
-    let active = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW").ok()?.reply().ok()?.atom;
-    let win = conn.get_property(false, root, active, AtomEnum::WINDOW, 0, 1).ok()?.reply().ok()?.value32()?.next();
-    win.filter(|&w| w != 0)
+/// Chrome forms the WM_CLASS instance from the host and path, without the port or query.
+/// Never log the instance because it contains this launch's token.
+pub(super) fn hidden_speech_instance(args: &[String]) -> Option<String> {
+    if !args.iter().any(|a| a == crate::chrome_launch::OFF_SCREEN_POSITION) {
+        return None;
+    }
+    let app = args.iter().find_map(|a| a.strip_prefix("--app=http://127.0.0.1:"))?;
+    let (port, path) = app.split_once('/')?;
+    port.parse::<u16>().ok()?;
+    let (kind, token) = path.split(['?', '#']).next()?.strip_suffix("/speech")?.split_once('/')?;
+    if !matches!(kind, "b" | "t") || token.is_empty() || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!("127.0.0.1__{kind}_{token}_speech"))
+}
+
+fn matches_speech_window(class: &str, instance: &str) -> bool {
+    class.split('\0').next() == Some(instance) && is_speech_chrome_wm_class(class)
 }
 
 const OFF_SCREEN_WAIT: Duration = Duration::from_secs(20);
@@ -466,25 +478,24 @@ const NET_WM_STATE_ADD: u32 = 1;
 /// Hides vtype's off-screen Chrome speech window on X11 (the Linux counterpart of Windows'
 /// `keep_off_screen_chrome_off_taskbar`). Window managers like Openbox clamp off-screen windows
 /// back onto the monitor, so this removes the window from the taskbar/pager, iconifies it so it
-/// stays off screen while SpeechRecognition keeps running, and restores focus to `restore_focus`.
-pub fn hide_speech_chrome_window(restore_focus: Option<Window>) {
+/// stays off screen while SpeechRecognition keeps running. Leave focus to the WM so we don't
+/// override a window the user chose while Chrome was starting.
+pub(super) fn hide_speech_chrome_window(instance: &str) {
     let Ok((conn, screen)) = x11rb::connect(None) else {
         return;
     };
     let root = conn.setup().roots[screen].root;
     let atom = |name: &[u8]| conn.intern_atom(false, name).ok()?.reply().ok().map(|r| r.atom);
-    let (Some(client_list), Some(wm_state), Some(skip_taskbar), Some(skip_pager), Some(change_state), Some(active)) = (
+    let (Some(client_list), Some(wm_state), Some(skip_taskbar), Some(skip_pager), Some(change_state)) = (
         atom(b"_NET_CLIENT_LIST"),
         atom(b"_NET_WM_STATE"),
         atom(b"_NET_WM_STATE_SKIP_TASKBAR"),
         atom(b"_NET_WM_STATE_SKIP_PAGER"),
         atom(b"WM_CHANGE_STATE"),
-        atom(b"_NET_ACTIVE_WINDOW"),
     ) else {
         return;
     };
 
-    let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
     let until = Instant::now() + OFF_SCREEN_WAIT;
     while Instant::now() < until {
         let windows: Vec<Window> = conn
@@ -493,30 +504,18 @@ pub fn hide_speech_chrome_window(restore_focus: Option<Window>) {
             .and_then(|c| c.reply().ok())
             .and_then(|p| p.value32().map(|it| it.collect()))
             .unwrap_or_default();
-        let mut found = Vec::new();
         for win in windows {
-            if let Ok(Ok(class)) =
+            let Ok(Ok(class)) =
                 conn.get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256).map(|c| c.reply())
-            {
-                let text = String::from_utf8_lossy(&class.value);
-                if is_speech_chrome_wm_class(&text) {
-                    found.push(win);
-                }
+            else {
+                continue;
+            };
+            if !matches_speech_window(&String::from_utf8_lossy(&class.value), instance) {
+                continue;
             }
-        }
-        if !found.is_empty() {
-            for &win in &found {
-                let skip =
-                    ClientMessageEvent::new(32, win, wm_state, [NET_WM_STATE_ADD, skip_taskbar, skip_pager, 1, 0]);
-                let _ = conn.send_event(false, root, mask, skip);
-                let iconify = ClientMessageEvent::new(32, win, change_state, [ICONIC_STATE, 0, 0, 0, 0]);
-                let _ = conn.send_event(false, root, mask, iconify);
+            if iconify_speech_window(&conn, root, win, wm_state, skip_taskbar, skip_pager, change_state).is_err() {
+                tracing::warn!("could not hide the speech window on X11");
             }
-            if let Some(prev) = restore_focus.filter(|w| !found.contains(w)) {
-                let refocus = ClientMessageEvent::new(32, prev, active, [1, CURRENT_TIME, 0, 0, 0]);
-                let _ = conn.send_event(false, root, mask, refocus);
-            }
-            let _ = conn.flush();
             return;
         }
         thread::sleep(OFF_SCREEN_POLL);
@@ -524,9 +523,80 @@ pub fn hide_speech_chrome_window(restore_focus: Option<Window>) {
     tracing::warn!("the hidden Chrome speech window did not show; it may stay visible on X11");
 }
 
+fn iconify_speech_window(
+    conn: &RustConnection,
+    root: Window,
+    win: Window,
+    wm_state: u32,
+    skip_taskbar: u32,
+    skip_pager: u32,
+    change_state: u32,
+) -> Result<(), x11rb::errors::ReplyError> {
+    let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+    let skip = ClientMessageEvent::new(32, win, wm_state, [NET_WM_STATE_ADD, skip_taskbar, skip_pager, 1, 0]);
+    conn.send_event(false, root, mask, skip)?;
+    let iconify = ClientMessageEvent::new(32, win, change_state, [ICONIC_STATE, 0, 0, 0, 0]);
+    conn.send_event(false, root, mask, iconify)?;
+    // A flush only writes to the socket. Wait for X to process both requests before disconnecting.
+    conn.sync()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chrome_launch::{speech_args, WindowPlacement};
+
+    #[test]
+    fn only_the_hidden_speech_window_from_this_launch_matches() {
+        let args = |url, placement| speech_args(std::path::Path::new("p"), url, placement);
+        let url = "http://127.0.0.1:47213/b/abcd/speech?consent=1&taskbar=0";
+        let instance = hidden_speech_instance(&args(url, WindowPlacement::Hidden)).unwrap();
+        let matches = |class| matches_speech_window(class, &instance);
+        assert!(matches("127.0.0.1__b_abcd_speech\0Google-chrome\0"));
+        assert!(!matches("127.0.0.1__b_dcba_speech\0Google-chrome\0"));
+        assert!(!matches("127.0.0.1__b_abcd_settings\0Google-chrome\0"));
+        assert!(!matches("google-chrome\0Google-chrome\0"));
+        assert!(!matches("127.0.0.1__b_abcd_speech\0Other\0"));
+        let settings = "http://127.0.0.1:47213/b/abcd/settings";
+        assert!(hidden_speech_instance(&args(settings, WindowPlacement::Hidden)).is_none());
+        for placement in [WindowPlacement::Visible, WindowPlacement::Kept] {
+            assert!(hidden_speech_instance(&args(url, placement)).is_none());
+        }
+    }
+
+    #[test]
+    fn iconifying_waits_for_a_reply_without_activating_another_window() {
+        use std::io::Read;
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+        use x11rb::protocol::xproto::{Setup, GET_INPUT_FOCUS_REQUEST, SEND_EVENT_REQUEST};
+        use x11rb::rust_connection::DefaultStream;
+        use x11rb::x11_utils::{parse_request_header, BigRequests, TryParse};
+
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let (stream, _) = DefaultStream::from_unix_stream(client).unwrap();
+        let setup = Setup { resource_id_mask: 0xffff, ..Default::default() };
+        let conn = RustConnection::for_connected_stream(stream, setup).unwrap();
+        // Writes still succeed, but only a round trip notices that no reply can arrive.
+        server.shutdown(Shutdown::Write).unwrap();
+        assert!(iconify_speech_window(&conn, 1, 2, 3, 4, 5, 6).is_err());
+        drop(conn);
+
+        let mut bytes = Vec::new();
+        server.read_to_end(&mut bytes).unwrap();
+        let mut requests = bytes.as_slice();
+        for (atom, data) in [(3, [1, 4, 5, 1, 0]), (6, [3, 0, 0, 0, 0])] {
+            let (header, body) = parse_request_header(requests, BigRequests::NotEnabled).unwrap();
+            assert_eq!(header.major_opcode, SEND_EVENT_REQUEST);
+            let ((root, mask, event), rest) = <(Window, u32, ClientMessageEvent)>::try_parse(body).unwrap();
+            assert_eq!(mask, u32::from(EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY));
+            assert_eq!((root, event.window, event.type_, event.data.as_data32()), (1, 2, atom, data));
+            requests = rest;
+        }
+        let (sync, rest) = parse_request_header(requests, BigRequests::NotEnabled).unwrap();
+        assert_eq!(sync.major_opcode, GET_INPUT_FOCUS_REQUEST);
+        assert!(rest.is_empty());
+    }
 
     #[test]
     fn auto_pastes_only_if_no_typing_was_attempted() {
