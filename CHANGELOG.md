@@ -188,6 +188,9 @@ Changes since desktop app 0.2.0. The planned tag is `native-v0.3.0`.
 
 - Pressing the mic or shortcut again cancels a pending start, including while waiting for consent
   or microphone access. Retrying a slow launch dismisses the older speech window when it connects.
+- If you switch fields while Chrome is starting or while you dictate, vtype stops typing when it
+  can tell the field has changed. With the floating mic visible, the words that haven't gone in
+  wait above the mic. Click the right field and choose **Insert** to put them there.
 - Send waits for the final words and checks the field again. A cancelled, incomplete or failed
   insertion no longer sends a draft. A missing stop reply no longer leaves the mic waiting forever.
 - The mic stays in recording mode between phrases. Words that need manual paste stay together and
@@ -224,6 +227,10 @@ Changes since desktop app 0.2.0. The planned tag is `native-v0.3.0`.
 - On macOS, typing no longer stops halfway in a field that grows as text goes in, such as a chat box
   starting its second line. vtype took the taller field for another one. Moving to another field
   still stops it. When the words are left on the clipboard, the message names ⌘+V instead of Ctrl+V.
+- On Linux, the first tip and the buttons for words kept for later get enough space for their labels.
+- On Linux (X11), the hidden Chrome window could take focus as you started dictating, leaving your
+  first words waiting to be inserted. vtype now minimizes just the speech window it opened and
+  lets the window manager choose which window gets focus.
 - On Linux (X11), "Line breaks into terminals" now also covers terminals that do not say through the
   accessibility service that they are one (kitty, Alacritty, xterm and others). Until now a line
   break still ran the command line there.
@@ -242,6 +249,7 @@ Changes since desktop app 0.2.0. The planned tag is `native-v0.3.0`.
   keep its settings and its Chrome profile in the folder it was started in, which others may be able
   to write to. A command to the running app that never ends is given up at 8 MB.
 - serde_json 1.0.157 and rustix 1.1.6, with their security fixes.
+- The Linux app includes the security fixes in zbus 5.19.2 and zvariant 5.15.2.
 
 ## [0.1.0] - 2026-09-22
 

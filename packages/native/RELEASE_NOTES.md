@@ -20,9 +20,13 @@ What's new in 0.3.0:
   A cancelled, incomplete or failed insertion does not send the draft.
 - Changes in settings are saved in order, including when you resize the mic from the tray.
   The page confirms the saved setting and lets you know if a change could not be saved.
-- If focus moves before any words go in, you can recover the text above the floating mic.
-  If you choose **Insert** and insertion stops partway through, **Copy full text** lets you
-  recover the original. Check the field and paste only the missing part.
+- With the floating mic visible, words that vtype finishes recognizing while no text field is
+  selected wait above the mic. If vtype detects a switch to another ordinary text field, it does
+  not type into the new field. Only words still to be entered wait in the bubble. This also works
+  when vtype identifies the original field after recording starts. Choose
+  **Copy** or click the right field and choose **Insert**. If insertion stops partway through and
+  **Copy full text** appears, check the field and paste only the missing part so already entered
+  words are not repeated.
 - Words left for manual paste during one recording are grouped together. When you stop,
   vtype prompts you once. Check what is already in the field before pasting.
 - Saving a selected passage reads the OS selection directly on Windows, macOS and Linux (X11),
@@ -36,8 +40,10 @@ What's new in 0.3.0:
   If restoring the clipboard fails after a paste, check the text field before trying again.
 - macOS: typing no longer stops halfway in a field that grows as text goes in, such as a chat box
   starting its second line.
-- Linux (X11): "Line breaks into terminals" now also covers terminals that do not say that they are
-  one, such as kitty, Alacritty and xterm.
+- On Linux, first-run tips and the buttons for kept words have room for their labels.
+  On X11, the hidden Chrome window no longer stays in front of the field when you start dictation.
+  "Line breaks into terminals" now also covers terminals that do not say that they are one,
+  such as kitty, Alacritty and xterm.
 - On Wayland, vtype checks the field again after a permission prompt and stops if the field
   changed or cannot be confirmed. When `ydotool` cannot safely type multiline text, vtype
   offers manual paste only when it can protect the clipboard. Dictated words no longer appear
@@ -63,9 +69,11 @@ If you use Linux, please update: the speech page fix above matters on a computer
 On GNOME, `vtype install` also adds Ctrl+Alt+Space as a GNOME shortcut; the first-run screen does
 not.
 
-The macOS and Linux versions are built and tested automatically (CI), but the author has not run
-them on a real Mac or Linux machine. If something does not work there, please open an issue:
-https://github.com/ishizakahiroshi/vtype/issues
+In an isolated Linux X11 session, vtype completed first-run setup and entered Japanese text
+recognized by Chrome from a test recording. On Wayland, the checks covered startup, shutdown
+and keeping the selected mode after a restart. We haven't run this version on a Mac.
+Please [let us know](https://github.com/ishizakahiroshi/vtype/issues) how it works with your
+microphone and the apps you use.
 
 The binaries are not signed: Windows SmartScreen and macOS may ask you to confirm the first time.
 On macOS, allow vtype under System Settings > Privacy & Security > Accessibility.

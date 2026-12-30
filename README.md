@@ -116,11 +116,11 @@ What differs between them:
 
 How the packages are made is in [`packages/native/README.md`](packages/native/README.md).
 
-**Mac and Linux users: help wanted.** To be honest, and I am sorry about this: on macOS and Linux
-I have only checked vtype desktop by reading the code for bugs and by the automated builds and
-tests (CI). I have not been able to run it on a real Mac or Linux machine. If you have one and
-could try it, that would help a great deal and I would be very glad. Whether it works or not,
-please tell me in an [issue](https://github.com/ishizakahiroshi/vtype/issues).
+**Feedback from macOS and Linux users is welcome.** In an isolated Linux X11 session, vtype
+completed first-run setup and entered Japanese text recognized by Chrome from a test recording.
+On Wayland, the checks covered startup, shutdown and keeping the selected mode after a restart.
+We haven't run this version on a Mac. If you try it with your microphone and the apps you use,
+please [tell us what worked and what didn't](https://github.com/ishizakahiroshi/vtype/issues).
 
 ### What it does
 
@@ -132,12 +132,13 @@ please tell me in an [issue](https://github.com/ishizakahiroshi/vtype/issues).
   text and right-click the mic to save it. vtype reads the OS selection directly and does not
   use the clipboard to register it. If vtype cannot verify the selection, add it manually under
   **Templates** in Settings. You can save up to 100 templates of 8,000 characters each
-- Words said while no text field has the cursor are not typed into whatever is in front: they
-  wait in a bubble above the mic, with **Copy** and **Insert** (click a field, then Insert).
-  The same applies if you leave the field before any words go in. If an insertion stops partway
-  through and **Copy full text** appears, check the field and paste only the missing part. During
-  a recording, words held for manual paste are grouped into one notice when you stop. Check the
-  field before pasting them
+- With the floating mic visible, words that vtype finishes recognizing while no text field is
+  selected wait above the mic. If vtype detects a switch to another ordinary text field, it does
+  not type into the new field. Only words still to be entered wait in the bubble. This also works
+  when vtype identifies the original field after recording starts. Choose
+  **Copy** or click the right field and choose **Insert**. If insertion stops partway through and
+  **Copy full text** appears, check the field and paste only the missing part so words already there
+  are not repeated. When you stop, vtype groups the words that need manual pasting into one notice
 - Sending while recording and automatic sending after a template require a completed insertion
   into the same identifiable field. If sending stops, check the draft and send it yourself
 - Nothing is typed into password fields (on Linux, wherever the desktop's accessibility service
