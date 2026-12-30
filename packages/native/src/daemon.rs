@@ -105,6 +105,8 @@ const COPIED_HOLD: Duration = Duration::from_secs(2);
 #[derive(Default)]
 struct Delivery {
     target: Option<FieldInfo>,
+    /// A newly identified app or field can restrict dictation, never redirect a send.
+    learned_target: Option<FieldInfo>,
     send: Option<config::SendKey>,
     /// A successful final since the last speech start, even if no interim ever arrived.
     inserted: bool,
@@ -123,6 +125,39 @@ impl Delivery {
         self.failed |= !safe;
         safe
     }
+
+    fn input_target(&self) -> Option<&FieldInfo> {
+        self.learned_target.as_ref().or(self.target.as_ref())
+    }
+
+    /// Keep checking the original target for sending and the final words during Stop.
+    /// While recording, the OS may identify the app first and the text field later.
+    fn check_input(&mut self, field: &FieldInfo, stopping: bool) -> bool {
+        let matches_start = self.check_target(field);
+        if stopping && !matches_start {
+            return false;
+        }
+        let first = self.input_target().unwrap_or(field);
+        if identified_field(first) {
+            return focus_still_safe_for_injection(first, field);
+        }
+        // Even a window can identify the app. For a known text field, losing its app is unsafe too.
+        if first.app_id.is_some()
+            && first.app_id != field.app_id
+            && (first.is_text_field == Some(true) || field.app_id.is_some())
+        {
+            return false;
+        }
+        let found_app = first.app_id.is_none() && field.app_id.is_some();
+        if (found_app || identified_field(field)) && !is_protected_field(field) {
+            self.learned_target = Some(field.clone());
+        }
+        true
+    }
+}
+
+fn identified_field(field: &FieldInfo) -> bool {
+    field.is_text_field == Some(true) && (field.focus_key.is_some() || field.focus_bounds.is_some())
 }
 
 /// An interrupted explicit insert. Copy can recover the original, but Insert must not replay it.
@@ -1338,7 +1373,7 @@ impl Core {
                 let field = self.platform.focused_field();
                 if self.put_in(&text, &field, true) == Put::In {
                     self.delivery.inserted = true;
-                    self.delivery.check_target(&self.platform.focused_field());
+                    self.delivery.check_input(&self.platform.focused_field(), self.stop_deadline.is_some());
                 } else {
                     self.delivery.failed = true;
                 }
@@ -1453,8 +1488,7 @@ impl Core {
         let text = spaced.as_str();
         let for_copy = if spoken && !self.delivery.manual.is_empty() { words } else { text };
         let should_continue = || focus_still_safe_for_injection(field, &self.platform.focused_field());
-        let result = if spoken && !self.delivery.check_target(field) && self.stop_deadline.is_some() {
-            // Once stopped, the last words belong to the original field only.
+        let result = if spoken && !self.delivery.check_input(field, self.stop_deadline.is_some()) {
             Err(PlatformError::FocusChanged { partly_in: false })
         } else {
             self.platform.inject_text_guarded(text, self.config.inject, self.config.terminal_newlines, &should_continue)
@@ -1713,9 +1747,10 @@ impl Core {
     /// floating mic comes to the field, and goes back to the corner once the focus has been off
     /// the fields for `HOME_DELAY`.
     fn field_changed(&mut self, probe: &FieldProbe, at: Instant) {
-        if self.session_active && !self.delivery.failed {
-            // A probe can be a hover. Only the actual focus can invalidate a later send.
-            self.delivery.check_target(&self.platform.focused_field());
+        let looking_for_field = !self.delivery.input_target().is_some_and(identified_field);
+        if self.session_active && (!self.delivery.failed || looking_for_field) {
+            // A probe can be a hover. Only the actual focus can identify the field or invalidate a send.
+            self.delivery.check_input(&self.platform.focused_field(), self.stop_deadline.is_some());
         }
         if let Some(app) = probe.app_id.as_ref().filter(|_| !probe.on_taskbar) {
             self.last_app = Some(app.clone());
@@ -4147,6 +4182,211 @@ pub mod tests {
         }
     }
 
+    #[test]
+    fn the_requested_field_survives_the_wait_for_chrome() {
+        for destination in ["subject", "body", "password"] {
+            let mut h = Harness::new();
+            h.core.config.consented = true;
+            *h.fake.field.lock().unwrap() = field_with_key("subject");
+            h.cli(Request::Start { mode: None });
+            *h.fake.field.lock().unwrap() =
+                FieldInfo { is_password: Some(destination == "password"), ..field_with_key(destination) };
+            h.page_hello();
+            h.ext(json!({"type":"page-state","consented":true,"micGranted":true}));
+            session(&mut h, json!({"kind":"started"}));
+            for word in ["one", "two", "two"] {
+                session(&mut h, json!({"kind":"final","text":word}));
+            }
+            send_button(&mut h);
+            session(&mut h, json!({"kind":"ended","reason":"user"}));
+            let calls = h.fake.take();
+            let actions: Vec<_> = calls.iter().filter(|c| c.starts_with("inject") || c.starts_with("keys")).collect();
+            if destination == "subject" {
+                assert_eq!(actions, ["inject one Auto", "inject  two Auto", "inject  two Auto", "keys Send(Enter)"]);
+                assert!(h.core.kept.is_empty());
+            } else {
+                assert!(actions.is_empty(), "{destination} {actions:?}");
+                assert!(!calls.iter().any(|c| c.starts_with("copy")));
+                if destination == "password" {
+                    assert!(calls.contains(&format!("tell {} 6s notify=true", t("native_notifyPasswordField"))));
+                    assert!(h.core.kept.is_empty());
+                } else {
+                    assert!(calls.contains(&"kept one two two".into()));
+                    kept_button(&mut h, KeptButton::Copy);
+                    assert_eq!(*h.fake.clipboard.lock().unwrap(), "one two two");
+                    assert!(h.core.kept.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_move_after_one_final_keeps_only_the_later_words_even_before_stop() {
+        let text = FieldInfo { is_text_field: Some(true), ..FieldInfo::default() };
+        let at = |y| FieldInfo { focus_bounds: Some(Rect { y, ..Rect::default() }), ..text.clone() };
+        for (start, moved, stopping) in [
+            (field_with_key("subject"), field_with_key("body"), false),
+            (at(20), at(80), false),
+            (field_with_key("subject"), field_with_key("body"), true),
+            (text, field_with_key("body"), true),
+        ] {
+            let mut h = Harness::new();
+            *h.fake.field.lock().unwrap() = start.clone();
+            recording(&mut h);
+            session(&mut h, json!({"kind":"final","text":"first"}));
+            assert!(h.fake.take().contains(&"inject first Auto".into()));
+            if stopping {
+                send_button(&mut h);
+            }
+            *h.fake.field.lock().unwrap() = moved;
+            session(&mut h, json!({"kind":"final","text":"last"}));
+            *h.fake.field.lock().unwrap() = start;
+            if !stopping {
+                send_button(&mut h);
+            }
+            session(&mut h, json!({"kind":"ended","reason":"user"}));
+            let calls = h.fake.take();
+            assert!(!calls.iter().any(|c| c.starts_with("inject") || c.starts_with("keys")), "{calls:?}");
+            assert_eq!(h.core.kept, "last");
+        }
+    }
+
+    #[test]
+    fn switching_apps_keeps_speech_but_an_explicit_template_goes_to_the_chosen_app() {
+        let app = |id: &str| FieldInfo { app_id: Some(id.into()), is_text_field: Some(true), ..FieldInfo::default() };
+        let mut h = Harness::new();
+        *h.fake.field.lock().unwrap() = app("editor");
+        recording(&mut h);
+        *h.fake.field.lock().unwrap() = app("mail");
+        session(&mut h, json!({"kind":"final","text":"spoken"}));
+        h.core.config.templates = vec!["chosen".into()];
+        h.core.insert_template(0);
+        let inserted: Vec<_> = h.fake.take().into_iter().filter(|c| c.starts_with("inject")).collect();
+        assert_eq!(inserted, ["inject chosen Auto"]);
+        assert_eq!(h.core.kept, "spoken");
+    }
+
+    #[test]
+    fn learning_the_field_after_start_is_not_a_move_from_an_identified_field() {
+        for initial in [
+            FieldInfo::default(),
+            FieldInfo { is_text_field: Some(true), ..FieldInfo::default() },
+            FieldInfo { is_text_field: Some(false), ..field_with_key("window") },
+        ] {
+            let mut h = Harness::new();
+            *h.fake.field.lock().unwrap() = initial;
+            recording(&mut h);
+            *h.fake.field.lock().unwrap() = field_with_key("body");
+            session(&mut h, json!({"kind":"final","text":"words"}));
+            assert!(h.fake.take().contains(&"inject words Auto".into()));
+            assert!(h.core.kept.is_empty());
+            session(&mut h, json!({"kind":"final","text":"more"}));
+            *h.fake.field.lock().unwrap() = field_with_key("subject");
+            for _ in 0..2 {
+                session(&mut h, json!({"kind":"final","text":"later"}));
+            }
+            *h.fake.field.lock().unwrap() = field_with_key("body");
+            send_button(&mut h);
+            session(&mut h, json!({"kind":"ended","reason":"user"}));
+            let actions: Vec<_> =
+                h.fake.take().into_iter().filter(|c| c.starts_with("inject") || c.starts_with("keys")).collect();
+            assert_eq!(actions, ["inject  more Auto"]);
+            assert_eq!(h.core.kept, "later later");
+            kept_button(&mut h, KeptButton::Copy);
+            assert_eq!(*h.fake.clipboard.lock().unwrap(), "later later");
+            assert!(h.core.kept.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_first_identifiable_bounds_guard_the_next_final_even_if_reported_after_input() {
+        let text = FieldInfo { app_id: Some("editor".into()), is_text_field: Some(true), ..FieldInfo::default() };
+        let at = |y| FieldInfo { focus_bounds: Some(Rect { y, ..Rect::default() }), ..text.clone() };
+        for after_input in [false, true] {
+            let mut h = Harness::new();
+            *h.fake.field.lock().unwrap() = FieldInfo { is_text_field: Some(false), ..text.clone() };
+            recording(&mut h);
+            *h.fake.field.lock().unwrap() = if after_input { text.clone() } else { at(20) };
+            *h.fake.focus_after_inject.lock().unwrap() = Some(if after_input { at(20) } else { at(80) });
+            session(&mut h, json!({"kind":"final","text":"first"}));
+            assert!(h.fake.take().contains(&"inject first Auto".into()));
+            *h.fake.field.lock().unwrap() = at(80);
+            session(&mut h, json!({"kind":"final","text":"second"}));
+            assert!(!h.fake.take().iter().any(|c| c.starts_with("inject")));
+            assert_eq!(h.core.kept, "second");
+        }
+    }
+
+    #[test]
+    fn the_first_focused_field_can_be_known_before_the_first_final() {
+        for initial in [not_a_field(), FieldInfo { is_text_field: Some(true), ..FieldInfo::default() }] {
+            let mut h = Harness::new();
+            *h.fake.field.lock().unwrap() = initial;
+            recording(&mut h);
+            *h.fake.field.lock().unwrap() = field_with_key("subject");
+            focus(&mut h, text_field());
+            *h.fake.field.lock().unwrap() = field_with_key("body");
+            session(&mut h, json!({"kind":"final","text":"words"}));
+            assert!(!h.fake.take().iter().any(|c| c.starts_with("inject")));
+            assert_eq!(h.core.kept, "words");
+        }
+    }
+
+    #[test]
+    fn speech_can_continue_without_a_field_id_but_cannot_follow_an_app_switch() {
+        let mut h = Harness::new();
+        h.fake.field.lock().unwrap().is_text_field = Some(true);
+        recording(&mut h);
+        for app in [None, Some("editor"), Some("editor"), Some("mail")] {
+            h.fake.field.lock().unwrap().app_id = app.map(str::to_owned);
+            session(&mut h, json!({"kind":"final","text":"one"}));
+        }
+        let inserted: Vec<_> = h.fake.take().into_iter().filter(|c| c.starts_with("inject")).collect();
+        assert_eq!(inserted, ["inject one Auto", "inject  one Auto", "inject  one Auto"]);
+        assert_eq!(h.core.kept, "one");
+    }
+
+    #[test]
+    fn a_known_app_blocks_a_switch_before_the_first_identifiable_field() {
+        for is_text_field in [Some(true), None, Some(false)] {
+            let mut h = Harness::new();
+            *h.fake.field.lock().unwrap() =
+                FieldInfo { app_id: Some("editor".into()), is_text_field, ..FieldInfo::default() };
+            recording(&mut h);
+            *h.fake.field.lock().unwrap() = FieldInfo { app_id: Some("mail".into()), ..field_with_key("body") };
+            session(&mut h, json!({"kind":"final","text":"first"}));
+            *h.fake.field.lock().unwrap() = FieldInfo { app_id: Some("editor".into()), ..field_with_key("title") };
+            session(&mut h, json!({"kind":"final","text":"second"}));
+            send_button(&mut h);
+            session(&mut h, json!({"kind":"ended","reason":"user"}));
+            let actions: Vec<_> =
+                h.fake.take().into_iter().filter(|c| c.starts_with("inject") || c.starts_with("keys")).collect();
+            assert_eq!(actions, ["inject second Auto"], "{is_text_field:?}");
+            assert_eq!(h.core.kept, "first");
+        }
+    }
+
+    #[test]
+    fn learning_a_field_never_redirects_send_or_relaxes_stop() {
+        for tail in [false, true] {
+            let mut h = Harness::new();
+            let initial = FieldInfo { is_text_field: Some(true), ..FieldInfo::default() };
+            *h.fake.field.lock().unwrap() = initial.clone();
+            recording(&mut h);
+            *h.fake.field.lock().unwrap() = field_with_key("body");
+            session(&mut h, json!({"kind":"final","text":"first"}));
+            assert!(h.fake.take().contains(&"inject first Auto".into()));
+            assert_eq!(h.core.delivery.target.as_ref(), Some(&initial));
+            send_button(&mut h);
+            if tail {
+                session(&mut h, json!({"kind":"final","text":"last"}));
+            }
+            session(&mut h, json!({"kind":"ended","reason":"user"}));
+            assert!(!h.fake.take().iter().any(|c| c.starts_with("inject") || c.starts_with("keys")));
+            assert_eq!(h.core.kept, if tail { "last" } else { "" });
+        }
+    }
+
     /// The user goes from one field to another between the words' first check and their going in.
     fn focus_moves(h: &mut Harness) {
         *h.fake.field.lock().unwrap() = field_with_key("subject");
@@ -4166,13 +4406,16 @@ pub mod tests {
         assert!(!calls.iter().any(|c| c.starts_with("kept")), "{calls:?}");
         let said = format!("tell {} 6s notify=true", t("native_notifyFocusChangedKept"));
         assert!(calls.contains(&said), "{calls:?}");
-        // What comes next goes into the field the user is in now, and is not kept.
+        // The next final still belongs to the original field. Recover both together, once.
         session(&mut h, json!({"kind":"final","text":"world"}));
-        assert!(h.fake.take().contains(&"inject world Auto".to_string()));
         session(&mut h, json!({"kind":"ended","reason":"stopped"}));
-        assert!(h.fake.take().contains(&"kept hello".to_string()));
+        let calls = h.fake.take();
+        assert!(!calls.iter().any(|c| c.starts_with("inject") || c.starts_with("copy") || c.starts_with("keys")));
+        assert!(calls.contains(&"kept hello world".into()));
         kept_button(&mut h, KeptButton::Insert);
-        assert!(h.fake.take().contains(&"inject hello Auto".to_string()));
+        kept_button(&mut h, KeptButton::Insert);
+        let inserted: Vec<_> = h.fake.take().into_iter().filter(|c| c.starts_with("inject")).collect();
+        assert_eq!(inserted, ["inject hello world Auto"]);
         assert!(h.core.kept.is_empty());
     }
 
